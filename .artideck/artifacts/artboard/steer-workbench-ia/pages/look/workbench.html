@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1280, initial-scale=1">
+<meta name="ryugi-icons" content="1">
+<title>Steer 质感样张</title>
+<script type="application/json" data-ryugi-tweaks>
+{ "version": 1, "controls": { "appearance": { "type": "enum", "label": "深浅色", "default": "dark", "options": [{ "value": "dark", "label": "深色" }, { "value": "light", "label": "浅色" }] } } }
+</script>
+<style>
+  /* ---------- 四种质感 × 深浅色：只换令牌与少量结构细节 ---------- */
+  [data-look="linear"][data-mode="dark"] {
+    --win:#0f0f11; --side:#0f0f11; --stage:#0f0f11; --drawer:#131316; --raised:#18181c; --rail:#0f0f11;
+    --hover:rgba(255,255,255,.04); --active:rgba(255,255,255,.07); --line:rgba(255,255,255,.07); --line-strong:rgba(255,255,255,.12);
+    --t1:#e8e8ea; --t2:#a0a0a8; --t3:#6e6e76; --accent:#7c83f0; --accent-soft:rgba(124,131,240,.16); --on-accent:#fff;
+    --working:#7c83f0; --blocked:#f0b44c; --done:#4cc38a; --idle:#6e6e76; --add:#4cc38a; --add-bg:rgba(76,195,138,.10); --del:#f07178; --del-bg:rgba(240,113,120,.10);
+  }
+  [data-look="linear"][data-mode="light"] {
+    --win:#fbfbfb; --side:#f5f5f6; --stage:#fff; --drawer:#f8f8f9; --raised:#fff; --rail:#f5f5f6;
+    --hover:rgba(0,0,0,.035); --active:rgba(0,0,0,.06); --line:rgba(0,0,0,.08); --line-strong:rgba(0,0,0,.14);
+    --t1:#1b1b1f; --t2:#5c5c66; --t3:#8a8a93; --accent:#5e64d8; --accent-soft:rgba(94,100,216,.11); --on-accent:#fff;
+    --working:#5e64d8; --blocked:#c27c0e; --done:#1f9d63; --idle:#8a8a93; --add:#1a7f4f; --add-bg:rgba(31,157,99,.09); --del:#c2393f; --del-bg:rgba(194,57,63,.08);
+  }
+  [data-look="zed"][data-mode="dark"] {
+    --win:#21252b; --side:#2b2f37; --stage:#282c34; --drawer:#2b2f37; --raised:#323843; --rail:#2b2f37;
+    --hover:rgba(255,255,255,.05); --active:#3b414d; --line:#3d434f; --line-strong:#4b5263;
+    --t1:#dce0e5; --t2:#a9afbc; --t3:#7b8394; --accent:#74ade8; --accent-soft:rgba(116,173,232,.18); --on-accent:#1b1f25;
+    --working:#74ade8; --blocked:#dec184; --done:#a1c181; --idle:#7b8394; --add:#a1c181; --add-bg:rgba(161,193,129,.12); --del:#d07277; --del-bg:rgba(208,114,119,.12);
+  }
+  [data-look="zed"][data-mode="light"] {
+    --win:#e5e5e6; --side:#ececed; --stage:#fafafa; --drawer:#ececed; --raised:#fff; --rail:#ececed;
+    --hover:rgba(0,0,0,.04); --active:#dcdcdf; --line:#d3d3d6; --line-strong:#c2c2c7;
+    --t1:#242529; --t2:#585a63; --t3:#7e808a; --accent:#2f6fc1; --accent-soft:rgba(47,111,193,.13); --on-accent:#fff;
+    --working:#2f6fc1; --blocked:#a46a00; --done:#3e7d23; --idle:#7e808a; --add:#3e7d23; --add-bg:rgba(62,125,35,.10); --del:#b3373d; --del-bg:rgba(179,55,61,.09);
+  }
+  [data-look="raycast"][data-mode="dark"] {
+    --link:#8fb8ff; --win:#07080a; --side:#07080a; --stage:#101114; --drawer:#101114; --raised:#17181c; --rail:#07080a;
+    --hover:rgba(255,255,255,.05); --active:rgba(255,255,255,.08); --line:rgba(255,255,255,.06); --line-strong:rgba(255,255,255,.11);
+    --t1:#ededef; --t2:#9c9ca3; --t3:#808088; --accent:#ff6363; --accent-soft:rgba(255,99,99,.14); --on-accent:#fff;
+    --working:#6fa8ff; --blocked:#ffb35c; --done:#59d499; --idle:#808088; --add:#59d499; --add-bg:rgba(89,212,153,.10); --del:#ff7a7a; --del-bg:rgba(255,122,122,.10);
+  }
+  [data-look="raycast"][data-mode="light"] {
+    --link:#2160c4; --win:#e9e9ec; --side:#e9e9ec; --stage:#fff; --drawer:#fff; --raised:#fff; --rail:#e9e9ec;
+    --hover:rgba(0,0,0,.04); --active:rgba(0,0,0,.065); --line:rgba(0,0,0,.07); --line-strong:rgba(0,0,0,.12);
+    --t1:#16161a; --t2:#5a5a63; --t3:#67676f; --accent:#bf2f36; --accent-soft:rgba(191,47,54,.10); --on-accent:#fff;
+    --working:#2160c4; --blocked:#945800; --done:#116f47; --idle:#67676f; --add:#116f47; --add-bg:rgba(17,111,71,.08); --del:#c8353a; --del-bg:rgba(200,53,58,.08);
+  }
+  [data-look="macos"][data-mode="dark"] {
+    --win:#1e1e1e; --side:rgba(52,50,55,.86); --stage:#1e1e1e; --drawer:#252526; --raised:#2c2c2e; --rail:#252526;
+    --hover:rgba(255,255,255,.06); --active:rgba(255,255,255,.10); --line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.16);
+    --t1:#f2f2f2; --t2:rgba(235,235,245,.62); --t3:rgba(235,235,245,.40); --accent:#0a84ff; --accent-soft:rgba(10,132,255,.20); --on-accent:#fff;
+    --working:#0a84ff; --blocked:#ff9f0a; --done:#32d74b; --idle:rgba(235,235,245,.40); --add:#32d74b; --add-bg:rgba(50,215,75,.12); --del:#ff453a; --del-bg:rgba(255,69,58,.12);
+  }
+  [data-look="macos"][data-mode="light"] {
+    --win:#fff; --side:rgba(232,230,236,.82); --stage:#fff; --drawer:#f6f6f6; --raised:#fff; --rail:#f6f6f6;
+    --hover:rgba(0,0,0,.045); --active:rgba(0,0,0,.08); --line:rgba(0,0,0,.09); --line-strong:rgba(0,0,0,.15);
+    --t1:#1d1d1f; --t2:rgba(60,60,67,.72); --t3:rgba(60,60,67,.45); --accent:#007aff; --accent-soft:rgba(0,122,255,.12); --on-accent:#fff;
+    --working:#007aff; --blocked:#c93400; --done:#248a3d; --idle:rgba(60,60,67,.45); --add:#248a3d; --add-bg:rgba(36,138,61,.09); --del:#d70015; --del-bg:rgba(215,0,21,.07);
+  }
+
+  /* 结构参数：密度、圆角、字号 */
+  [data-look="linear"]  { --row:32px; --r:6px; --r-lg:8px; --fs:13px; --gap:0px; --font:-apple-system,"Inter","PingFang SC",sans-serif; }
+  [data-look="zed"]     { --row:26px; --r:4px; --r-lg:4px; --fs:12px; --gap:0px; --font:"Zed Plex Sans","IBM Plex Sans",-apple-system,"PingFang SC",sans-serif; }
+  [data-look="raycast"] { --row:36px; --r:8px; --r-lg:12px; --fs:13px; --gap:8px; --font:-apple-system,"Inter","PingFang SC",sans-serif; }
+  [data-look="macos"]   { --row:28px; --r:6px; --r-lg:10px; --fs:13px; --gap:0px; --font:-apple-system,"SF Pro Text","PingFang SC",sans-serif; }
+
+  * { box-sizing: border-box; }
+  html, body { margin:0; width:1280px; height:800px; overflow:hidden; }
+  body { font-family:var(--font); font-size:var(--fs); line-height:1.5; color:var(--t1); background:var(--win); -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums; }
+  button { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; }
+  .mono { font-family:"JetBrains Mono","SF Mono",Menlo,monospace; }
+
+  .win { position:relative; width:1280px; height:800px; display:flex; background:var(--win); padding:var(--gap); gap:var(--gap); }
+
+  /* 左栏 */
+  .side { width:248px; flex-shrink:0; display:flex; flex-direction:column; background:var(--side); border-right:1px solid var(--line); }
+  [data-look="raycast"] .side { border-right:0; }
+  [data-look="macos"] .side { backdrop-filter:blur(30px); background-image:linear-gradient(var(--side),var(--side)); }
+  .side-top { height:44px; padding:0 12px 0 14px; display:flex; align-items:center; justify-content:space-between; }
+  [data-look="zed"] .side-top { height:36px; border-bottom:1px solid var(--line); }
+  .lights { display:flex; gap:8px; }
+  .lights i { width:12px; height:12px; border-radius:50%; display:block; }
+  .lights i:nth-child(1){background:#ff5f57} .lights i:nth-child(2){background:#febc2e} .lights i:nth-child(3){background:#28c840}
+  .ibtn { width:28px; height:28px; border-radius:var(--r); display:inline-flex; align-items:center; justify-content:center; color:var(--t2); }
+  .ibtn:hover { background:var(--hover); color:var(--t1); }
+  [data-look="zed"] .ibtn { width:24px; height:24px; }
+
+  .seg { margin:4px 12px 8px; display:grid; grid-template-columns:1fr 1fr; padding:2px; border-radius:calc(var(--r) + 2px); background:var(--hover); }
+  .seg button { height:26px; border-radius:var(--r); font-size:12px; color:var(--t2); display:flex; align-items:center; justify-content:center; gap:6px; }
+  .seg button.on { background:var(--raised); color:var(--t1); box-shadow:0 0 0 1px var(--line); }
+  [data-look="zed"] .seg { border-radius:var(--r); margin:8px; }
+  [data-look="zed"] .seg button { height:22px; }
+  [data-look="macos"] .seg button.on { box-shadow:0 1px 2px rgba(0,0,0,.18); }
+  [data-look="raycast"][data-mode="light"] .count { background:var(--accent); color:var(--on-accent); }
+  .count { font-size:11px; padding:0 5px; border-radius:4px; background:var(--accent-soft); color:var(--accent); line-height:16px; }
+
+  .tree { flex:1; overflow:hidden; padding:0 8px; }
+  .group { display:flex; justify-content:space-between; padding:12px 8px 4px; font-size:12px; color:var(--t3); }
+  [data-look="zed"] .group { padding:8px 6px 2px; font-size:11px; }
+  .row { width:100%; height:var(--row); padding:0 8px; border-radius:var(--r); display:flex; align-items:center; gap:8px; text-align:left; color:var(--t1); }
+  .row:hover { background:var(--hover); }
+  .row.on { background:var(--active); }
+  [data-look="macos"] .row.on { background:var(--accent); color:var(--on-accent); }
+  [data-look="macos"] .row.on .tag { color:var(--on-accent); border-color:rgba(255,255,255,.4); background:transparent; }
+  [data-look="macos"] .row.on .meta, [data-look="macos"] .row.on .st { color:var(--on-accent); }
+  [data-look="macos"] .row.on .st.working::before { background:var(--on-accent); }
+  [data-look="raycast"] .row.on { box-shadow:inset 0 0 0 1px var(--line-strong); }
+  .row .title { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row.archived { color:var(--t2); }
+  .tag { width:18px; height:18px; flex-shrink:0; border-radius:4px; border:1px solid var(--line-strong); font-size:10px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; color:var(--t2); }
+  [data-look="zed"] .tag { width:16px; height:16px; border-radius:3px; }
+  .meta { font-size:11px; color:var(--t3); flex-shrink:0; }
+  .meta.warn { color:var(--blocked); }
+  .wake { font-size:11px; color:var(--t2); padding:0 6px; border-radius:4px; border:1px solid var(--line-strong); line-height:18px; }
+
+  /* 会话搜索 */
+  .search { margin:4px 12px 8px; height:30px; padding:0 10px; display:flex; align-items:center; gap:8px; border-radius:calc(var(--r) + 2px); background:var(--hover); color:var(--t3); }
+  .search:focus-within { background:var(--raised); box-shadow:0 0 0 1px var(--line-strong); color:var(--t2); }
+  .search input { flex:1; min-width:0; border:0; outline:0; background:transparent; font:inherit; font-size:13px; color:var(--t1); }
+  .search input::placeholder { color:var(--t3); }
+  .search .clear { display:none; color:var(--t3); }
+  .search.has-q .clear { display:inline-flex; }
+  [data-look="zed"] .search { height:24px; margin:8px 8px 0; border-radius:var(--r); }
+  .search + .seg { margin-top:0; }
+  .hit { background:var(--accent-soft); color:var(--t1); border-radius:2px; }
+  [data-look="raycast"] .hit { background:rgba(255,179,92,.28); }
+  [data-look="raycast"][data-mode="light"] .hit { background:rgba(255,179,92,.35); }
+  .row .body { flex:1; min-width:0; display:flex; flex-direction:column; }
+  .row .body .title { flex:none; }
+  .snippet { display:none; font-size:12px; line-height:16px; color:var(--t3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .snippet.show { display:block; }
+  .row.two { height:auto; min-height:var(--row); padding-top:6px; padding-bottom:6px; align-items:flex-start; }
+  .row.two .tag { margin-top:1px; }
+  .row.two .st { margin-top:5px; }
+  .row.two .meta { line-height:20px; }
+  .results { display:none; margin:0 12px 4px; padding:2px 8px; font-size:12px; color:var(--t3); justify-content:space-between; }
+  .results.show { display:flex; }
+  .empty { display:none; padding:24px 8px; text-align:center; font-size:12px; color:var(--t3); }
+  .empty.show { display:block; }
+  .hide { display:none !important; }
+
+  /* 右侧面板 */
+  .panel { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .d-tabs { display:grid; grid-template-columns:1fr 1fr; margin:10px 12px 0; padding:2px; border-radius:calc(var(--r) + 2px); background:var(--hover); }
+  .d-tabs button { height:26px; border-radius:var(--r); font-size:12px; color:var(--t2); }
+  .d-tabs button.on { background:var(--raised); color:var(--t1); box-shadow:0 0 0 1px var(--line); }
+  .dim-n { color:var(--t3); margin-left:2px; }
+  .commit { display:flex; gap:10px; align-items:flex-start; padding:8px 4px; border-bottom:1px solid var(--line); }
+  .c-dot { width:8px; height:8px; margin-top:6px; border-radius:50%; border:1.5px solid var(--t3); flex-shrink:0; }
+  .commit:first-child .c-dot { border-color:var(--t1); background:var(--t1); }
+  .c-main { flex:1; min-width:0; } .c-msg { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .c-meta { font-size:11px; color:var(--t3); } .c-stat { font-size:11px; color:var(--t3); }
+  .c-stat .add { color:var(--add); } .c-stat .del { color:var(--del); }
+  .c-base { font-size:11px; color:var(--t3); padding:6px 4px; }
+  .fsearch { margin:10px 12px 6px; }
+  .ftree { padding:0 8px; font-size:12px; }
+  .fnode { height:26px; display:flex; align-items:center; gap:6px; padding:0 8px; border-radius:var(--r); color:var(--t1); }
+  .fnode:hover { background:var(--hover); } .fnode.on { background:var(--active); }
+  .fnode.dir { color:var(--t2); } .fnode.l2 { padding-left:46px; }
+  .fmod { width:12px; flex-shrink:0; font-size:10px; text-align:center; color:var(--blocked); } .fmod.add { color:var(--add); }
+  .fpreview { margin:8px 12px 12px; border:1px solid var(--line); border-radius:var(--r-lg); background:var(--raised); overflow:hidden; }
+  .info-card { border:1px solid var(--line); border-radius:var(--r-lg); background:var(--raised); padding:4px 12px; }
+  .info-row { display:flex; justify-content:space-between; align-items:center; gap:12px; min-height:32px; border-bottom:1px solid var(--line); font-size:12px; }
+  .info-row:last-child { border-bottom:0; }
+  .info-row .k { color:var(--t3); flex-shrink:0; } .info-row .v { display:flex; align-items:center; gap:6px; color:var(--t1); min-width:0; }
+  .info-row .v.path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:block; }
+  .info-actions { display:flex; gap:8px; }
+  .d-body.scroll { overflow-y:auto; }
+  .d-body.scroll::-webkit-scrollbar { width:0; }
+
+  /* 子 Agent 行与协作 */
+  .row.child { position:relative; padding-left:30px; height:32px; }
+  .row.child::before { content:""; position:absolute; left:16px; top:-4px; bottom:50%; width:9px; border-left:1px solid var(--line-strong); border-bottom:1px solid var(--line-strong); border-bottom-left-radius:4px; }
+  .row.child:not(.last)::after { content:""; position:absolute; left:16px; top:50%; bottom:-4px; border-left:1px solid var(--line-strong); }
+  .role { font-size:11px; color:var(--t3); padding:0 5px; border-radius:4px; border:1px solid var(--line); line-height:16px; flex-shrink:0; }
+  .collab { display:flex; flex-direction:column; }
+  .ev { display:flex; gap:8px; align-items:flex-start; padding:7px 0; border-bottom:1px solid var(--line); font-size:12px; line-height:18px; }
+  .ev:last-child { border-bottom:0; }
+  .ev .t { width:36px; flex-shrink:0; color:var(--t3); }
+  .ev .st { margin-top:4px; }
+  .ev .ev-main { flex:1; min-width:0; color:var(--t1); }
+  .ev .ev-sub { color:var(--t3); }
+  .ev a { color:var(--link); text-decoration:none; }
+  .card-title { font-size:12px; color:var(--t3); padding:8px 0 2px; display:flex; justify-content:space-between; }
+  .held { display:none; align-items:center; gap:6px; margin:4px 0 0; padding:4px 8px; border-radius:var(--r); background:var(--hover); font-size:12px; color:var(--t2); font-family:var(--font); }
+  .held.show { display:flex; }
+  .tags { display:flex; flex-wrap:wrap; gap:4px; justify-content:flex-end; }
+  .tagchip { font-size:11px; line-height:18px; padding:0 6px; border-radius:4px; background:var(--hover); color:var(--t2); font-family:"JetBrains Mono","SF Mono",Menlo,monospace; }
+  .tagchip.add { background:transparent; border:1px dashed var(--line-strong); color:var(--t3); font-family:var(--font); }
+  .board-row { display:flex; gap:8px; align-items:center; padding:6px 0; border-bottom:1px solid var(--line); font-size:12px; }
+  .board-row:last-child { border-bottom:0; }
+  .board-row .who { width:84px; flex-shrink:0; color:var(--t2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .board-row .what { flex:1; min-width:0; color:var(--t1); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .board-row .ver { color:var(--t3); font-size:11px; }
+  .machine { display:inline-flex; align-items:center; gap:3px; font-size:11px; color:var(--t3); margin-left:6px; }
+  .tid { font-size:11px; color:var(--t3); padding:0 6px; border-radius:4px; border:1px solid var(--line); line-height:18px; margin-left:2px; }
+  .warnline { display:none; align-items:center; gap:6px; font-size:12px; color:var(--blocked); }
+  .warnline.show { display:flex; }
+  .summary { padding:8px 12px 10px; }
+  .sum-head { display:flex; justify-content:space-between; font-size:12px; color:var(--t3); padding-bottom:6px; }
+  .sum-row { display:flex; gap:14px; font-size:12px; color:var(--t1); }
+  .sum-i { display:inline-flex; align-items:center; gap:6px; }
+  .sum-rule { margin-top:8px; font-size:11px; color:var(--t3); }
+  .menu-wrap { position:relative; }
+  .menu { display:none; position:absolute; left:0; bottom:36px; width:200px; padding:4px; border-radius:var(--r-lg); background:var(--raised); box-shadow:0 0 0 1px var(--line-strong), 0 12px 32px rgba(0,0,0,.18); z-index:30; }
+  .menu.show { display:block; }
+  .mi { width:100%; height:30px; padding:0 8px; border-radius:var(--r); display:flex; align-items:center; gap:8px; font-size:13px; color:var(--t1); text-align:left; }
+  .mi:hover { background:var(--hover); }
+  .msep { height:1px; background:var(--line); margin:4px 0; }
+  .plink { color:var(--link); cursor:pointer; display:inline-flex; gap:6px; }
+  .scope { display:flex; gap:4px; margin:8px 12px 0; overflow:hidden; }
+  .sc { height:24px; padding:0 8px; border-radius:var(--r); font-size:12px; color:var(--t2); border:1px solid transparent; white-space:nowrap; }
+  .sc .mono { color:var(--t3); font-size:11px; }
+  .sc.on { color:var(--t1); border-color:var(--line-strong); background:var(--raised); }
+  .stepper { display:inline-flex; align-items:center; gap:10px; }
+  .stepper .btn { width:28px; justify-content:center; padding:0; }
+  .crumb-parent { color:var(--link); }
+  .hc-tag { color:var(--t3); }
+  /* 浮层卡片 */
+  .scrim { position:absolute; inset:0; background:rgba(0,0,0,.28); display:none; align-items:flex-start; justify-content:center; padding-top:96px; z-index:40; }
+  [data-mode="dark"] .scrim { background:rgba(0,0,0,.5); }
+  .scrim.show { display:flex; }
+  .sheet { width:560px; border-radius:var(--r-lg); background:var(--raised); box-shadow:0 0 0 1px var(--line-strong), 0 16px 48px rgba(0,0,0,.28); overflow:hidden; }
+  .sheet-head { padding:14px 16px 10px; display:flex; justify-content:space-between; align-items:flex-start; }
+  .sheet-title { font-size:14px; font-weight:600; }
+  .sheet-sub { font-size:12px; color:var(--t3); margin-top:2px; }
+  .sheet-body { padding:0 16px 12px; display:flex; flex-direction:column; gap:12px; }
+  .field-l { font-size:12px; color:var(--t2); margin-bottom:6px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { height:28px; padding:0 10px; border-radius:var(--r); border:1px solid var(--line-strong); background:transparent; display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--t1); }
+  .chip.on { border-color:var(--t1); background:var(--active); }
+  .chip .sub { color:var(--t3); }
+  .ta { min-height:72px; padding:8px 10px; border-radius:var(--r); background:var(--hover); font-size:13px; line-height:20px; color:var(--t1); }
+  .opts { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .check { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--t1); min-height:24px; }
+  .box { width:14px; height:14px; border-radius:4px; border:1px solid var(--line-strong); display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
+  .box.on { background:var(--t1); border-color:var(--t1); color:var(--win); }
+  .check .sub { color:var(--t3); margin-left:auto; }
+  .fit, .keep { display:flex; align-items:flex-start; gap:6px; font-size:12px; line-height:18px; color:var(--t2); margin-top:4px; }
+  .fit ryugi-icon, .fit svg { color:var(--done); flex:none; margin-top:3px; } .keep ryugi-icon, .keep svg { color:var(--t3); flex:none; margin-top:3px; }
+  .seg-list .info-row .v { text-align:right; }
+  .cmd { margin:0 16px 12px; padding:8px 10px; border-radius:var(--r); background:var(--hover); font-size:11.5px; line-height:18px; color:var(--t2); white-space:pre-wrap; word-break:normal; overflow-wrap:break-word; }
+  .cmd .k { color:var(--t3); }
+  .sheet-foot { padding:10px 16px; border-top:1px solid var(--line); display:flex; justify-content:flex-end; gap:8px; }
+
+  /* 状态：颜色 + 形状双编码 */
+  .st { width:10px; height:10px; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; }
+  .st.working::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--working); }
+  .st.blocked::before { content:""; width:7px; height:7px; background:var(--blocked); transform:rotate(45deg); border-radius:1px; }
+  .st.done { color:var(--done); }
+  .st.idle::before { content:""; width:7px; height:7px; border-radius:50%; border:1.5px solid var(--idle); }
+
+  .side-foot { height:40px; padding:0 12px 0 14px; display:flex; align-items:center; justify-content:space-between; border-top:1px solid var(--line); font-size:12px; color:var(--t2); }
+  [data-look="raycast"] .side-foot, [data-look="macos"] .side-foot { border-top:0; }
+
+  /* 中间 */
+  .main { flex:1; min-width:0; display:flex; flex-direction:column; background:var(--stage); }
+  [data-look="raycast"] .main { border-radius:var(--r-lg); box-shadow:0 0 0 1px var(--line), 0 8px 24px rgba(0,0,0,.35); overflow:hidden; }
+  [data-look="raycast"][data-mode="light"] .main { box-shadow:0 0 0 1px var(--line), 0 4px 16px rgba(0,0,0,.06); }
+  .top { height:44px; padding:0 16px; display:flex; align-items:center; gap:8px; border-bottom:1px solid var(--line); }
+  [data-look="zed"] .top { height:36px; padding:0 12px; background:var(--side); }
+  [data-look="macos"] .top { height:52px; }
+  .crumb-repo { font-weight:600; }
+  .sep { color:var(--t3); }
+  .branch { display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--t2); padding:1px 7px; border-radius:var(--r); background:var(--hover); }
+  .task { color:var(--t2); }
+
+  .term { flex:1; padding:18px 22px 10px; font-size:12.5px; line-height:20px; display:flex; flex-direction:column; overflow:hidden; color:var(--t1); }
+  [data-look="zed"] .term { padding:12px 16px 8px; font-size:12px; line-height:18px; }
+  .term .dim { color:var(--t3); }
+  .term .you { color:var(--t2); margin-bottom:10px; }
+  .term .you b { color:var(--t1); font-weight:500; }
+  .term .ok { color:var(--done); }
+  .term .acc { color:var(--link, var(--accent)); }
+  .term .tool { margin:2px 0; }
+  .term .spacer { flex:1; }
+  .prompt { border-top:1px solid var(--line); border-bottom:1px solid var(--line); padding:6px 0; margin:6px 0 4px; color:var(--t2); }
+  .prompt .cur { display:inline-block; width:7px; height:14px; background:var(--t1); vertical-align:-2px; }
+  .status { font-size:12px; color:var(--t2); white-space:nowrap; overflow:hidden; }
+  .status .seg-s { color:var(--t3); padding:0 6px; }
+  .status .s-work { color:var(--working); }
+  .status .s-wait { color:var(--blocked); } .term .warn { color:var(--blocked); }
+  .term .sys { display:flex; align-items:center; gap:6px; color:var(--t3); font-size:12px; padding-bottom:8px; margin-bottom:8px; border-bottom:1px dashed var(--line); }
+  .info-row .k .tag { margin-right:6px; }
+  .seg-title { font-size:12px; color:var(--t3); padding:10px 0 2px; border-top:1px solid var(--line); margin-top:6px; }
+
+  /* 右侧抽屉 + 图标栏 */
+  .drawer { width:360px; flex-shrink:0; display:flex; flex-direction:column; background:var(--drawer); border-left:1px solid var(--line); }
+  [data-look="raycast"] .drawer { border-left:0; border-radius:var(--r-lg); box-shadow:0 0 0 1px var(--line); }
+  .d-head { height:44px; padding:0 14px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); }
+  [data-look="zed"] .d-head { height:36px; padding:0 10px; }
+  [data-look="macos"] .d-head { height:52px; }
+  .d-title { font-weight:600; display:flex; align-items:center; gap:8px; }
+  .d-body { flex:1; overflow:hidden; padding:12px; display:flex; flex-direction:column; gap:10px; }
+  [data-look="zed"] .d-body { padding:8px; gap:8px; }
+  .file { border:1px solid var(--line); border-radius:var(--r-lg); background:var(--raised); overflow:hidden; }
+  [data-look="zed"] .file { border-radius:var(--r); }
+  .f-head { height:32px; padding:0 10px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); font-size:12px; }
+  [data-look="zed"] .f-head { height:28px; }
+  .f-head .add { color:var(--add); } .f-head .del { color:var(--del); margin-left:6px; }
+  .lines { font-size:11.5px; line-height:19px; }
+  .ln { display:flex; gap:10px; padding:0 10px; white-space:pre; }
+  .ln .no { width:22px; text-align:right; color:var(--t3); flex-shrink:0; }
+  .ln.a { background:var(--add-bg); color:var(--add); } .ln.d { background:var(--del-bg); color:var(--del); }
+  .f-foot { padding:8px 10px; border-top:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--t2); }
+  .btn { height:28px; padding:0 10px; border-radius:var(--r); border:1px solid var(--line-strong); background:var(--raised); font-size:12px; display:inline-flex; align-items:center; gap:6px; color:var(--t1); }
+  .btn:hover { background:var(--hover); }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
+  [data-look="zed"] .btn { height:24px; }
+  [data-look="raycast"] .btn.primary { background:var(--t1); border-color:var(--t1); color:var(--win); }
+  .d-foot { padding:10px 12px; border-top:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--t2); }
+  .d-foot > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-right:8px; } .d-foot .btn { white-space:nowrap; flex:none; }
+
+  .rail { width:40px; flex-shrink:0; display:flex; flex-direction:column; align-items:center; justify-content:space-between; padding:8px 0; background:var(--rail); border-left:1px solid var(--line); }
+  [data-look="raycast"] .rail { border-left:0; }
+  .rail .stack { display:flex; flex-direction:column; gap:4px; align-items:center; }
+  .rbtn { width:30px; height:30px; border-radius:var(--r); display:inline-flex; align-items:center; justify-content:center; color:var(--t3); position:relative; }
+  .rbtn:hover { color:var(--t1); background:var(--hover); }
+  .rbtn.on { color:var(--t1); background:var(--active); }
+  [data-look="linear"] .rbtn.on::before, [data-look="zed"] .rbtn.on::before { content:""; position:absolute; left:-5px; top:7px; bottom:7px; width:2px; border-radius:1px; background:var(--accent); }
+  [data-look="macos"] .rbtn.on { color:var(--accent); background:var(--accent-soft); }
+  .rail .div { width:18px; height:1px; background:var(--line); margin:4px 0; }
+  .toast { display:none; font-size:12px; color:var(--done); }
+  .toast.show { display:inline; }
+</style>
+</head>
+<body>
+<div class="win" id="win">
+  <aside class="side" aria-label="收件箱与工作区">
+    <div class="side-top">
+      <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+      <button class="ibtn" aria-label="新建任务"><ryugi-icon name="plus" size="16"></ryugi-icon></button>
+    </div>
+    <label class="search" id="search">
+      <ryugi-icon name="search" size="14"></ryugi-icon>
+      <input id="q" type="text" placeholder="搜索会话" aria-label="搜索会话">
+      <button class="clear" id="clear" aria-label="清除搜索"><ryugi-icon name="x" size="13"></ryugi-icon></button>
+    </label>
+    <div class="results" id="results"><span>搜索结果</span><span class="mono" id="results-n"></span></div>
+    <div class="seg" role="tablist" id="seg">
+      <button role="tab"><ryugi-icon name="inbox" size="13"></ryugi-icon>收件箱<span class="count">3</span></button>
+      <button role="tab" class="on"><ryugi-icon name="folder" size="13"></ryugi-icon>工作区</button>
+    </div>
+    <div class="tree">
+      <div class="group"><span>steer</span><span class="mono">2</span></div>
+      <button class="row on" data-sel="t4"><span class="st working"></span><span class="tag">A</span><span class="title" data-content="把 18 个颜色角色映射到 gpui-base 的 ColorToken，并补上状态四色">设计令牌与组件库调研</span><span class="meta mono">t4</span></button>
+      <button class="row child" data-sel="t6"><span class="st blocked"></span><span class="tag">C</span><span class="title" data-content="是否允许修改 steer-kit/badge.ts？审查发现角标对比度不足">审查令牌与对比度</span><span class="meta warn">待确认</span></button>
+      <button class="row child" data-sel="t7"><span class="st done"><ryugi-icon name="check" size="11"></ryugi-icon></span><span class="tag">X</span><span class="title" data-content="对比度测试 12 项全部通过，结果写在 reports/contrast.md">补令牌对比度测试</span><span class="meta">已汇报</span></button>
+      <button class="row child last" data-sel="t8"><span class="st working"></span><span class="tag">X</span><span class="title" data-content="实现 steer-kit/badge.ts，状态徽章四态">实现 Badge 组件</span><span class="meta mono">t8</span></button>
+      <button class="row"><span class="st done"><ryugi-icon name="check" size="11"></ryugi-icon></span><span class="tag">D</span><span class="title" data-content="droid 的 statusLine 传入 context.display，会话刚开时为 null">状态栏适配层原型</span><span class="meta">已完成</span></button>
+      <div class="group"><span>pingate</span><span class="mono">1</span></div>
+      <button class="row"><span class="st blocked"></span><span class="tag">C</span><span class="title" data-content="按应用固定出口时，DNS 查询绕过代理直连 223.5.5.5">DNS 泄漏拦截单测</span><span class="meta warn">待确认</span></button>
+      <button class="row archived"><span class="st"><ryugi-icon name="rotate-ccw" size="11"></ryugi-icon></span><span class="tag">C</span><span class="title" data-content="Sparkle 更新包签名校验失败，EdDSA 公钥与 appcast 不一致">自动更新签名校验</span><span class="wake">恢复</span></button>
+      <div class="group"><span>CF-Server-Monitor<span class="machine"><ryugi-icon name="server" size="11"></ryugi-icon>vps</span></span><span class="mono">1</span></div>
+      <button class="row"><span class="st blocked"></span><span class="tag">X</span><span class="title" data-content="wrangler d1 migrations apply --remote 会新增 alerts.threshold_ms 列">D1 迁移：告警阈值列</span><span class="meta warn">待确认</span></button>
+      <button class="row"><span class="st idle"></span><span class="tag">V</span><span class="title" data-content="告警阈值从固定 500ms 改为按路由 P95 动态计算">Workers 告警阈值重构</span><span class="meta mono">昨天</span></button>
+      <div class="empty" id="empty">没有匹配的会话</div>
+    </div>
+    <div class="side-foot">
+      <button class="ibtn" aria-label="设置"><ryugi-icon name="settings" size="15"></ryugi-icon></button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="top" id="crumb">
+      
+      <span class="branch mono"><ryugi-icon name="git-branch" size="12"></ryugi-icon>worktree/ui-kit</span>
+      <span class="sep">·</span><span class="task">设计令牌与组件库调研</span><span class="tid mono">t4</span>
+    </header>
+    <section class="term mono" aria-label="终端" id="term">
+      <div class="you">&gt; <b>按 DESIGN.md 把 18 个颜色角色映射到 gpui-base 的 ColorToken，并补上状态四色</b></div>
+      <div class="tool"><span class="ok">✓</span> 读取 <span class="acc">vendor/gpui-kit/crates/base/src/theme_tokens.rs</span> <span class="dim">· 185 行</span></div>
+      <div class="tool"><span class="ok">✓</span> 读取 <span class="acc">DESIGN.md</span> <span class="dim">· 令牌 42 个</span></div>
+      <div class="tool"><span class="ok">✓</span> 编辑 <span class="acc">steer-kit/tokens.ts</span> <span class="dim">· +38 −6</span></div>
+      <div class="tool"><span class="ok">✓</span> 运行 <span class="acc">bun test tokens</span> <span class="dim">· 12 通过</span></div>
+      <div class="tool" style="margin-top:10px">状态四色已与强调色拉开 15° 以上色相，并保留形状区分：</div>
+      <div class="tool dim">  working ● · blocked ◆ · done ✓ · idle ○</div>
+      <div class="tool" style="margin-top:6px"><span class="acc">◐</span> 正在生成浅色主题对比度报告…</div>
+      <div class="spacer"></div>
+      <div class="prompt">&gt; <span class="cur"></span></div>
+      <div class="status"><span class="s-work">● 运行中</span><span class="seg-s">│</span>Gemini 4 Neon · high<span class="seg-s">│</span>Context 34%<span class="seg-s">│</span>5h 19% · 7d 80%</div>
+    </section>
+  </main>
+
+  <aside class="drawer" aria-label="右侧面板">
+    <!-- 变更 -->
+    <section class="panel" data-panel="changes">
+      <div class="d-head">
+        <span class="d-title"><ryugi-icon name="git-compare" size="14"></ryugi-icon>变更</span>
+        <span class="toast" id="toast">已发给 t4</span>
+      </div>
+      <div class="d-tabs" role="tablist">
+        <button role="tab" class="on" data-ctab="uncommitted">未提交 <span class="mono dim-n" id="scope-n">3</span></button>
+        <button role="tab" data-ctab="commits">提交记录</button>
+      </div>
+      <div class="scope" id="scope"><button class="sc on" data-scope="t4">worktree/ui-kit</button><button class="sc" data-scope="t7">ui-kit-tests <span class="mono">t7</span></button><button class="sc" data-scope="t8">ui-kit-badge <span class="mono">t8</span></button></div>
+      <div class="d-body" data-cview="uncommitted">
+        <div class="sv" data-sv="t4">
+        <div class="file">
+          <div class="f-head mono"><span>steer-kit/tokens.ts</span><span><span class="add">+38</span><span class="del">−6</span></span></div>
+          <div class="lines mono">
+            <div class="ln"><span class="no">21</span><span>export const status = {</span></div>
+            <div class="ln d"><span class="no">22</span><span>-  busy: "#2563eb",</span></div>
+            <div class="ln a"><span class="no">22</span><span>+  working: lch(62, 48, 270),</span></div>
+            <div class="ln a"><span class="no">23</span><span>+  blocked: lch(78, 62, 75),</span></div>
+            <div class="ln a"><span class="no">24</span><span>+  done: lch(72, 50, 150),</span></div>
+            <div class="ln"><span class="no">25</span><span>}</span></div>
+          </div>
+          <div class="f-foot"><span>第 22–24 行</span><button class="btn" id="send"><ryugi-icon name="undo-2" size="12"></ryugi-icon>退回修改</button></div>
+        </div>
+        <div class="file">
+          <div class="f-head mono"><span>DESIGN.md</span><span><span class="add">+14</span><span class="del">−2</span></span></div>
+          <div class="lines mono">
+            <div class="ln a"><span class="no">48</span><span>+ 状态色与强调色色相差 ≥ 15°</span></div>
+            <div class="ln a"><span class="no">49</span><span>+ 状态必须颜色 + 形状双编码</span></div>
+          </div>
+        </div>
+        <div class="file"><div class="f-head mono"><span>steer-kit/badge.ts</span><span><span class="add">+22</span><span class="del">−0</span></span></div></div>
+        </div>
+        <div class="sv hide" data-sv="t7">
+        <div class="file">
+          <div class="f-head mono"><span>tests/contrast.test.ts</span><span><span class="add">+64</span><span class="del">−0</span></span></div>
+          <div class="lines mono">
+            <div class="ln a"><span class="no">1</span><span>+ import { ratio } from "../steer-kit/contrast";</span></div>
+            <div class="ln a"><span class="no">2</span><span>+ import tokens from "../steer-kit/tokens";</span></div>
+            <div class="ln a"><span class="no">8</span><span>+ test("muted_foreground ≥ 4.5 on background", () =&gt; {</span></div>
+          </div>
+        </div>
+        <div class="file"><div class="f-head mono"><span>reports/contrast.md</span><span><span class="add">+28</span><span class="del">−0</span></span></div></div>
+        </div>
+        <div class="sv hide" data-sv="t8">
+        <div class="file">
+          <div class="f-head mono"><span>steer-kit/badge.ts</span><span><span class="add">+22</span><span class="del">−0</span></span></div>
+          <div class="lines mono">
+            <div class="ln a"><span class="no">1</span><span>+ import { status } from "./tokens";</span></div>
+            <div class="ln a"><span class="no">3</span><span>+ export type BadgeState = "working" | "blocked" | "done" | "idle";</span></div>
+            <div class="ln a"><span class="no">5</span><span>+ const shape = { working: "●", blocked: "◆", done: "✓", idle: "○" };</span></div>
+          </div>
+          <div class="f-foot"><span>第 5 行</span><button class="btn"><ryugi-icon name="undo-2" size="12"></ryugi-icon>退回修改</button></div>
+        </div>
+        </div>
+      </div>
+      <div class="d-body hide" data-cview="commits">
+        <div class="commit"><span class="c-dot"></span><div class="c-main"><div class="c-msg">补充状态四色与对比度规则</div><div class="c-meta mono">a41c9e2 · Antigravity · 8 分钟前</div></div><span class="c-stat mono"><span class="add">+52</span> <span class="del">−8</span></span></div>
+        <div class="commit"><span class="c-dot"></span><div class="c-main"><div class="c-msg">steer-kit：建立令牌目录与 tokens.ts</div><div class="c-meta mono">7be0d31 · Antigravity · 31 分钟前</div></div><span class="c-stat mono"><span class="add">+120</span> <span class="del">−0</span></span></div>
+        <div class="commit"><span class="c-dot"></span><div class="c-main"><div class="c-msg">从 main 切出 worktree/ui-kit</div><div class="c-meta mono">e19f4a0 · 你 · 1 小时前</div></div><span class="c-stat mono">—</span></div>
+        <div class="c-base mono">基于 main · 领先 2 个提交</div>
+      </div>
+      <div class="d-foot"><span class="mono" id="scope-foot">worktree/ui-kit · 3 个未暂存</span><button class="btn primary">暂存并提交</button></div>
+    </section>
+
+    <!-- 文件 -->
+    <section class="panel hide" data-panel="files">
+      <div class="d-head"><span class="d-title"><ryugi-icon name="folder" size="14"></ryugi-icon>文件</span></div>
+      <label class="search fsearch"><ryugi-icon name="search" size="14"></ryugi-icon><input type="text" placeholder="搜索文件名或内容" aria-label="搜索文件"></label>
+      <div class="ftree mono">
+        <div class="fnode dir"><ryugi-icon name="chevron-down" size="12"></ryugi-icon><ryugi-icon name="folder-open" size="13"></ryugi-icon>steer-kit</div>
+        <div class="fnode l2 on"><span class="fmod">M</span>tokens.ts</div>
+        <div class="fnode l2"><span class="fmod add">A</span>badge.ts</div>
+        <div class="fnode l2"><span class="fmod"></span>index.ts</div>
+        <div class="fnode dir"><ryugi-icon name="chevron-right" size="12"></ryugi-icon><ryugi-icon name="folder" size="13"></ryugi-icon>vendor</div>
+        <div class="fnode"><span class="fmod">M</span>DESIGN.md</div>
+        <div class="fnode"><span class="fmod"></span>AGENTS.md</div>
+        <div class="fnode"><span class="fmod"></span>Cargo.toml</div>
+      </div>
+      <div class="fpreview">
+        <div class="f-head mono"><span>steer-kit/tokens.ts</span><button class="btn">用编辑器打开</button></div>
+        <div class="lines mono">
+          <div class="ln"><span class="no">19</span><span>// 状态四色：颜色 + 形状双编码</span></div>
+          <div class="ln"><span class="no">20</span><span>// 与强调色色相差 ≥ 15°</span></div>
+          <div class="ln"><span class="no">21</span><span>export const status = {</span></div>
+          <div class="ln"><span class="no">22</span><span>  working: lch(62, 48, 270),</span></div>
+          <div class="ln"><span class="no">23</span><span>  blocked: lch(78, 62, 75),</span></div>
+          <div class="ln"><span class="no">24</span><span>  done: lch(72, 50, 150),</span></div>
+          <div class="ln"><span class="no">25</span><span>  idle: lch(60, 4, 270),</span></div>
+          <div class="ln"><span class="no">26</span><span>}</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 会话信息 -->
+    <section class="panel hide" data-panel="info">
+      <div class="d-head"><span class="d-title"><ryugi-icon name="info" size="14"></ryugi-icon>会话信息</span></div>
+      <div class="d-body scroll">
+        <div class="info-card" id="basic">
+          <div class="info-row"><span class="k">Agent</span><span class="v"><span class="tag">A</span>Antigravity CLI</span></div>
+          <div class="info-row"><span class="k">模型</span><span class="v">Gemini 4 Neon · 推理 高</span></div>
+          <div class="info-row"><span class="k">状态</span><span class="v"><span class="st working"></span>运行中</span></div>
+          <div class="info-row"><span class="k">上下文</span><span class="v mono">34% · 356K / 1,048K</span></div>
+          <div class="info-row"><span class="k">开始</span><span class="v mono">22:41 · 已运行 12 分</span></div>
+          <div class="info-row"><span class="k">终端</span><span class="v mono">t4</span></div>
+        </div>
+        <div class="info-card summary">
+          <div class="sum-head"><span>子 Agent</span><span class="mono">3</span></div>
+          <div class="sum-row"><span class="sum-i"><span class="st working"></span>运行中 1</span><span class="sum-i"><span class="st blocked"></span>待确认 1</span><span class="sum-i"><span class="st done"><ryugi-icon name="check" size="11"></ryugi-icon></span>已汇报 1</span></div>
+          <div class="sum-rule mono">规则：Codex / Claude Code · 最多 3 个 · 可写须新建 worktree</div>
+        </div>
+        <div class="info-card collab">
+          <div class="card-title"><span>协作记录</span><span class="mono">由 t4 调度</span></div>
+          <div class="ev"><span class="t mono">22:46</span><span class="st working"></span><div class="ev-main">t4 委派 <b>审查令牌与对比度</b> <span class="mono dim-n">t6</span><div class="ev-sub">reviewer 模板 · Claude Code · 只读</div></div></div>
+          <div class="ev"><span class="t mono">22:47</span><span class="st working"></span><div class="ev-main">t4 委派 <b>补令牌对比度测试</b> <span class="mono dim-n">t7</span><div class="ev-sub">Codex · 可写 · worktree/ui-kit-tests</div></div></div>
+          <div class="ev"><span class="t mono">22:47</span><span class="st working"></span><div class="ev-main">t4 委派 <b>实现 Badge 组件</b> <span class="mono dim-n">t8</span><div class="ev-sub">Codex · 可写 · worktree/ui-kit-badge</div></div></div>
+          <div class="ev"><span class="t mono">22:51</span><span class="st done"><ryugi-icon name="check" size="11"></ryugi-icon></span><div class="ev-main">t7 汇报：12 项全部通过<div class="ev-sub"><a>reports/contrast.md</a></div></div></div>
+          <div class="ev"><span class="t mono">22:53</span><span class="st blocked"></span><div class="ev-main">t6 待确认：是否允许修改 badge.ts</div></div><span id="ev-tail"></span>
+        </div>
+        <div class="info-card">
+          <div class="info-row"><span class="k">分支</span><span class="v mono">worktree/ui-kit</span></div>
+          <div class="info-row"><span class="k">基于</span><span class="v mono">main · 领先 2</span></div>
+          <div class="info-row"><span class="k">目录</span><span class="v mono path">~/Code/steer/.worktrees/ui-kit</span></div>
+          <div class="info-row"><span class="k">机器</span><span class="v">本机</span></div>
+          <div class="info-row"><span class="k">标签</span><span class="v tags"><span class="tagchip">task=ui-kit</span><span class="tagchip">area=design</span><span class="tagchip add">+ 标签</span></span></div>
+        </div>
+      </div>
+      <div class="d-foot"><span class="menu-wrap"><button class="btn" id="more" aria-label="更多"><ryugi-icon name="ellipsis" size="12"></ryugi-icon></button>
+        <div class="menu" id="menu"><button class="mi" data-ov="delegate"><ryugi-icon name="git-fork" size="13"></ryugi-icon>委派子任务…</button><button class="mi" data-ov="rules"><ryugi-icon name="list-checks" size="13"></ryugi-icon>协作规则…</button><div class="msep"></div><button class="mi"><ryugi-icon name="copy" size="13"></ryugi-icon>复制恢复命令</button><button class="mi"><ryugi-icon name="folder-open" size="13"></ryugi-icon>在 Finder 中显示</button></div></span>
+        <span class="info-actions"><button class="btn primary" data-ov="handoff"><ryugi-icon name="arrow-right-left" size="12"></ryugi-icon>交接…</button></span></div>
+    </section>
+    <section class="panel hide" data-panel="info-child">
+      <div class="d-head"><span class="d-title"><ryugi-icon name="info" size="14"></ryugi-icon>会话信息</span></div>
+      <div class="d-body scroll">
+        <div class="info-card">
+          <div class="info-row"><span class="k">父会话</span><span class="v"><a class="plink" data-sel="t4"><span class="mono">t4</span> 设计令牌与组件库调研</a></span></div>
+          <div class="info-row"><span class="k">任务</span><span class="v">实现 Badge 组件</span></div>
+          <div class="info-row"><span class="k">汇报方式</span><span class="v mono">hc send t4</span></div>
+        </div>
+        <div class="info-card">
+          <div class="info-row"><span class="k">Agent</span><span class="v"><span class="tag">X</span>Codex</span></div>
+          <div class="info-row"><span class="k">模型</span><span class="v mono">deepseek-v4.1-flash</span></div>
+          <div class="info-row"><span class="k">状态</span><span class="v"><span class="st working"></span>运行中 · 第 3 轮</span></div>
+          <div class="info-row"><span class="k">权限</span><span class="v">可写</span></div>
+        </div>
+        <div class="info-card">
+          <div class="info-row"><span class="k">分支</span><span class="v mono">worktree/ui-kit-badge</span></div>
+          <div class="info-row"><span class="k">基于</span><span class="v mono">worktree/ui-kit</span></div>
+          <div class="info-row"><span class="k">目录</span><span class="v mono path">~/Code/steer/.worktrees/ui-kit-badge</span></div>
+          <div class="info-row"><span class="k">终端</span><span class="v mono">t8 · 开始 22:47</span></div>
+        </div>
+      </div>
+      <div class="d-foot"><button class="btn" aria-label="更多"><ryugi-icon name="ellipsis" size="12"></ryugi-icon></button><span class="info-actions"><button class="btn"><ryugi-icon name="circle-x" size="12"></ryugi-icon>关闭</button><button class="btn primary"><ryugi-icon name="square" size="12"></ryugi-icon>中断当前轮</button></span></div>
+    </section>
+  </aside>
+
+  <nav class="rail" aria-label="面板">
+    <div class="stack">
+      <button class="rbtn on" data-open="changes" aria-label="变更"><ryugi-icon name="git-compare" size="16"></ryugi-icon></button>
+      <button class="rbtn" data-open="files" aria-label="文件"><ryugi-icon name="folder" size="16"></ryugi-icon></button>
+      <button class="rbtn" data-open="info" aria-label="会话信息"><ryugi-icon name="info" size="16"></ryugi-icon></button>
+    </div>
+    <button class="rbtn" aria-label="收起抽屉"><ryugi-icon name="panel-right" size="16"></ryugi-icon></button>
+  </nav>
+  <div class="scrim" id="ov-delegate" role="dialog" aria-label="委派子任务">
+    <div class="sheet">
+      <div class="sheet-head"><div><div class="sheet-title">委派子任务</div><div class="sheet-sub">由 t4 设计令牌与组件库调研 委派 · 子 Agent 随 t4 结束</div></div><button class="ibtn" data-close aria-label="关闭"><ryugi-icon name="x" size="14"></ryugi-icon></button></div>
+      <div class="sheet-body">
+        <div><div class="field-l">角色</div><div class="chips">
+          <button class="chip on">reviewer <span class="sub">审查</span></button><button class="chip">simplifier <span class="sub">简化</span></button><button class="chip">implementer <span class="sub">实现</span></button><button class="chip">不使用模板</button></div></div>
+        <div><div class="field-l">Agent</div><div class="chips">
+          <button class="chip"><span class="tag">A</span>Antigravity</button><button class="chip on"><span class="tag">C</span>Claude Code</button><button class="chip"><span class="tag">X</span>Codex</button><button class="chip"><span class="tag">D</span>droid</button><button class="chip"><span class="tag">V</span>Devin</button></div></div>
+        <div><div class="field-l">任务</div><div class="ta">只审查 steer-kit/tokens.ts 的颜色令牌：对比度、命名是否与 DESIGN.md 一致。不改文件，结论写到 reports/review-tokens.md。</div></div>
+        <div class="opts">
+          <div><div class="field-l">权限</div><div class="chips" id="perm"><button class="chip on" data-v="ro">只读</button><button class="chip" data-v="rw">可写</button></div></div>
+          <div><div class="field-l">目录</div><div class="chips" id="dir"><button class="chip on" data-v="cur">当前 worktree</button><button class="chip" data-v="new">新建 worktree</button></div></div>
+          <div><div class="field-l">机器</div><div class="chips"><button class="chip on"><ryugi-icon name="monitor" size="12"></ryugi-icon>本机</button><button class="chip"><ryugi-icon name="server" size="12"></ryugi-icon>vps</button></div></div>
+        </div>
+        <div class="warnline" id="conflict"><ryugi-icon name="triangle-alert" size="12"></ryugi-icon>可写的子 Agent 与 t4 共用目录，可能同时修改同一文件；建议新建 worktree</div>
+        <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>完成或受阻时向 t4 汇报<span class="sub mono">hc send t4</span></div>
+      </div>
+      <div class="cmd mono"><span class="k">执行命令</span>  hc run --bg --name review-tokens --cwd ~/Code/steer/.worktrees/ui-kit reviewer "只审查 steer-kit/tokens.ts … 完成或受阻时用 hc send t4 汇报"</div>
+      <div class="sheet-foot"><button class="btn" data-close>取消</button><button class="btn primary">委派</button></div>
+    </div>
+  </div>
+  <div class="scrim" id="ov-rules" role="dialog" aria-label="协作规则">
+    <div class="sheet">
+      <div class="sheet-head"><div><div class="sheet-title">协作规则</div><div class="sheet-sub">Antigravity 预设 · 启动会话时随 hc 提示一起注入，由主 Agent 自行遵守</div></div><button class="ibtn" data-close aria-label="关闭"><ryugi-icon name="x" size="14"></ryugi-icon></button></div>
+      <div class="sheet-body">
+        <div><div class="field-l">允许调用的子 Agent</div><div class="chips multi"><button class="chip on"><span class="tag">X</span>Codex</button><button class="chip on"><span class="tag">C</span>Claude Code</button><button class="chip"><span class="tag">D</span>droid</button><button class="chip"><span class="tag">V</span>Devin</button><button class="chip"><span class="tag">A</span>Antigravity</button></div></div>
+        <div class="opts">
+          <div><div class="field-l">同时运行上限</div><div class="stepper"><button class="btn" aria-label="减少">−</button><span class="mono">3</span><button class="btn" aria-label="增加">+</button></div></div>
+          <div><div class="field-l">默认权限</div><div class="chips"><button class="chip on">只读</button><button class="chip">可写</button></div></div>
+        </div>
+        <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>可写子任务必须在新建 worktree 中运行</div>
+        <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>子 Agent 不得再委派</div>
+        <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>长结果写入文件，汇报只发路径</div>
+      </div>
+      <div class="cmd mono"><span class="k">注入内容</span>  你运行在 Steer 中，可通过 hc 调度其他 CLI Agent，先运行 hc --skill 了解用法。只可调用 codex、claude；同时最多 3 个；默认只读；可写任务先 git worktree add .worktrees/&lt;名称&gt; 并在其中启动；子 Agent 不得再委派；长结果写文件后用 hc send 发送路径。</div>
+      <div class="sheet-foot"><button class="btn" data-close>取消</button><button class="btn primary">保存</button></div>
+    </div>
+  </div>
+  <div class="scrim" id="ov-handoff" role="dialog" aria-label="交接会话">
+    <div class="sheet">
+      <div class="sheet-head"><div><div class="sheet-title">交接给另一个 Agent</div><div class="sheet-sub">t4 设计令牌与组件库调研 · 当前 Antigravity · 5h 额度剩余 19%</div></div><button class="ibtn" data-close aria-label="关闭"><ryugi-icon name="x" size="14"></ryugi-icon></button></div>
+      <div class="sheet-body">
+        <div><div class="field-l">接手 Agent</div><div class="chips">
+          <button class="chip"><span class="tag">A</span>Antigravity</button><button class="chip on"><span class="tag">C</span>Claude Code</button><button class="chip"><span class="tag">X</span>Codex</button><button class="chip"><span class="tag">D</span>droid</button><button class="chip"><span class="tag">V</span>Devin</button></div></div>
+        <div><div class="field-l">接手前先读</div>
+          <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>完整历史<span class="sub mono">Antigravity · 86 轮 · 约 412K token</span></div>
+          <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>当前改动<span class="sub mono">3 个文件 +74 −8</span></div>
+          <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>协作记录<span class="sub mono">t6 · t7 · t8</span></div>
+          <div class="fit"><ryugi-icon name="circle-check" size="12"></ryugi-icon>Claude Code 上下文 1M，可一次读完</div>
+        </div>
+        <div><div class="field-l">读完之后</div>
+          <div class="check"><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>先复述目标、已定决定、你的纠正和未完成事项，等你确认再继续</div>
+        </div>
+        <div><div class="field-l">补充说明</div><div class="ta">继续完成浅色主题对比度报告，状态色取值以 DESIGN.md 附录为准。</div></div>
+        <div class="keep"><ryugi-icon name="history" size="12"></ryugi-icon>仍是 t4 这个会话：分支、目录、子 Agent 不变；Antigravity 原会话保留，额度恢复后可交回</div>
+      </div>
+      <div class="cmd mono"><span class="k">执行命令</span>  导出 .steer/sessions/t4/history.md（86 轮）→ 在 t4 原位启动 claude "你接手 t4。先完整阅读 .steer/sessions/t4/history.md，再复述目标、已定决定、用户纠正和未完成事项，等用户确认后再继续"</div>
+      <div class="sheet-foot"><button class="btn" data-close>取消</button><button class="btn primary">交接</button></div>
+    </div>
+  </div>
+</div>
+<script>
+  (function () {
+    var root = document.documentElement;
+    var look = (window.ryugiProps || {}).look || "linear";
+    root.setAttribute("data-look", look);
+    function applyMode(v) { root.setAttribute("data-mode", v || "dark"); }
+    var fixed = (window.ryugiProps || {}).mode;
+    applyMode(fixed || (window.ryugiTweaks || {}).appearance);
+    document.addEventListener("ryugi-tweaks", function (e) { if (!fixed) applyMode(e.detail && e.detail.appearance); });
+
+    // 会话搜索：标题命中高亮；内容命中显示片段；分组无结果则隐藏
+    var q = document.getElementById("q"), box = document.getElementById("search");
+    var rowsEl = Array.prototype.slice.call(document.querySelectorAll(".tree .row"));
+    rowsEl.forEach(function (r) {
+      var t = r.querySelector(".title"); t.dataset.raw = t.textContent;
+      var body = document.createElement("span"); body.className = "body"; t.before(body); body.appendChild(t);
+      var sn = document.createElement("span"); sn.className = "snippet"; body.appendChild(sn); r._sn = sn;
+    });
+    function esc(x) { return x.replace(/[&<>]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]; }); }
+    function mark(text, k) { var i = text.toLowerCase().indexOf(k.toLowerCase()); return i < 0 ? esc(text) : esc(text.slice(0, i)) + '<span class="hit">' + esc(text.slice(i, i + k.length)) + "</span>" + esc(text.slice(i + k.length)); }
+    function around(text, k) {
+      var i = text.toLowerCase().indexOf(k.toLowerCase()); if (i <= 12) return text;
+      var from = i - 12, cut = text.slice(from, i), b = cut.search(/[\s，。、；：,.;:]/);
+      if (b >= 0) from += b + 1; else { while (from < i && /[A-Za-z0-9_]/.test(text[from - 1] || "") && /[A-Za-z0-9_]/.test(text[from])) from++; }
+      return "…" + text.slice(from);
+    }
+    function run() {
+      var k = q.value.trim(); box.classList.toggle("has-q", !!k); var any = false, n = 0;
+      rowsEl.forEach(function (r) {
+        var t = r.querySelector(".title"), raw = t.dataset.raw, c = t.dataset.content || "";
+        var inTitle = k && raw.toLowerCase().indexOf(k.toLowerCase()) >= 0;
+        var inBody = k && !inTitle && c.toLowerCase().indexOf(k.toLowerCase()) >= 0;
+        var show = !k || inTitle || inBody; any = any || show;
+        r.classList.toggle("hide", !show); t.innerHTML = inTitle ? mark(raw, k) : esc(raw);
+        r._sn.innerHTML = inBody ? mark(around(c, k), k) : ""; r._sn.classList.toggle("show", !!inBody); r.classList.toggle("two", !!inBody);
+        if (show && k) n++;
+      });
+      document.querySelectorAll(".tree .group").forEach(function (g) {
+        var n = g.nextElementSibling, vis = false;
+        while (n && !n.classList.contains("group") && !n.classList.contains("empty")) { if (n.classList.contains("row") && !n.classList.contains("hide")) vis = true; n = n.nextElementSibling; }
+        g.classList.toggle("hide", !vis);
+      });
+      document.getElementById("empty").classList.toggle("show", !any);
+      document.getElementById("seg").classList.toggle("hide", !!k);
+      document.getElementById("results").classList.toggle("show", !!k);
+      document.getElementById("results-n").textContent = n + " 个会话";
+    }
+    q.addEventListener("input", run);
+    document.getElementById("clear").addEventListener("click", function (e) { e.preventDefault(); q.value = ""; run(); q.focus(); });
+    var preset = (window.ryugiProps || {}).query; if (preset) { q.value = preset; run(); }
+
+    // 右侧面板切换
+    function openPanel(name) {
+      if (name === "info" && document.querySelector('.tree .row.on') && document.querySelector('.tree .row.on').dataset.sel === "t8") name = "info-child";
+      document.querySelectorAll(".panel").forEach(function (p) { p.classList.toggle("hide", p.dataset.panel !== name); });
+      document.querySelectorAll(".rbtn[data-open]").forEach(function (b) { b.classList.toggle("on", b.dataset.open === name.replace("-child", "")); });
+    }
+    document.querySelectorAll(".rbtn[data-open]").forEach(function (b) { b.addEventListener("click", function () { openPanel(b.dataset.open); }); });
+    document.querySelectorAll("[data-ctab]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        document.querySelectorAll("[data-ctab]").forEach(function (x) { x.classList.toggle("on", x === b); });
+        document.querySelectorAll("[data-cview]").forEach(function (v) { v.classList.toggle("hide", v.dataset.cview !== b.dataset.ctab); });
+      });
+    });
+    var props0 = window.ryugiProps || {};
+    if (props0.panel) openPanel(props0.panel);
+
+    // 委派 / 交接 浮层
+    function openOv(n) { document.querySelectorAll(".scrim").forEach(function (o) { o.classList.toggle("show", o.id === "ov-" + n); }); }
+    document.querySelectorAll("[data-ov]").forEach(function (b) { b.addEventListener("click", function () { openOv(b.dataset.ov); }); });
+    document.querySelectorAll("[data-close]").forEach(function (b) { b.addEventListener("click", function () { openOv(""); }); });
+    document.querySelectorAll(".chips").forEach(function (g) { g.addEventListener("click", function (e) { var c = e.target.closest(".chip"); if (!c) return; g.querySelectorAll(".chip").forEach(function (x) { x.classList.toggle("on", x === c); }); }); });
+    function conflict() {
+      var rw = document.querySelector('#perm .chip.on').dataset.v === "rw", cur = document.querySelector('#dir .chip.on').dataset.v === "cur";
+      document.getElementById("conflict").classList.toggle("show", rw && cur);
+    }
+    ["perm","dir"].forEach(function (id) { document.getElementById(id).addEventListener("click", function () { setTimeout(conflict, 0); }); });
+    if (props0.perm === "rw") { document.querySelector('#perm [data-v="rw"]').click(); }
+    var more = document.getElementById("more");
+    more.addEventListener("click", function (e) { e.stopPropagation(); document.getElementById("menu").classList.toggle("show"); });
+    document.querySelectorAll(".mi[data-ov]").forEach(function (m) { m.addEventListener("click", function () { document.getElementById("menu").classList.remove("show"); }); });
+    document.querySelectorAll(".chips.multi").forEach(function (g) { g.addEventListener("click", function (e) { var c = e.target.closest(".chip"); if (c) { e.stopImmediatePropagation(); c.classList.toggle("on"); } }, true); });
+
+    // 子 Agent 视图
+    var parentCrumb = document.getElementById("crumb").innerHTML, parentTerm = document.getElementById("term").innerHTML;
+    var childCrumb = '<span class="crumb-parent mono" data-sel="t4">t4</span><span class="sep">›</span><span class="branch mono"><ryugi-icon name="git-branch" size="12"></ryugi-icon>worktree/ui-kit-badge</span><span class="sep">·</span><span class="task">实现 Badge 组件</span><span class="tid mono">t8</span>';
+    var childTerm = '<div class="you"><span class="hc-tag">&lt;hc from="t4 设计令牌与组件库调研" reach="hc send t4 when done or stuck"&gt;</span><br><b>在 .worktrees/ui-kit-badge 实现 steer-kit/badge.ts：状态徽章四态，颜色 + 形状双编码，颜色只读 DESIGN.md 令牌。完成后跑 bun test badge。</b></div>'
+      + '<div class="tool"><span class="ok">✓</span> 读取 <span class="acc">DESIGN.md</span> <span class="dim">· status 四色</span></div>'
+      + '<div class="tool"><span class="ok">✓</span> 新建 <span class="acc">steer-kit/badge.ts</span> <span class="dim">· +22</span></div>'
+      + '<div class="tool"><span class="acc">◐</span> 运行 <span class="acc">bun test badge</span> <span class="dim">…</span></div>'
+      + '<div class="spacer"></div><div class="prompt">&gt; <span class="cur"></span></div>'
+      + '<div class="status"><span class="s-work">● 运行中</span><span class="seg-s">│</span>deepseek-v4.1-flash<span class="seg-s">│</span>Context 12%</div>';
+    function select(id) {
+      document.querySelectorAll(".tree .row").forEach(function (r) { r.classList.toggle("on", r.dataset.sel === id); });
+      var child = id === "t8";
+      document.getElementById("crumb").innerHTML = child ? childCrumb : parentCrumb;
+      document.getElementById("term").innerHTML = child ? childTerm : parentTerm;
+      var infoOpen = !document.querySelector('[data-panel="info"]').classList.contains("hide") || !document.querySelector('[data-panel="info-child"]').classList.contains("hide");
+      if (infoOpen) { document.querySelector('[data-panel="info"]').classList.toggle("hide", child); document.querySelector('[data-panel="info-child"]').classList.toggle("hide", !child); }
+      if (typeof setScope === "function") setScope(child ? "t8" : "t4");
+      if (window.customElements && customElements.upgrade) customElements.upgrade(document.body);
+    }
+    document.addEventListener("click", function (e) {
+      var r = e.target.closest("[data-sel]"); if (r && (r.dataset.sel === "t4" || r.dataset.sel === "t8")) select(r.dataset.sel);
+      if (!e.target.closest(".menu-wrap")) document.getElementById("menu").classList.remove("show");
+    });
+    var footText = { t4: "worktree/ui-kit · 3 个未暂存", t7: "worktree/ui-kit-tests · 2 个未暂存", t8: "worktree/ui-kit-badge · 1 个未暂存" };
+    var scopeN = { t4: 3, t7: 2, t8: 1 };
+    function setScope(id) {
+      document.querySelectorAll("#scope .sc").forEach(function (x) { x.classList.toggle("on", x.dataset.scope === id); });
+      document.querySelectorAll(".sv").forEach(function (v) { v.classList.toggle("hide", v.dataset.sv !== id); });
+      document.getElementById("scope-foot").textContent = footText[id];
+      document.getElementById("scope-n").textContent = scopeN[id];
+    }
+    document.querySelectorAll("#scope .sc").forEach(function (b) { b.addEventListener("click", function () { setScope(b.dataset.scope); }); });
+    if (props0.handed) {
+      var r4 = document.querySelector('.row[data-sel="t4"]');
+      r4.querySelector(".tag").textContent = "C"; r4.querySelector(".st").className = "st blocked";
+      document.getElementById("term").innerHTML =
+        '<div class="sys"><ryugi-icon name="arrow-right-left" size="12"></ryugi-icon>22:58 由 Antigravity 交接给 Claude Code · Antigravity 原会话已保留</div>'
+        + '<div class="you">&gt; <b>你接手 t4。先完整阅读 .steer/sessions/t4/history.md，再复述目标、已定决定、用户纠正和未完成事项，等用户确认后再继续</b></div>'
+        + '<div class="tool"><span class="ok">✓</span> 读取 <span class="acc">.steer/sessions/t4/history.md</span> <span class="dim">· 86 轮 · 412K token</span></div>'
+        + '<div class="tool"><span class="ok">✓</span> 读取 <span class="acc">git diff</span> <span class="dim">· 3 个文件 +74 −8</span></div>'
+        + '<div class="tool"><span class="ok">✓</span> 读取协作记录 <span class="dim">· t6 · t7 · t8</span></div>'
+        + '<div class="tool" style="margin-top:10px">我对目前进展的理解：</div>'
+        + '<div class="tool"><b>目标</b>  把 DESIGN.md 的 18 个颜色角色映射到 gpui-base 的 ColorToken，并补上状态四色。</div>'
+        + '<div class="tool"><b>已定</b>  状态色与强调色色相差至少 15°；状态用颜色 + 形状双编码；浅色正文对比度不低于 4.5:1。</div>'
+        + '<div class="tool"><b>你的纠正</b>  侧栏不显示额度；不做任何额外的服务请求。</div>'
+        + '<div class="tool"><b>已完成</b>  tokens.ts 映射（12 项测试通过）；t7 对比度测试已汇报。</div>'
+        + '<div class="tool"><b>未完成</b>  浅色主题对比度报告；t6 在等你确认能否修改 badge.ts。</div>'
+        + '<div class="tool" style="margin-top:10px"><span class="warn">◆</span> 以上理解是否准确？确认后我继续写浅色对比度报告。</div>'
+        + '<div class="spacer"></div><div class="prompt">&gt; <span class="cur"></span></div>'
+        + '<div class="status"><span class="s-wait">◆ 待确认</span><span class="seg-s">│</span>claude-opus-5-5 · high<span class="seg-s">│</span>Context 43%<span class="seg-s">│</span>5h 72% · 7d 41%</div>';
+      document.getElementById("basic").innerHTML =
+        '<div class="info-row"><span class="k">Agent</span><span class="v"><span class="tag">C</span>Claude Code</span></div>'
+        + '<div class="info-row"><span class="k">模型</span><span class="v">claude-opus-5-5 · 推理 高</span></div>'
+        + '<div class="info-row"><span class="k">状态</span><span class="v"><span class="st blocked"></span>待确认</span></div>'
+        + '<div class="info-row"><span class="k">上下文</span><span class="v mono">43% · 430K / 1,000K</span></div>'
+        + '<div class="info-row"><span class="k">终端</span><span class="v mono">t4</span></div>'
+        + '<div class="seg-title">历史</div>'
+        + '<div class="info-row"><span class="k"><span class="tag">A</span>Antigravity</span><span class="v mono">22:41–22:58 · 86 轮</span></div>'
+        + '<div class="info-row"><span class="k"><span class="tag">C</span>Claude Code</span><span class="v mono">22:58 起 · 当前</span></div>';
+      document.getElementById("ev-tail").outerHTML = '<div class="ev"><span class="t mono">22:58</span><span class="st blocked"></span><div class="ev-main">交接：Antigravity → Claude Code<div class="ev-sub">额度不足 · 已读 86 轮历史 · 等确认</div></div></div>';
+      var sc = document.querySelector("[data-panel=info] .scroll") || document.querySelector(".d-body.scroll"); if (sc) setTimeout(function () { var st = sc.querySelector(".seg-title"); sc.scrollTop = st.offsetTop - sc.offsetTop - 8; }, 0);
+    }
+    if (props0.select) select(props0.select);
+    if (props0.menu) document.getElementById("menu").classList.add("show");
+    if (props0.overlay) openOv(props0.overlay);
+    if (props0.ctab) { var tb = document.querySelector('[data-ctab="' + props0.ctab + '"]'); if (tb) tb.click(); }
+    document.getElementById("send").addEventListener("click", function () {
+      document.getElementById("toast").classList.add("show");
+    });
+  })();
+</script>
+</body>
+</html>

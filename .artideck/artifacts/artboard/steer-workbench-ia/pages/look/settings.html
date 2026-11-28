@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1280, initial-scale=1">
+<meta name="ryugi-icons" content="1">
+<title>Steer 设置</title>
+<style>
+  /* Raycast 令牌，与 workbench.html / DESIGN.md 一致 */
+  [data-mode="dark"] {
+    --link:#8fb8ff; --win:#07080a; --stage:#101114; --raised:#17181c;
+    --hover:rgba(255,255,255,.05); --active:rgba(255,255,255,.08); --line:rgba(255,255,255,.06); --line-strong:rgba(255,255,255,.11);
+    --t1:#ededef; --t2:#9c9ca3; --t3:#808088; --accent:#ff6363; --on-accent:#fff;
+    --working:#6fa8ff; --blocked:#ffb35c; --done:#59d499; --field:rgba(255,255,255,.06); --knob:#fff; --sw-off:rgba(255,255,255,.16);
+  }
+  [data-mode="light"] {
+    --link:#2160c4; --win:#e9e9ec; --stage:#fff; --raised:#fff;
+    --hover:rgba(0,0,0,.04); --active:rgba(0,0,0,.065); --line:rgba(0,0,0,.07); --line-strong:rgba(0,0,0,.12);
+    --t1:#16161a; --t2:#5a5a63; --t3:#67676f; --accent:#bf2f36; --on-accent:#fff;
+    --working:#2160c4; --blocked:#945800; --done:#116f47; --field:rgba(0,0,0,.04); --knob:#fff; --sw-off:rgba(0,0,0,.16);
+  }
+  :root { --row:36px; --r:8px; --r-lg:12px; --gap:8px; --font:-apple-system,"Inter","PingFang SC",sans-serif; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; width:1280px; height:800px; overflow:hidden; }
+  body { font-family:var(--font); font-size:13px; line-height:1.5; color:var(--t1); background:var(--win); -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums; }
+  button { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; }
+  .mono { font-family:"JetBrains Mono","SF Mono",Menlo,monospace; }
+  .win { width:1280px; height:800px; display:flex; padding:var(--gap); gap:var(--gap); }
+
+  /* 左栏：设置分类 */
+  .side { width:248px; flex-shrink:0; display:flex; flex-direction:column; }
+  .side-top { height:44px; padding:0 6px; display:flex; align-items:center; }
+  .lights { display:flex; gap:8px; } .lights i { width:12px; height:12px; border-radius:50%; display:block; }
+  .lights i:nth-child(1){background:#ff5f57} .lights i:nth-child(2){background:#febc2e} .lights i:nth-child(3){background:#28c840}
+  .back { margin:4px 4px 8px; height:32px; padding:0 8px; border-radius:var(--r); display:flex; align-items:center; gap:8px; color:var(--t2); }
+  .back:hover { background:var(--hover); }
+  .search { margin:0 4px 10px; height:32px; padding:0 10px; border-radius:var(--r); background:var(--field); display:flex; align-items:center; gap:8px; color:var(--t3); }
+  .nav { display:flex; flex-direction:column; gap:2px; padding:0 4px; }
+  .nav button { height:var(--row); padding:0 10px; border-radius:var(--r); display:flex; align-items:center; gap:10px; color:var(--t1); text-align:left; }
+  .nav button:hover { background:var(--hover); }
+  .nav button.on { background:var(--active); font-weight:500; }
+  .nav button svg, .nav button ryugi-icon { color:var(--t2); }
+  .side-foot { margin-top:auto; padding:10px 14px; font-size:12px; color:var(--t3); }
+
+  /* 右侧内容 */
+  .stage { flex:1; min-width:0; background:var(--stage); border-radius:var(--r-lg); display:flex; flex-direction:column; overflow:hidden; }
+  .head { padding:20px 28px 14px; border-bottom:1px solid var(--line); }
+  .h-title { font-size:16px; font-weight:600; }
+  .h-sub { font-size:12px; color:var(--t3); margin-top:2px; }
+  .body { flex:1; overflow:auto; padding:18px 28px 28px; display:flex; flex-direction:column; gap:20px; }
+  .tab { display:none; flex-direction:column; gap:20px; } .tab.on { display:flex; }
+  .group-l { font-size:12px; color:var(--t2); font-weight:500; margin:0 0 6px 2px; display:flex; justify-content:space-between; align-items:center; }
+  .card { border:1px solid var(--line-strong); border-radius:var(--r-lg); }
+  .item { min-height:52px; padding:10px 16px; display:flex; align-items:center; gap:16px; }
+  .item + .item { border-top:1px solid var(--line); }
+  .item .lab { flex:1; min-width:0; }
+  .item .lab b { font-weight:500; display:block; }
+  .item .lab span { font-size:12px; color:var(--t3); display:block; }
+  .ctrl { flex:none; display:flex; align-items:center; gap:8px; }
+
+  /* 控件 */
+  .sw { width:34px; height:20px; border-radius:10px; background:var(--sw-off); position:relative; flex:none; }
+  .sw::after { content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:var(--knob); box-shadow:0 1px 2px rgba(0,0,0,.25); }
+  .sw.on { background:var(--t1); } .sw.on::after { left:16px; }
+  [data-mode="dark"] .sw.on::after { background:var(--win); }
+  .seg { display:inline-flex; padding:2px; border-radius:var(--r); background:var(--field); gap:2px; }
+  .seg button { height:26px; padding:0 12px; border-radius:6px; font-size:12px; color:var(--t2); }
+  .seg button.on { background:var(--stage); color:var(--t1); box-shadow:0 0 0 1px var(--line-strong); }
+  [data-mode="dark"] .seg button.on { background:var(--active); box-shadow:none; }
+  .sel { height:30px; min-width:180px; padding:0 8px 0 10px; border-radius:var(--r); border:1px solid var(--line-strong); display:inline-flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; }
+  .sel svg, .sel ryugi-icon { color:var(--t3); }
+  .field { height:30px; min-width:260px; padding:0 10px; border-radius:var(--r); background:var(--field); display:inline-flex; align-items:center; font-size:12px; color:var(--t1); }
+  .field.ph { color:var(--t3); }
+  .btn { height:30px; padding:0 12px; border-radius:var(--r); border:1px solid var(--line-strong); display:inline-flex; align-items:center; gap:6px; font-size:12px; white-space:nowrap; }
+  .step { display:inline-flex; align-items:center; border:1px solid var(--line-strong); border-radius:var(--r); height:30px; }
+  .step button { width:30px; height:28px; display:inline-flex; align-items:center; justify-content:center; color:var(--t2); }
+  .step span { min-width:44px; text-align:center; font-size:12px; border-left:1px solid var(--line); border-right:1px solid var(--line); line-height:28px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:flex-end; }
+  .chip { height:28px; padding:0 10px; border-radius:var(--r); border:1px solid var(--line-strong); display:inline-flex; align-items:center; gap:6px; font-size:12px; }
+  .chip.on { border-color:var(--t1); background:var(--active); }
+  .tag { width:18px; height:18px; border-radius:5px; border:1px solid var(--line-strong); display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:600; color:var(--t2); flex:none; }
+  .box { width:14px; height:14px; border-radius:4px; border:1px solid var(--line-strong); display:inline-flex; align-items:center; justify-content:center; flex:none; }
+  .box.on { background:var(--t1); border-color:var(--t1); color:var(--stage); }
+  .checks { display:flex; gap:16px; } .checks label { display:inline-flex; align-items:center; gap:6px; font-size:12px; }
+  .pill { height:20px; padding:0 7px; border-radius:6px; background:var(--field); font-size:11px; color:var(--t2); display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+  .pill.ok { color:var(--done); } .pill.warn { color:var(--blocked); }
+  .note { font-size:12px; color:var(--t3); line-height:18px; display:flex; gap:6px; align-items:flex-start; padding:0 2px; }
+  .note svg, .note ryugi-icon { flex:none; margin-top:2px; }
+  .pre { margin:0 16px 14px; padding:10px 12px; border-radius:var(--r); background:var(--field); font-size:11.5px; line-height:18px; color:var(--t2); white-space:pre-wrap; }
+  .dim { color:var(--t3); }
+  .disabled { opacity:.55; }
+
+  /* Agent 列表 */
+  .agent { display:grid; grid-template-columns:18px 1fr 150px 128px 14px; align-items:center; gap:12px; }
+  .agent .nm b { font-weight:500; } .agent .nm span { display:block; font-size:12px; color:var(--t3); }
+  .agent.on { background:var(--hover); }
+  .ver { font-size:12px; color:var(--t2); }
+  .agent .pill { justify-self:start; }
+  .item > .kbd + .kbd { margin-left:4px; }
+  .card .item:first-child { border-top-left-radius:var(--r-lg); border-top-right-radius:var(--r-lg); }
+  .card .item:last-child { border-bottom-left-radius:var(--r-lg); border-bottom-right-radius:var(--r-lg); }
+
+  /* 快捷键 */
+  .kbd { display:inline-flex; gap:3px; }
+  .kbd i { font-style:normal; min-width:22px; height:22px; padding:0 6px; border-radius:5px; border:1px solid var(--line-strong); border-bottom-width:2px; display:inline-flex; align-items:center; justify-content:center; font-size:12px; color:var(--t2); }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+</style>
+</head>
+<body>
+<div class="win">
+  <aside class="side">
+    <div class="side-top"><div class="lights"><i></i><i></i><i></i></div></div>
+    <button class="back"><ryugi-icon name="arrow-left" size="14"></ryugi-icon>返回会话</button>
+    <div class="search"><ryugi-icon name="search" size="14"></ryugi-icon>搜索设置</div>
+    <nav class="nav" id="nav">
+      <button data-tab="general"><ryugi-icon name="settings" size="15"></ryugi-icon>通用</button>
+      <button data-tab="agents"><ryugi-icon name="bot" size="15"></ryugi-icon>Agent</button>
+      <button data-tab="collab"><ryugi-icon name="users" size="15"></ryugi-icon>协作规则</button>
+      <button data-tab="handoff"><ryugi-icon name="arrow-right-left" size="15"></ryugi-icon>交接</button>
+      <button data-tab="projects"><ryugi-icon name="folder-git-2" size="15"></ryugi-icon>项目与 worktree</button>
+      <button data-tab="terminal"><ryugi-icon name="square-terminal" size="15"></ryugi-icon>终端</button>
+      <button data-tab="archive"><ryugi-icon name="archive" size="15"></ryugi-icon>会话存档</button>
+    </nav>
+    <div class="side-foot mono">Steer 0.1.0</div>
+  </aside>
+
+  <main class="stage">
+    <header class="head"><div class="h-title" id="h-title"></div><div class="h-sub" id="h-sub"></div></header>
+    <div class="body">
+
+      <!-- 通用 -->
+      <section class="tab" data-tab="general" data-title="通用" data-sub="外观、启动和通知">
+        <div><div class="group-l">外观</div><div class="card">
+          <div class="item"><div class="lab"><b>主题</b><span>跟随系统时随 macOS 的浅色 / 深色自动切换</span></div>
+            <div class="ctrl"><div class="seg"><button class="on">跟随系统</button><button>浅色</button><button>深色</button></div></div></div>
+          <div class="item"><div class="lab"><b>界面字号</b><span>侧栏、面板和弹层的文字大小，不影响终端</span></div>
+            <div class="ctrl"><div class="seg"><button>小</button><button class="on">标准</button><button>大</button></div></div></div>
+        </div></div>
+        <div><div class="group-l">启动</div><div class="card">
+          <div class="item"><div class="lab"><b>启动时恢复上次的会话</b><span>重新打开终端，并原地恢复各 CLI 的会话</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>启动时打开</b></div><div class="ctrl"><div class="sel">上次的会话<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+        <div><div class="group-l">通知</div><div class="card">
+          <div class="item"><div class="lab"><b>待确认时发系统通知</b><span>Agent 停下来等你决定时提醒</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>完成时发系统通知</b><span>关闭时只在侧栏和收件箱显示角标</span></div><div class="ctrl"><span class="sw"></span></div></div>
+          <div class="item"><div class="lab"><b>子 Agent 汇报时发系统通知</b></div><div class="ctrl"><span class="sw"></span></div></div>
+          <div class="item"><div class="lab"><b>通知声音</b></div><div class="ctrl"><span class="sw"></span></div></div>
+        </div></div>
+      </section>
+
+      <!-- Agent -->
+      <section class="tab" data-tab="agents" data-title="Agent" data-sub="自动发现本机已安装的 CLI；修改只作用于 Steer 启动的会话，不改各 CLI 的全局配置">
+        <div><div class="group-l">默认</div><div class="card">
+          <div class="item"><div class="lab"><b>新建会话的默认 Agent</b></div><div class="ctrl"><div class="sel"><span><span class="tag" style="margin-right:6px">C</span>Claude Code</span><ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+        <div><div class="group-l"><span>已发现 5 个</span><button class="btn"><ryugi-icon name="refresh-cw" size="12"></ryugi-icon>重新扫描</button></div><div class="card">
+          <div class="item agent on"><span class="tag">A</span><div class="nm"><b>Antigravity</b><span class="mono">~/.local/bin/agy</span></div><span class="ver mono">1.5.19</span><span class="pill ok"><ryugi-icon name="shield-check" size="11"></ryugi-icon>经 PinGate 代理</span><ryugi-icon name="chevron-down" size="14"></ryugi-icon></div>
+          <div class="item agent"><span class="tag">C</span><div class="nm"><b>Claude Code</b><span class="mono">~/.local/bin/claude</span></div><span class="ver mono">2.1.295</span><span class="pill">状态栏：命令</span><ryugi-icon name="chevron-right" size="14"></ryugi-icon></div>
+          <div class="item agent"><span class="tag">X</span><div class="nm"><b>Codex</b><span class="mono">/opt/homebrew/bin/codex</span></div><span class="ver mono">0.171.0-alpha.13.2</span><span class="pill">状态栏：MCP（实验）</span><ryugi-icon name="chevron-right" size="14"></ryugi-icon></div>
+          <div class="item agent"><span class="tag">D</span><div class="nm"><b>droid</b><span class="mono">~/.local/bin/droid</span></div><span class="ver mono">1.23.0</span><span class="pill">状态栏：命令</span><ryugi-icon name="chevron-right" size="14"></ryugi-icon></div>
+          <div class="item agent"><span class="tag">V</span><div class="nm"><b>Devin</b><span class="mono">~/.local/bin/devin</span></div><span class="ver mono">3000.14.30821</span><span class="pill">状态栏：原生</span><ryugi-icon name="chevron-right" size="14"></ryugi-icon></div>
+        </div></div>
+        <div><div class="group-l">Antigravity</div><div class="card">
+          <div class="item"><div class="lab"><b>启动路径</b><span>固定使用 PinGate 的启动脚本，代理 127.0.0.1:17899；系统里的 agy 会直连，不可选</span></div><div class="ctrl"><span class="field mono">~/.local/bin/agy</span></div></div>
+          <div class="item"><div class="lab"><b>默认模型</b></div><div class="ctrl"><div class="sel">Gemini 4 Neon<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+          <div class="item"><div class="lab"><b>默认努力程度</b></div><div class="ctrl"><div class="seg"><button>low</button><button>medium</button><button class="on">high</button></div></div></div>
+          <div class="item"><div class="lab"><b>额外启动参数</b><span>每次启动都附加</span></div><div class="ctrl"><span class="field ph mono">例如 --yolo</span></div></div>
+          <div class="item"><div class="lab"><b>状态栏</b><span>每个会话单独注入 statusLine 命令，只用 CLI 自带的数据</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+        </div></div>
+      </section>
+
+      <!-- 协作规则 -->
+      <section class="tab" data-tab="collab" data-title="协作规则" data-sub="新会话启动时注入给主 Agent，告诉它可以怎样调用子 Agent；单个会话可在「…」菜单里另设">
+        <div><div class="card">
+          <div class="item"><div class="lab"><b>允许调用的子 Agent</b></div><div class="ctrl"><div class="chips">
+            <span class="chip"><span class="tag">A</span>Antigravity</span><span class="chip on"><span class="tag">C</span>Claude Code</span><span class="chip on"><span class="tag">X</span>Codex</span><span class="chip"><span class="tag">D</span>droid</span><span class="chip"><span class="tag">V</span>Devin</span></div></div></div>
+          <div class="item"><div class="lab"><b>同时运行上限</b><span>每个主会话最多同时运行的子 Agent 数</span></div><div class="ctrl"><div class="step"><button><ryugi-icon name="minus" size="12"></ryugi-icon></button><span class="mono">3</span><button><ryugi-icon name="plus" size="12"></ryugi-icon></button></div></div></div>
+          <div class="item"><div class="lab"><b>子 Agent 默认权限</b></div><div class="ctrl"><div class="seg"><button class="on">只读</button><button>可写</button></div></div></div>
+          <div class="item"><div class="lab"><b>可写的子 Agent 须新建 worktree</b><span>避免多个 Agent 同时改同一个目录</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>完成或受阻时向父会话汇报</b></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>子 Agent 需要你确认时进收件箱</b><span>关闭时只由主 Agent 处理</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+        </div></div>
+        <div><div class="group-l">注入内容预览</div><div class="card"><div class="pre mono" style="margin-top:14px">先运行 hc --skill 了解 herdr 的用法。
+你可以用 hc run --bg 调用子 Agent：只能是 claude 或 codex，同时最多 3 个。
+子 Agent 默认只读；需要改代码时，先用 git worktree add 新建 worktree，再让它在那里工作。
+要求子 Agent 完成或受阻时用 hc send 向你汇报。</div></div></div>
+      </section>
+
+      <!-- 交接 -->
+      <section class="tab" data-tab="handoff" data-title="交接" data-sub="额度不足或模型受阻时，在同一个会话里换一个 Agent 继续">
+        <div><div class="group-l">接手前</div><div class="card">
+          <div class="item"><div class="lab"><b>先读完整历史</b><span>从会话存档导出全部对话，不只给摘要</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>同时附带</b></div><div class="ctrl"><div class="checks"><label><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>当前改动</label><label><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>协作记录</label><label><span class="box on"><ryugi-icon name="check" size="10"></ryugi-icon></span>终端输出</label></div></div></div>
+          <div class="item"><div class="lab"><b>历史超出接手方的上下文窗口时</b></div><div class="ctrl"><div class="seg"><button class="on">分段读完并记笔记</button><button>只读最近的部分</button></div></div></div>
+        </div></div>
+        <div><div class="group-l">读完之后</div><div class="card">
+          <div class="item"><div class="lab"><b>先复述，等你确认再继续</b><span>复述目标、已定决定、你的纠正和未完成事项</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+        </div></div>
+        <div><div class="group-l">提示</div><div class="card">
+          <div class="item"><div class="lab"><b>额度用尽时提示交接</b><span>根据状态栏的 5h / 7d 额度或 CLI 报错判断，只提示，不自动切换</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+          <div class="item"><div class="lab"><b>默认接手 Agent</b></div><div class="ctrl"><div class="sel">每次选择<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+        <div class="note"><ryugi-icon name="info" size="12"></ryugi-icon>原 Agent 的会话总是保留，额度恢复后可以交回。</div>
+      </section>
+
+      <!-- 项目与 worktree -->
+      <section class="tab" data-tab="projects" data-title="项目与 worktree" data-sub="侧栏按项目分组；worktree 用于隔离并行的可写任务">
+        <div><div class="group-l"><span>项目</span><button class="btn"><ryugi-icon name="plus" size="12"></ryugi-icon>添加项目</button></div><div class="card">
+          <div class="item"><div class="lab"><b>steer</b><span class="mono">~/Code/steer</span></div><div class="ctrl"><span class="pill">本机</span><ryugi-icon name="ellipsis" size="14"></ryugi-icon></div></div>
+          <div class="item"><div class="lab"><b>pingate</b><span class="mono">~/Code/pingate</span></div><div class="ctrl"><span class="pill">本机</span><ryugi-icon name="ellipsis" size="14"></ryugi-icon></div></div>
+          <div class="item"><div class="lab"><b>CF-Server-Monitor</b><span class="mono">~/Code/CF-Server-Monitor</span></div><div class="ctrl"><span class="pill"><ryugi-icon name="server" size="11"></ryugi-icon>vps</span><ryugi-icon name="ellipsis" size="14"></ryugi-icon></div></div>
+          <div class="item"><div class="lab"><b>xiaoai-voice-assistant</b><span class="mono">~/Code/xiaoai-voice-assistant</span></div><div class="ctrl"><span class="pill">本机</span><ryugi-icon name="ellipsis" size="14"></ryugi-icon></div></div>
+        </div></div>
+        <div><div class="group-l">worktree</div><div class="card">
+          <div class="item"><div class="lab"><b>存放位置</b><span>相对于项目根目录</span></div><div class="ctrl"><span class="field mono" style="min-width:180px">.worktrees/</span></div></div>
+          <div class="item"><div class="lab"><b>新建 worktree 默认基于</b></div><div class="ctrl"><div class="seg"><button class="on">当前分支</button><button>main</button></div></div></div>
+          <div class="item"><div class="lab"><b>会话关闭后清理 worktree</b><span>只清理已合并且没有未提交改动的</span></div><div class="ctrl"><div class="sel" style="min-width:120px">询问我<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+        <div><div class="group-l">外部工具</div><div class="card">
+          <div class="item"><div class="lab"><b>编辑器</b><span>文件面板的「在编辑器中打开」</span></div><div class="ctrl"><div class="sel">Visual Studio Code<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+          <div class="item"><div class="lab"><b>合并工具</b><span>Steer 不做合并，交给这里选的工具</span></div><div class="ctrl"><div class="sel">Visual Studio Code<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+      </section>
+
+      <!-- 终端 -->
+      <section class="tab" data-tab="terminal" data-title="终端" data-sub="所有会话终端共用">
+        <div><div class="group-l">文字</div><div class="card">
+          <div class="item"><div class="lab"><b>字体</b></div><div class="ctrl"><div class="sel">SF Mono<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+          <div class="item"><div class="lab"><b>字号</b></div><div class="ctrl"><div class="step"><button><ryugi-icon name="minus" size="12"></ryugi-icon></button><span class="mono">13</span><button><ryugi-icon name="plus" size="12"></ryugi-icon></button></div></div></div>
+          <div class="item"><div class="lab"><b>行高</b></div><div class="ctrl"><div class="step"><button><ryugi-icon name="minus" size="12"></ryugi-icon></button><span class="mono">1.4</span><button><ryugi-icon name="plus" size="12"></ryugi-icon></button></div></div></div>
+        </div></div>
+        <div><div class="group-l">行为</div><div class="card">
+          <div class="item"><div class="lab"><b>回滚行数</b><span>每个终端保留的历史行数</span></div><div class="ctrl"><div class="sel" style="min-width:120px">10,000<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+          <div class="item"><div class="lab"><b>光标样式</b></div><div class="ctrl"><div class="seg"><button class="on">方块</button><button>竖线</button><button>下划线</button></div></div></div>
+          <div class="item"><div class="lab"><b>光标闪烁</b></div><div class="ctrl"><span class="sw"></span></div></div>
+          <div class="item"><div class="lab"><b>选中文字即复制</b></div><div class="ctrl"><span class="sw"></span></div></div>
+          <div class="item"><div class="lab"><b>Option 键作为 Meta 键</b><span>部分 CLI 的快捷键需要</span></div><div class="ctrl"><span class="sw on"></span></div></div>
+        </div></div>
+      </section>
+
+      <!-- 会话存档 -->
+      <section class="tab" data-tab="archive" data-title="会话存档" data-sub="Steer 在本机另存一份完整对话，供交接和搜索使用；只读各 CLI 的本地文件，不请求任何服务">
+        <div><div class="group-l">存放</div><div class="card">
+          <div class="item"><div class="lab"><b>位置</b></div><div class="ctrl"><span class="field mono">~/.local/share/steer/sessions</span><button class="btn"><ryugi-icon name="folder-open" size="12"></ryugi-icon>打开</button></div></div>
+          <div class="item"><div class="lab"><b>保留时长</b><span>只删 Steer 的副本，不动各 CLI 的原始记录</span></div><div class="ctrl"><div class="sel" style="min-width:120px">永久<ryugi-icon name="chevron-down" size="14"></ryugi-icon></div></div></div>
+        </div></div>
+        <div><div class="group-l">导入来源</div><div class="card">
+          <div class="item agent" style="grid-template-columns:18px 1fr 1.3fr 128px"><span class="tag">C</span><div class="nm"><b>Claude Code</b></div><span class="mono dim" style="font-size:12px">~/.claude/projects/*.jsonl</span><span class="pill ok"><ryugi-icon name="check" size="11"></ryugi-icon>可读</span></div>
+          <div class="item agent" style="grid-template-columns:18px 1fr 1.3fr 128px"><span class="tag">X</span><div class="nm"><b>Codex</b></div><span class="mono dim" style="font-size:12px">~/.codex/sessions/**/rollout-*.jsonl</span><span class="pill ok"><ryugi-icon name="check" size="11"></ryugi-icon>可读</span></div>
+          <div class="item agent" style="grid-template-columns:18px 1fr 1.3fr 128px"><span class="tag">D</span><div class="nm"><b>droid</b></div><span class="mono dim" style="font-size:12px">~/.factory/sessions/**/*.jsonl</span><span class="pill ok"><ryugi-icon name="check" size="11"></ryugi-icon>可读</span></div>
+          <div class="item agent" style="grid-template-columns:18px 1fr 1.3fr 128px"><span class="tag">V</span><div class="nm"><b>Devin</b></div><span class="mono dim" style="font-size:12px">~/.local/share/devin/cli/sessions.db</span><span class="pill ok"><ryugi-icon name="check" size="11"></ryugi-icon>可读</span></div>
+          <div class="item agent" style="grid-template-columns:18px 1fr 1.3fr 128px"><span class="tag">A</span><div class="nm"><b>Antigravity</b><span>格式未公开，升级后读不了时改用终端输出</span></div><span class="mono dim" style="font-size:12px">~/.gemini/antigravity-cli/conversations/*.db</span><span class="pill warn"><ryugi-icon name="triangle-alert" size="11"></ryugi-icon>可读 · 格式未公开</span></div>
+        </div></div>
+        <div><div class="group-l">记忆系统</div><div class="card disabled">
+          <div class="item"><div class="lab"><b>接入外部记忆系统</b><span>例如 Nowledge Mem：后台整理历史会话，新会话启动时注入。以后的版本提供</span></div><div class="ctrl"><span class="pill">未开放</span></div></div>
+        </div></div>
+      </section>
+
+
+    </div>
+  </main>
+</div>
+<script>
+  (function () {
+    var p = window.ryugiProps || {};
+    document.documentElement.setAttribute("data-mode", p.mode || "light");
+    function show(id) {
+      document.querySelectorAll("#nav button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === id); });
+      document.querySelectorAll(".tab").forEach(function (t) {
+        var on = t.dataset.tab === id; t.classList.toggle("on", on);
+        if (on) { document.getElementById("h-title").textContent = t.dataset.title; document.getElementById("h-sub").textContent = t.dataset.sub; }
+      });
+    }
+    document.querySelectorAll("#nav button").forEach(function (b) { b.addEventListener("click", function () { show(b.dataset.tab); }); });
+    show(p.tab || "general");
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1280, initial-scale=1">
+  <meta name="ryugi-icons" content="1">
+  <title>Steer Agent 预设</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <link rel="stylesheet" href="./shared.css">
+  <style>
+    .settings-window { width: 1280px; height: 800px; display: flex; background: var(--bg-window); border: 1px solid var(--border-hairline); }
+    .settings-nav { width: 220px; flex-shrink: 0; background: var(--bg-sidebar); border-right: 1px solid var(--border-hairline); display: flex; flex-direction: column; }
+    .settings-nav .nav-row { min-height: 32px; font-size: 13px; color: var(--text-secondary); }
+    .settings-nav .nav-row.is-active { color: var(--text-primary); }
+    .settings-main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg-stage); }
+    .settings-head { height: 56px; padding: 0 28px; border-bottom: 1px solid var(--border-hairline); display: flex; align-items: center; justify-content: space-between; }
+    .settings-head h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 600; }
+    .settings-body { flex: 1; overflow: hidden; padding: 20px 28px; display: flex; gap: 20px; }
+    .preset-list { width: 300px; flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; }
+    .preset-card { padding: 12px; border-radius: 8px; border: 1px solid var(--border-hairline); background: var(--bg-elevated); text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+    .preset-card.is-selected { border-color: var(--accent); background: var(--bg-accent-subtle); }
+    .preset-head { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+    .preset-head .grow { flex: 1; }
+    .found { font-size: 12px; color: var(--status-done); font-weight: 400; }
+    .preset-sub { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .add-card { padding: 10px 12px; border-radius: 8px; border: 1px dashed var(--border-strong); background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+    .form { flex: 1; min-width: 0; border: 1px solid var(--border-hairline); border-radius: 10px; background: var(--bg-elevated); padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+    .form-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field label { font-size: 12px; color: var(--text-secondary); font-weight: 500; }
+    .field input, .field select { height: 32px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-window); font-size: 13px; }
+    .field input.mono { font-family: var(--font-mono); font-size: 12px; }
+    .hint { font-size: 12px; color: var(--text-muted); line-height: 18px; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .check-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .preview-cmd { padding: 10px 12px; border-radius: 6px; background: var(--bg-window); border: 1px solid var(--border-hairline); font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); }
+    .form-foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; }
+    .saved { font-size: 12px; color: var(--status-done); visibility: hidden; }
+    .saved.is-visible { visibility: visible; }
+
+    .toml-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+    .file-bar { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border-hairline); background: var(--bg-elevated); }
+    .code { flex: 1; margin: 0; padding: 16px 18px; border-radius: 8px; border: 1px solid var(--border-hairline); background: var(--bg-drawer); font-family: var(--font-mono); font-size: 12px; line-height: 20px; color: var(--text-primary); overflow: hidden; white-space: pre; }
+    .code .c { color: var(--text-muted); }
+    .code .k { color: var(--accent); }
+    .empty-state { padding: 12px 14px; border-radius: 8px; border: 1px dashed var(--border-strong); font-size: 12px; line-height: 18px; color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <div class="settings-window">
+    <aside class="settings-nav" aria-label="设置分类">
+      <div class="sidebar-top">
+        <div class="brand-group">
+          <div class="mac-lights" aria-hidden="true"><span class="mac-dot close"></span><span class="mac-dot min"></span><span class="mac-dot max"></span></div>
+          <span class="brand-name">设置</span>
+        </div>
+      </div>
+      <div class="sidebar-list">
+        <button type="button" class="nav-row"><ryugi-icon name="settings" size="14"></ryugi-icon>通用</button>
+        <button type="button" class="nav-row is-active"><ryugi-icon name="rocket" size="14"></ryugi-icon>Agent 预设</button>
+        <button type="button" class="nav-row"><ryugi-icon name="bell" size="14"></ryugi-icon>通知</button>
+        <button type="button" class="nav-row"><ryugi-icon name="git-branch" size="14"></ryugi-icon>Worktree</button>
+        <button type="button" class="nav-row"><ryugi-icon name="palette" size="14"></ryugi-icon>外观</button>
+      </div>
+    </aside>
+    <main class="settings-main">
+      <header class="settings-head">
+        <h1>Agent 预设</h1>
+        <span class="hint">保存在 ~/.config/steer/presets.toml</span>
+      </header>
+      <section class="settings-body" id="body"></section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var variant = (window.ryugiProps || {}).variant || "form";
+      var body = document.getElementById("body");
+      var presets = {
+        agy: { tag: "A", name: "Antigravity", bin: "~/.local/bin/agy", found: "PinGate 垫片", model: "沿用 agy 默认", args: "", note: "经 PinGate 固定出口（17899）启动；未走垫片的 /opt/homebrew/bin/agy 不会被选用", status: "统一样式 · 额度来自 agy 自带状态栏" },
+        claude: { tag: "C", name: "Claude Code", bin: "~/.local/bin/claude", found: "已自动发现", model: "沿用 ~/.claude/settings.json", args: "", note: "网关等配置沿用 CLI 自己的设置，Steer 不注入", status: "统一样式" },
+        codex: { tag: "X", name: "Codex", bin: "/opt/homebrew/bin/codex", found: "已自动发现", model: "沿用 ~/.codex/config.toml", args: "", note: "状态栏需在 /experimental 打开 Custom status line", status: "统一样式（颜色跟随主题）" },
+        droid: { tag: "D", name: "Factory Droid", bin: "~/.local/bin/droid", found: "已自动发现", model: "沿用 droid 默认", args: "", note: "通过 --settings 临时挂状态栏，不改 ~/.factory/settings.json", status: "统一样式" },
+        devin: { tag: "V", name: "Devin", bin: "~/.local/bin/devin", found: "已自动发现", model: "沿用 devin 默认", args: "", note: "devin 没有自定义状态栏接口", status: "原生样式" }
+      };
+
+      if (variant === "form") {
+        body.innerHTML = `
+          <div class="preset-list">
+            ${Object.keys(presets).map(function (k, i) {
+              var p = presets[k];
+              return `<button type="button" class="preset-card${i === 1 ? " is-selected" : ""}" data-key="${k}">
+                <div class="preset-head"><span class="agent-tag">${p.tag}</span><span class="grow">${p.name}</span><span class="found">${p.found}</span></div>
+                <div class="preset-sub">${p.bin}</div>
+              </button>`;
+            }).join("")}
+            <button type="button" class="add-card"><ryugi-icon name="plus" size="14"></ryugi-icon>新增预设（例：Claude 跳过权限确认）</button>
+          </div>
+          <div class="form" id="form"></div>`;
+        function renderForm(key) {
+          var p = presets[key];
+          document.getElementById("form").innerHTML = `
+            <div class="form-title"><span class="agent-tag">${p.tag}</span>${p.name}</div>
+            <div class="row2">
+              <div class="field"><label for="f-name">显示名称</label><input id="f-name" value="${p.name}"></div>
+              <div class="field"><label for="f-bin">可执行文件</label><input id="f-bin" class="mono" value="${p.bin}"></div>
+            </div>
+            <div class="field">
+              <label for="f-model">默认模型</label>
+              <select id="f-model"><option>${p.model}</option><option>workbuddy/glm-5.3</option><option>deepseek/deepseek-v4-pro</option></select>
+              <span class="hint">${p.note}</span>
+            </div>
+            <div class="field"><label>状态栏</label><div class="preview-cmd">${p.status}</div></div>
+            <div class="field"><label for="f-args">附加参数</label><input id="f-args" class="mono" placeholder="例：--dangerously-skip-permissions" value="${p.args}"></div>
+            <label class="check-row"><input type="checkbox" checked> 新建任务时默认勾选「隔离 Worktree」</label>
+            <div class="field"><label>启动命令预览</label><div class="preview-cmd" id="cmd"></div></div>
+            <div class="form-foot"><span class="saved" id="saved">已写入 presets.toml</span><button type="button" class="action-btn primary" id="save">保存</button></div>`;
+          var update = function () {
+            document.getElementById("cmd").textContent = document.getElementById("f-bin").value + " " + document.getElementById("f-args").value;
+          };
+          document.getElementById("f-args").addEventListener("input", update);
+          document.getElementById("f-bin").addEventListener("input", update);
+          document.getElementById("save").addEventListener("click", function () { document.getElementById("saved").classList.add("is-visible"); });
+          update();
+        }
+        body.addEventListener("click", function (e) {
+          var c = e.target.closest(".preset-card");
+          if (!c) return;
+          body.querySelectorAll(".preset-card").forEach(function (n) { n.classList.toggle("is-selected", n === c); });
+          renderForm(c.getAttribute("data-key"));
+        });
+        renderForm("claude");
+      } else {
+        body.innerHTML = `
+          <div class="toml-pane">
+            <div class="file-bar">
+              <span style="font-family:var(--font-mono);font-size:12px">~/.config/steer/presets.toml</span>
+              <span style="display:flex;gap:8px">
+                <button type="button" class="quiet-btn"><ryugi-icon name="folder-open" size="14"></ryugi-icon>在 Finder 显示</button>
+                <button type="button" class="action-btn primary"><ryugi-icon name="external-link" size="13"></ryugi-icon>用编辑器打开</button>
+              </span>
+            </div>
+<pre class="code"><span class="c"># 每个 [[preset]] 会出现在「+」启动卡片里，保存后自动重载</span>
+<span class="k">[[preset]]</span>
+name = "Antigravity"
+tag  = "A"
+bin  = "~/.local/bin/agy"   <span class="c"># PinGate 垫片，勿用 homebrew 路径</span>
+
+<span class="k">[[preset]]</span>
+name = "Claude Code"
+tag  = "C"
+bin  = "claude"
+<span class="c"># 网关沿用 ~/.claude/settings.json，这里不写 env</span>
+
+<span class="k">[[preset]]</span>
+name = "Claude（跳过确认）"
+tag  = "C"
+bin  = "claude"
+args = ["--dangerously-skip-permissions"]
+
+<span class="k">[[preset]]</span>
+name = "Codex"
+tag  = "X"
+bin  = "codex"
+worktree_default = true
+
+<span class="k">[[preset]]</span>
+name = "Factory Droid"
+tag  = "D"
+bin  = "droid"
+
+<span class="k">[[preset]]</span>
+name = "Devin"
+tag  = "V"
+bin  = "devin"</pre>
+            <div class="empty-state">首次启动时若文件不存在，Steer 只生成已安装 CLI 的最小条目（agy 指向 PinGate 垫片）；之后全部手改。</div>
+          </div>`;
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1280, initial-scale=1">
+  <meta name="ryugi-icons" content="1">
+  <title>Steer 收件箱与状态提醒</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <link rel="stylesheet" href="./shared.css">
+  <style>
+    .steer-window { position: relative; }
+    .dock-rail {
+      width: 40px; flex-shrink: 0; background: var(--bg-rail);
+      border-left: 1px solid var(--border-hairline);
+      display: flex; flex-direction: column; align-items: center;
+      justify-content: space-between; padding: 8px 0; height: 800px;
+    }
+    .rail-stack { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+    .rail-divider { width: 20px; height: 1px; background: var(--border-hairline); margin: 4px 0; }
+    .rail-btn {
+      width: 32px; height: 32px; border: none; border-radius: 6px; background: transparent;
+      color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; padding: 0;
+    }
+    .inbox-card {
+      width: 100%; padding: 10px 10px 10px 12px; margin-bottom: 6px;
+      border-radius: 8px; border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated); text-align: left; cursor: pointer;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .inbox-card.is-active { border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
+    .inbox-card.is-gone { display: none; }
+    .card-head { display: flex; align-items: center; gap: 8px; }
+    .card-head .row-title { flex: 1; min-width: 0; }
+    .card-ask {
+      font-size: 12px; line-height: 18px; color: var(--text-secondary);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .card-actions { display: flex; gap: 6px; }
+    .mini-btn {
+      height: 24px; padding: 0 8px; border-radius: 5px;
+      border: 1px solid var(--border-strong); background: var(--bg-elevated);
+      font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .mini-btn.primary { background: var(--text-primary); color: var(--bg-stage); border-color: var(--text-primary); }
+    .empty-hint { padding: 24px 8px; text-align: center; font-size: 12px; color: var(--text-muted); }
+
+    .alert-banner {
+      margin: 10px 16px 0; padding: 8px 12px; border-radius: 8px;
+      border: 1px solid var(--border-hairline); background: var(--bg-accent-subtle);
+      display: flex; align-items: center; gap: 10px; font-size: 13px;
+    }
+    .alert-banner .grow { flex: 1; min-width: 0; color: var(--text-primary); }
+    .alert-banner.is-gone { display: none; }
+
+    .mac-notif {
+      position: absolute; top: 12px; right: 52px; width: 340px; padding: 10px 12px;
+      border-radius: 12px; border: 1px solid var(--border-strong);
+      background: var(--bg-elevated); box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+      display: flex; gap: 10px; z-index: 30;
+    }
+    .mac-notif.is-gone { display: none; }
+    .notif-icon {
+      width: 32px; height: 32px; border-radius: 8px; background: var(--text-primary);
+      color: var(--bg-stage); font-weight: 700; display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .notif-title { font-size: 13px; font-weight: 600; line-height: 18px; }
+    .notif-body { font-size: 12px; line-height: 17px; color: var(--text-secondary); }
+    .policy {
+      margin: 0 8px 8px; padding: 8px 10px; border-radius: 8px;
+      border: 1px dashed var(--border-strong); font-size: 12px; line-height: 18px; color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="steer-window">
+    <aside class="sidebar" style="width:252px" aria-label="收件箱与工作区">
+      <div class="sidebar-top">
+        <div class="brand-group">
+          <div class="mac-lights" aria-hidden="true">
+            <span class="mac-dot close"></span><span class="mac-dot min"></span><span class="mac-dot max"></span>
+          </div>
+          <span class="brand-name">Steer</span>
+        </div>
+        <button type="button" class="icon-btn" aria-label="新建任务"><ryugi-icon name="plus" size="16"></ryugi-icon></button>
+      </div>
+      <div class="sidebar-mode" id="mode-slot"></div>
+      <div id="sidebar-list" class="sidebar-list"></div>
+      <div id="policy-slot"></div>
+      <div class="sidebar-footer">
+        <span class="core-pill"><span class="status-dot done"></span><span id="footer-stat">hc 在线 · 4 活跃</span></span>
+        <button type="button" class="icon-btn" aria-label="偏好设置"><ryugi-icon name="settings" size="15"></ryugi-icon></button>
+      </div>
+    </aside>
+
+    <main class="stage">
+      <header class="stage-header">
+        <div class="breadcrumb">
+          <span class="crumb-repo">pingate</span><span class="crumb-sep">/</span>
+          <span class="crumb-branch"><ryugi-icon name="git-branch" size="13"></ryugi-icon>worktree/fix-dns-leak</span>
+          <span class="crumb-sep">·</span><span class="crumb-task">DNS 泄漏拦截单测</span>
+        </div>
+      </header>
+      <div id="banner-slot"></div>
+      <section id="term-stage" class="terminal-viewport"></section>
+    </main>
+
+    <nav class="dock-rail" aria-label="右侧面板停靠轨">
+      <div class="rail-stack">
+        <button type="button" class="rail-btn" aria-label="变更审阅"><ryugi-icon name="git-compare" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="文件预览"><ryugi-icon name="folder" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="历史归档"><ryugi-icon name="rotate-ccw-clock" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="Git 提交图"><ryugi-icon name="git-graph" size="16"></ryugi-icon></button>
+        <div class="rail-divider" role="separator"></div>
+        <button type="button" class="rail-btn" aria-label="全局搜索"><ryugi-icon name="search" size="16"></ryugi-icon></button>
+      </div>
+      <div class="rail-stack">
+        <button type="button" class="rail-btn" aria-label="展开抽屉"><ryugi-icon name="panel-right" size="16"></ryugi-icon></button>
+      </div>
+    </nav>
+
+    <div id="notif-slot"></div>
+  </div>
+
+  <script src="./shared-panels.js"></script>
+  <script>
+    (function () {
+      var variant = (window.ryugiProps || {}).variant || "inbox";
+      document.getElementById("term-stage").innerHTML = window.STEER_TERMINAL_HTML;
+      var list = document.getElementById("sidebar-list");
+      var notif = document.getElementById("notif-slot");
+
+      notif.innerHTML = `
+        <div class="mac-notif" id="mac-notif" role="status">
+          <div class="notif-icon">S</div>
+          <div style="flex:1;min-width:0">
+            <div class="notif-title">Claude Code 在等你 · CF-Server-Monitor</div>
+            <div class="notif-body">是否允许执行 wrangler d1 migrations apply --remote？</div>
+          </div>
+          <button type="button" class="icon-btn" aria-label="关闭通知" data-dismiss="mac-notif"><ryugi-icon name="x" size="14"></ryugi-icon></button>
+        </div>`;
+
+      if (variant === "inbox") {
+        document.getElementById("mode-slot").innerHTML = `
+          <div class="seg-group">
+            <button type="button" class="seg-btn is-active"><ryugi-icon name="inbox" size="14"></ryugi-icon><span>收件箱</span><span class="badge-count" id="inbox-count">3</span></button>
+            <button type="button" class="seg-btn"><ryugi-icon name="folder" size="14"></ryugi-icon><span>工作区</span></button>
+          </div>`;
+        list.innerHTML = `
+          <div class="section-label"><span>待你拍板</span><span style="font-family:var(--font-mono)">2</span></div>
+          <div class="inbox-card" id="c1">
+            <div class="card-head">
+              <span class="status-dot blocked"></span><span class="agent-tag">C</span>
+              <span class="row-title">审批 D1 迁移 SQL</span><span class="row-meta blocked">2 分钟</span>
+            </div>
+            <div class="card-ask">允许执行 wrangler d1 migrations apply --remote？会新增 alerts.threshold_ms 列。</div>
+            <div class="card-actions">
+              <button type="button" class="mini-btn primary" data-done="c1">批准</button>
+              <button type="button" class="mini-btn" data-done="c1">拒绝</button>
+              <button type="button" class="mini-btn">打开会话</button>
+            </div>
+          </div>
+          <div class="inbox-card" id="c2">
+            <div class="card-head">
+              <span class="status-dot blocked"></span><span class="agent-tag">A</span>
+              <span class="row-title">Steer 第 4 轮设计</span><span class="row-meta blocked">6 分钟</span>
+            </div>
+            <div class="card-ask">在问：收件箱放左侧分段，还是只用顶部横幅？</div>
+            <div class="card-actions"><button type="button" class="mini-btn">打开会话回答</button></div>
+          </div>
+          <div class="section-label"><span>已完成待查看</span><span style="font-family:var(--font-mono)">1</span></div>
+          <div class="inbox-card" id="c3">
+            <div class="card-head">
+              <span class="status-dot done"></span><span class="agent-tag">X</span>
+              <span class="row-title">Swift 6 并发告警清理</span><span class="row-meta">14 分钟</span>
+            </div>
+            <div class="card-ask">完成：改了 9 个文件，+212 −87，单测 48/48 通过。</div>
+            <div class="card-actions">
+              <button type="button" class="mini-btn">看变更</button>
+              <button type="button" class="mini-btn" data-done="c3">标为已读</button>
+            </div>
+          </div>
+          <div class="section-label"><span>运行中（不打扰）</span><span style="font-family:var(--font-mono)">1</span></div>
+          <button type="button" class="nav-row is-active">
+            <span class="status-dot working"></span><span class="agent-tag">A</span>
+            <span class="row-main"><div class="row-title">DNS 泄漏拦截单测</div><div class="row-sub">pingate · 运行 23 分钟</div></span>
+          </button>
+          <div class="empty-hint" id="empty" hidden>全部处理完了</div>`;
+        document.getElementById("policy-slot").innerHTML =
+          `<div class="policy">通知规则：待拍板 → 系统通知 + 角标；已完成 → 只加角标；运行中 → 不提醒</div>`;
+      } else {
+        document.getElementById("mode-slot").innerHTML = "";
+        list.innerHTML = `
+          <div class="section-label"><span>pingate</span><span style="font-family:var(--font-mono)">2 活跃</span></div>
+          <button type="button" class="nav-row is-active">
+            <span class="status-dot working"></span><span class="agent-tag">A</span>
+            <span class="row-main"><div class="row-title">DNS 泄漏拦截单测</div><div class="row-sub">运行中</div></span>
+          </button>
+          <button type="button" class="nav-row">
+            <span class="status-dot done"></span><span class="agent-tag">X</span>
+            <span class="row-main"><div class="row-title">Swift 6 并发告警清理</div><div class="row-sub">已完成</div></span>
+          </button>
+          <div class="section-label"><span>CF-Server-Monitor</span><span style="font-family:var(--font-mono)">1 活跃</span></div>
+          <button type="button" class="nav-row">
+            <span class="status-dot blocked"></span><span class="agent-tag">C</span>
+            <span class="row-main"><div class="row-title">审批 D1 迁移 SQL</div><div class="row-sub">待拍板</div></span>
+            <span class="row-meta blocked">2 分钟</span>
+          </button>
+          <div class="section-label"><span>steer</span><span style="font-family:var(--font-mono)">1 活跃</span></div>
+          <button type="button" class="nav-row">
+            <span class="status-dot blocked"></span><span class="agent-tag">A</span>
+            <span class="row-main"><div class="row-title">Steer 第 4 轮设计</div><div class="row-sub">待拍板</div></span>
+            <span class="row-meta blocked">6 分钟</span>
+          </button>`;
+        document.getElementById("banner-slot").innerHTML = `
+          <div class="alert-banner" id="banner">
+            <span class="status-dot blocked"></span>
+            <span class="grow">2 个会话在等你：<b>审批 D1 迁移 SQL</b>（Claude Code）等 1 个</span>
+            <button type="button" class="mini-btn">跳过去</button>
+            <button type="button" class="icon-btn" aria-label="关闭横幅" data-dismiss="banner"><ryugi-icon name="x" size="14"></ryugi-icon></button>
+          </div>`;
+      }
+
+      document.addEventListener("click", function (e) {
+        var t = e.target.closest("[data-done],[data-dismiss]");
+        if (!t) return;
+        var id = t.getAttribute("data-done") || t.getAttribute("data-dismiss");
+        document.getElementById(id).classList.add("is-gone");
+        var count = document.getElementById("inbox-count");
+        if (count && t.hasAttribute("data-done")) {
+          var n = document.querySelectorAll(".inbox-card:not(.is-gone)").length;
+          count.textContent = String(n);
+          if (n === 0) document.getElementById("empty").hidden = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

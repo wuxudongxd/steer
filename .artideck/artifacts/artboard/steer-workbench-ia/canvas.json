@@ -1,0 +1,765 @@
+{
+  "version": 1,
+  "title": "Steer 桌面端信息架构与视觉方案",
+  "activePage": "ia",
+  "focus": {
+    "target": "herdr-collab"
+  },
+  "pages": [
+    {
+      "id": "ia",
+      "name": "空间信息架构"
+    },
+    {
+      "id": "look",
+      "name": "视觉质感"
+    }
+  ],
+  "boards": {
+    "q1-a": {
+      "file": "pages/ia/dock-rail.html",
+      "page": "ia",
+      "x": 0,
+      "y": 580,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 A · 纯净顶栏 + 右侧 36px 极窄图标轨（Zed / Cursor 风格）",
+      "interactive": true
+    },
+    "q1-b": {
+      "file": "pages/ia/three-pane.html",
+      "page": "ia",
+      "x": 1360,
+      "y": 580,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 B · 纯三栏无窄轨 + 抽屉内分段切换（Linear / Conductor 风格）",
+      "interactive": true
+    },
+    "q1-c": {
+      "file": "pages/ia/tab-strip.html",
+      "page": "ia",
+      "x": 2720,
+      "y": 580,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 C · 顶部水平多会话标签条 + 右侧抽屉（经典 IDE / Warp 风格）",
+      "interactive": true
+    },
+    "q2-a": {
+      "file": "pages/ia/session-flow.html",
+      "page": "ia",
+      "x": 0,
+      "y": 2360,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 A · 会话一等公民（左侧无缝融合最近归档 + 新建任务可选隔离 Worktree）",
+      "props": {
+        "variant": "unified"
+      },
+      "interactive": true
+    },
+    "q2-b": {
+      "file": "pages/ia/session-flow.html",
+      "page": "ia",
+      "x": 1360,
+      "y": 2360,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 B · 纯活进程侧栏（左侧仅列运行中终端，关掉后统一去右侧历史抽屉找回）",
+      "props": {
+        "variant": "live_only"
+      },
+      "interactive": true
+    },
+    "q3-a": {
+      "file": "pages/ia/review-loop.html",
+      "page": "ia",
+      "x": 0,
+      "y": 4140,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 A · 抽屉快览 + 一键展开中央双栏审阅与 Worktree 合流台",
+      "props": {
+        "variant": "full_review"
+      },
+      "interactive": true
+    },
+    "q3-b": {
+      "file": "pages/ia/review-loop.html",
+      "page": "ia",
+      "x": 1360,
+      "y": 4140,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 B · 仅右侧 360px 抽屉单栏审阅（中央舞台永远只显示终端）",
+      "props": {
+        "variant": "drawer_only"
+      },
+      "interactive": true
+    },
+    "q4-a": {
+      "file": "pages/ia/inbox.html",
+      "page": "ia",
+      "x": 0,
+      "y": 5867,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 A · 左侧收件箱分段（待拍板优先，卡片直接显示 Agent 在等什么）",
+      "props": {
+        "variant": "inbox"
+      },
+      "interactive": true
+    },
+    "q4-b": {
+      "file": "pages/ia/inbox.html",
+      "page": "ia",
+      "x": 1360,
+      "y": 5867,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 B · 无收件箱（只靠树上状态点 + 中央顶部提醒横幅）",
+      "props": {
+        "variant": "banner"
+      },
+      "interactive": true
+    },
+    "q5-a": {
+      "file": "pages/ia/presets.html",
+      "page": "ia",
+      "x": 0,
+      "y": 7594,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 A · 自动发现 + 设置页表单（零配置可用，图形化改默认模型与参数）",
+      "props": {
+        "variant": "form"
+      },
+      "interactive": true
+    },
+    "q5-b": {
+      "file": "pages/ia/presets.html",
+      "page": "ia",
+      "x": 1360,
+      "y": 7594,
+      "w": 1280,
+      "h": 800,
+      "title": "方案 B · 纯配置文件 presets.toml（设置页只给「打开文件」）",
+      "props": {
+        "variant": "toml"
+      },
+      "interactive": true
+    },
+    "q6-linear": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 473,
+      "w": 1280,
+      "h": 800,
+      "title": "Linear · 克制暗色，1px 细线，强调色只点缀",
+      "props": {
+        "look": "linear"
+      },
+      "interactive": true
+    },
+    "q6-zed": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 473,
+      "w": 1280,
+      "h": 800,
+      "title": "Zed · 编辑器气质，高密度，面板分区清楚",
+      "props": {
+        "look": "zed"
+      },
+      "interactive": true
+    },
+    "q6-raycast": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 1433,
+      "w": 1280,
+      "h": 800,
+      "title": "Raycast · 近黑底，浮起的面板与柔和层次",
+      "props": {
+        "look": "raycast"
+      },
+      "interactive": true
+    },
+    "q6-macos": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 1433,
+      "w": 1280,
+      "h": 800,
+      "title": "macOS 原生 · 半透明侧栏，系统蓝，标准控件",
+      "props": {
+        "look": "macos"
+      },
+      "interactive": true
+    },
+    "look-raycast-dark": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 3148,
+      "w": 1280,
+      "h": 800,
+      "title": "Raycast · 深色",
+      "props": {
+        "look": "raycast",
+        "mode": "dark"
+      },
+      "interactive": true
+    },
+    "look-raycast-light": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 3148,
+      "w": 1280,
+      "h": 800,
+      "title": "Raycast · 亮色",
+      "props": {
+        "look": "raycast",
+        "mode": "light"
+      },
+      "interactive": true
+    },
+    "look-raycast-search": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 4108,
+      "w": 1280,
+      "h": 800,
+      "title": "Raycast · 亮色 · 搜索「状态」：标题命中与内容命中",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "query": "状态"
+      },
+      "interactive": true
+    },
+    "panel-commits": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 5669,
+      "w": 1280,
+      "h": 800,
+      "title": "变更 · 提交记录",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "changes",
+        "ctab": "commits"
+      },
+      "interactive": true
+    },
+    "panel-files": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 5669,
+      "w": 1280,
+      "h": 800,
+      "title": "文件 · 检索、文件树、只读预览",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "files"
+      },
+      "interactive": true
+    },
+    "panel-info": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 6629,
+      "w": 1280,
+      "h": 800,
+      "title": "会话信息",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info"
+      },
+      "interactive": true
+    },
+    "collab-parent": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 8423,
+      "w": 1280,
+      "h": 800,
+      "title": "① 父会话：子 Agent 汇总与协作记录，主操作为交接",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info"
+      },
+      "interactive": true
+    },
+    "collab-child": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 8423,
+      "w": 1280,
+      "h": 800,
+      "title": "② 点开子 Agent t8：面包屑 t4 › t8，终端首条为 t4 委派的任务",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "select": "t8"
+      },
+      "interactive": true
+    },
+    "collab-scope": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 9383,
+      "w": 1280,
+      "h": 800,
+      "title": "③ 变更按分支查看：worktree/ui-kit · ui-kit-tests · ui-kit-badge",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "select": "t8"
+      },
+      "interactive": true
+    },
+    "collab-rules": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 9383,
+      "w": 1280,
+      "h": 800,
+      "title": "④ 协作规则：主 Agent 可调用谁、上限几个、可写须新建 worktree",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "overlay": "rules"
+      },
+      "interactive": true
+    },
+    "collab-handoff": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 10343,
+      "w": 1280,
+      "h": 800,
+      "title": "⑤ 交接：同一会话换 Agent，接手方先读完整历史",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "overlay": "handoff"
+      },
+      "interactive": true
+    },
+    "collab-menu": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 0,
+      "y": 11303,
+      "w": 1280,
+      "h": 800,
+      "title": "⑦ 「…」菜单：手动委派、协作规则等低频操作",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "menu": true
+      },
+      "interactive": true
+    },
+    "collab-conflict": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 11303,
+      "w": 1280,
+      "h": 800,
+      "title": "⑧ 手动委派（低频）：可写且共用 worktree 时提示冲突",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "overlay": "delegate",
+        "perm": "rw"
+      },
+      "interactive": true
+    },
+    "collab-handed": {
+      "file": "pages/look/workbench.html",
+      "page": "look",
+      "x": 1360,
+      "y": 10343,
+      "w": 1280,
+      "h": 800,
+      "title": "⑥ 交接后：仍是 t4，Claude Code 读完 86 轮历史并复述，等你确认",
+      "props": {
+        "look": "raycast",
+        "mode": "light",
+        "panel": "info",
+        "handed": true
+      },
+      "interactive": true
+    },
+    "settings-general": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 0,
+      "y": 12500,
+      "w": 1280,
+      "h": 800,
+      "title": "① 通用：主题、启动恢复、通知只为待确认",
+      "props": {
+        "mode": "light",
+        "tab": "general"
+      },
+      "interactive": true
+    },
+    "settings-agents": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 1360,
+      "y": 12500,
+      "w": 1280,
+      "h": 800,
+      "title": "② Agent：自动发现 5 个 CLI，反重力固定走 PinGate",
+      "props": {
+        "mode": "light",
+        "tab": "agents"
+      },
+      "interactive": true
+    },
+    "settings-collab": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 0,
+      "y": 13460,
+      "w": 1280,
+      "h": 800,
+      "title": "③ 协作规则：主 Agent 可调用谁、上限、默认权限，附注入内容预览",
+      "props": {
+        "mode": "light",
+        "tab": "collab"
+      },
+      "interactive": true
+    },
+    "settings-handoff": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 1360,
+      "y": 13460,
+      "w": 1280,
+      "h": 800,
+      "title": "④ 交接：先读完整历史，复述后等确认",
+      "props": {
+        "mode": "light",
+        "tab": "handoff"
+      },
+      "interactive": true
+    },
+    "settings-projects": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 0,
+      "y": 14420,
+      "w": 1280,
+      "h": 800,
+      "title": "⑤ 项目与 worktree：项目列表、worktree 位置、外部编辑器与合并工具",
+      "props": {
+        "mode": "light",
+        "tab": "projects"
+      },
+      "interactive": true
+    },
+    "settings-terminal": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 1360,
+      "y": 14420,
+      "w": 1280,
+      "h": 800,
+      "title": "⑥ 终端：字体、字号、回滚、光标",
+      "props": {
+        "mode": "light",
+        "tab": "terminal"
+      },
+      "interactive": true
+    },
+    "settings-archive": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 0,
+      "y": 15380,
+      "w": 1280,
+      "h": 800,
+      "title": "⑦ 会话存档：本地副本、各 CLI 导入来源，记忆系统预留",
+      "props": {
+        "mode": "light",
+        "tab": "archive"
+      },
+      "interactive": true
+    },
+    "settings-agents-dark": {
+      "file": "pages/look/settings.html",
+      "page": "look",
+      "x": 1360,
+      "y": 15380,
+      "w": 1280,
+      "h": 800,
+      "title": "⑧ 深色 · Agent",
+      "props": {
+        "mode": "dark",
+        "tab": "agents"
+      },
+      "interactive": true
+    }
+  },
+  "groups": {
+    "q1": {
+      "title": "Steer 主窗口采用哪套空间信息架构？",
+      "boards": [
+        "q1-a",
+        "q1-b",
+        "q1-c"
+      ],
+      "choose": true,
+      "recommend": "q1-a"
+    },
+    "q2": {
+      "title": "会话生命周期与新建任务采用哪种交互模型？",
+      "boards": [
+        "q2-a",
+        "q2-b"
+      ],
+      "choose": true,
+      "recommend": "q2-a"
+    },
+    "q3": {
+      "title": "代码变更审阅与 Worktree 合并收口做到哪一层？",
+      "boards": [
+        "q3-a",
+        "q3-b"
+      ],
+      "choose": true,
+      "recommend": "q3-a"
+    },
+    "q4": {
+      "title": "Agent 卡住或完成时，怎么把它浮到你面前？",
+      "boards": [
+        "q4-a",
+        "q4-b"
+      ],
+      "choose": true,
+      "recommend": "q4-a"
+    },
+    "q5": {
+      "title": "Agent 预设从哪来、在哪改？",
+      "boards": [
+        "q5-a",
+        "q5-b"
+      ],
+      "choose": true,
+      "recommend": "q5-a"
+    },
+    "q6": {
+      "title": "Steer 整体质感以哪一种为起点？",
+      "boards": [
+        "q6-linear",
+        "q6-zed",
+        "q6-raycast",
+        "q6-macos"
+      ],
+      "choose": true,
+      "recommend": "q6-linear"
+    },
+    "look-pair": {
+      "title": "深浅两套对照",
+      "boards": [
+        "look-raycast-dark",
+        "look-raycast-light",
+        "look-raycast-search"
+      ]
+    },
+    "right-panels": {
+      "title": "右侧三个面板",
+      "boards": [
+        "panel-commits",
+        "panel-files",
+        "panel-info"
+      ]
+    },
+    "herdr-collab": {
+      "title": "多 Agent 协作流程",
+      "boards": [
+        "collab-parent",
+        "collab-child",
+        "collab-scope",
+        "collab-rules",
+        "collab-handoff",
+        "collab-handed",
+        "collab-menu",
+        "collab-conflict"
+      ]
+    },
+    "settings": {
+      "title": "设置",
+      "boards": [
+        "settings-general",
+        "settings-agents",
+        "settings-collab",
+        "settings-handoff",
+        "settings-projects",
+        "settings-terminal",
+        "settings-archive",
+        "settings-agents-dark"
+      ]
+    }
+  },
+  "notes": {
+    "round-one": {
+      "kind": "title",
+      "page": "ia",
+      "x": 190,
+      "y": -14,
+      "text": "Steer · 第 1 轮：主窗口空间信息架构",
+      "description": "告别昨晚顶栏堆砌 7 个按钮的割裂感。三个方案均零快捷键依赖，支持在画板上点击切换面板交互、切换深浅色预览、在任意像素打批注，选定后点底部 Submit。"
+    },
+    "why-a": {
+      "kind": "sticky",
+      "page": "ia",
+      "x": 0,
+      "y": 1520,
+      "w": 380,
+      "text": "推荐方案 A：中间顶栏 100% 留给「仓库 / 分支 / 当前会话」，不再挤压标题；最右侧 36px 静谧图标轨让「变更审阅 / 文件树 / 历史归档 / Git 图 / 全局搜索」全部鼠标一步直达，抽屉收起时也能一键点开任意面板。"
+    },
+    "round-two": {
+      "kind": "title",
+      "page": "ia",
+      "x": 0,
+      "y": 1840,
+      "text": "Steer · 第 2 轮：会话防丢与新建任务流",
+      "description": "基于已选定的方案 A 骨架，决定左侧导航如何处理「已关闭会话」以及点「+」新建任务时是否原生集成一键 Git Worktree 分支隔离。"
+    },
+    "why-q2-a": {
+      "kind": "sticky",
+      "page": "ia",
+      "x": 0,
+      "y": 3300,
+      "w": 400,
+      "text": "推荐方案 A：彻底消除「关掉窗口/会话后找不到刚才聊到哪」的割裂感——每个项目下直接保留最近 3–5 条归档会话（灰点标识，点击即原位 resume）；点「+」可一键选择「当前目录直跑」或「自动建隔离 Worktree 分支并行跑」。"
+    },
+    "round-three": {
+      "kind": "title",
+      "page": "ia",
+      "x": 0,
+      "y": 3620,
+      "text": "Steer · 第 3 轮：代码审阅与 Worktree 合流闭环",
+      "description": "既然第 2 轮启用了隔离 Worktree 并行开发，Agent 改完代码后，我们需要确定如何在 Steer 内完成「看 Diff → 批注打回 → 合并收口」的最后一步。"
+    },
+    "why-q3-a": {
+      "kind": "sticky",
+      "page": "ia",
+      "x": 0,
+      "y": 5080,
+      "w": 400,
+      "text": "推荐方案 A：360px 窄抽屉看几十行大改动会很局促。支持在中央舞台一键切换「终端 / 宽屏双栏审阅」，既能按行写批注一键发回 Agent 终端返工，也能在审完后一键把 Worktree 合并回主分支并自动清理目录，不需要再开 VS Code 收尾。"
+    },
+    "round-four": {
+      "kind": "title",
+      "page": "ia",
+      "x": 0,
+      "y": 5394,
+      "text": "Steer · 第 4 轮：收件箱与状态提醒",
+      "description": "并行跑 3–6 个 Agent 时，谁在等你拍板、谁已经做完，需要第一眼看到。状态来自 herdr-core 的 OSC 7501（working / blocked / done / idle），不靠爬终端文本。"
+    },
+    "why-q4-a": {
+      "kind": "sticky",
+      "page": "ia",
+      "x": 0,
+      "y": 6807,
+      "w": 400,
+      "text": "推荐方案 A：第 2 轮已经让左侧树承载「活跃 + 最近归档」，再把待处理状态混进树里会很挤。收件箱只放「需要你」的会话，卡片上直接写出 Agent 在问什么，点「批准」就通过 hc send 回传，不必先切进终端；只有 blocked 才发系统通知，done 只亮角标，避免打扰。"
+    },
+    "round-five": {
+      "kind": "title",
+      "page": "ia",
+      "x": 0,
+      "y": 7121,
+      "text": "Steer · 第 5 轮：启动台的 Agent 预设",
+      "description": "网关、账号等都沿用各 CLI 自己的配置，Steer 不注入、不额外请求。agy 一律经 PinGate 垫片启动。这一轮只决定：预设从哪来、在哪改。"
+    },
+    "why-q5-a": {
+      "kind": "sticky",
+      "page": "ia",
+      "x": 0,
+      "y": 8534,
+      "w": 400,
+      "text": "推荐方案 A：首次打开就从本机找到 agy / claude / codex / droid / devin 并生成预设卡，不用先写配置；agy 固定指向 PinGate 垫片 ~/.local/bin/agy，不会误用直连的 homebrew 版本。每张卡标明状态栏是统一样式还是原生样式（devin 无接口）。改参数走表单，存盘仍是同一份 presets.toml。"
+    },
+    "round-six": {
+      "kind": "title",
+      "page": "look",
+      "x": 0,
+      "y": 0,
+      "text": "Steer · 第 6 轮：整体质感",
+      "description": "同一主窗口、同一份内容，只改变配色、密度、圆角、分隔方式与层级。画板「参数」可切换深浅色。选定的方案作为 DESIGN.md 与 steer-kit 令牌的起点。"
+    },
+    "why-q6": {
+      "kind": "sticky",
+      "page": "look",
+      "x": 0,
+      "y": 2361,
+      "w": 440,
+      "text": "已选定 Raycast：近黑 / 浅灰窗口底，终端区与右侧抽屉为浮起卡片，以细描边和柔和阴影区分层级。其余三种保留作对照：Linear 最克制，Zed 密度最高，macOS 原生最接近系统应用。"
+    },
+    "round-six-light": {
+      "kind": "title",
+      "page": "look",
+      "x": 0,
+      "y": 2675,
+      "text": "Raycast · 深浅对照与会话搜索",
+      "description": "深浅两套共用同一组语义令牌，只替换取值；默认跟随系统外观。需要调整的地方直接在对应画板上批注。"
+    },
+    "search-note": {
+      "kind": "sticky",
+      "page": "look",
+      "x": 1360,
+      "y": 4108,
+      "w": 440,
+      "text": "会话搜索位于侧栏顶部，同时检索收件箱与工作区，在原有列表中就地过滤：标题命中高亮，内容命中在行内显示以命中词为中心的片段；无结果时显示空状态。检索范围（标题、内容、标签）在功能设计阶段确定。"
+    },
+    "right-panels": {
+      "kind": "title",
+      "page": "look",
+      "x": 0,
+      "y": 5196,
+      "text": "右侧面板：变更 · 文件 · 会话信息",
+      "description": "图标栏保留三个面板：变更（未提交 / 提交记录）、文件（检索、文件树、只读预览）、会话信息。历史会话由左侧会话树与搜索承担；提交记录并入变更；文件检索并入文件面板。"
+    },
+    "herdr-collab": {
+      "kind": "title",
+      "page": "look",
+      "x": 0,
+      "y": 7717,
+      "text": "多 Agent 协作：主 Agent 调度，人负责确认与纠偏",
+      "description": "主 Agent 按协作规则用 hc 自行委派子 Agent（如 Antigravity 并行调用多个 Codex），子 Agent 自动出现在会话树中。人工操作集中在：回答待确认、点开子 Agent 纠偏或中断、按分支审阅改动、额度不足时交接。手动委派保留在「…」菜单。"
+    }
+  }
+}

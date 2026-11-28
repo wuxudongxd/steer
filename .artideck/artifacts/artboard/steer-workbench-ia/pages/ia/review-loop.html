@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1280, initial-scale=1">
+  <meta name="ryugi-icons" content="1">
+  <title>Steer 代码审阅与 Worktree 合流闭环</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <link rel="stylesheet" href="./shared.css">
+  <style>
+    .dock-rail {
+      width: 40px;
+      flex-shrink: 0;
+      background: var(--bg-rail);
+      border-left: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      height: 800px;
+    }
+    .rail-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+    .rail-divider {
+      width: 20px;
+      height: 1px;
+      background: var(--border-hairline);
+      margin: 4px 0;
+    }
+    .rail-btn {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    .rail-btn.is-active {
+      background: var(--bg-active);
+      color: var(--text-primary);
+    }
+    .rail-btn.is-active::before {
+      content: "";
+      position: absolute;
+      left: -4px;
+      top: 7px;
+      bottom: 7px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--accent);
+    }
+
+    /* Mode switcher in stage header */
+    .stage-mode-switch {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+    }
+    .stage-mode-btn {
+      height: 24px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .stage-mode-btn.is-active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Full Center Review Stage */
+    .review-stage {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      padding: 16px 20px;
+      gap: 14px;
+      overflow-y: auto;
+    }
+    .merge-bar {
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-drawer);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .split-diff {
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+    .split-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 22px;
+    }
+    .split-col {
+      border-right: 1px solid var(--border-hairline);
+    }
+    .split-col:last-child {
+      border-right: none;
+    }
+    .inline-comment-card {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border-hairline);
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-window);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .inline-input {
+      flex: 1;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="steer-window">
+    <aside class="sidebar" style="width:244px" aria-label="工作区与会话导航">
+      <div class="sidebar-top">
+        <div class="brand-group">
+          <div class="mac-lights" aria-hidden="true">
+            <span class="mac-dot close"></span>
+            <span class="mac-dot min"></span>
+            <span class="mac-dot max"></span>
+          </div>
+          <span class="brand-name">Steer</span>
+        </div>
+        <button type="button" class="icon-btn" aria-label="新建任务">
+          <ryugi-icon name="plus" size="16"></ryugi-icon>
+        </button>
+      </div>
+      <div class="sidebar-mode">
+        <div class="seg-group">
+          <button type="button" class="seg-btn is-active">
+            <ryugi-icon name="inbox" size="14"></ryugi-icon>
+            <span>收件箱</span>
+            <span class="badge-count">2</span>
+          </button>
+          <button type="button" class="seg-btn">
+            <ryugi-icon name="folder" size="14"></ryugi-icon>
+            <span>工作区</span>
+          </button>
+        </div>
+      </div>
+      <div id="sidebar-list" class="sidebar-list"></div>
+      <div class="sidebar-footer">
+        <span class="core-pill"><span class="status-dot done"></span><span>hc 在线 · 4 终端</span></span>
+        <button type="button" class="icon-btn" aria-label="偏好设置"><ryugi-icon name="settings" size="15"></ryugi-icon></button>
+      </div>
+    </aside>
+
+    <main id="main-stage" class="stage"></main>
+
+    <aside id="right-drawer" class="drawer"></aside>
+
+    <nav class="dock-rail" aria-label="右侧面板停靠轨">
+      <div class="rail-stack">
+        <button type="button" class="rail-btn is-active" aria-label="变更审阅"><ryugi-icon name="git-compare" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="文件树"><ryugi-icon name="folder" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="历史归档"><ryugi-icon name="rotate-ccw-clock" size="16"></ryugi-icon></button>
+        <button type="button" class="rail-btn" aria-label="Git 提交图"><ryugi-icon name="git-graph" size="16"></ryugi-icon></button>
+        <div class="rail-divider" role="separator"></div>
+        <button type="button" class="rail-btn" aria-label="全局搜索"><ryugi-icon name="search" size="16"></ryugi-icon></button>
+      </div>
+      <div class="rail-stack">
+        <button type="button" class="rail-btn" aria-label="抽屉开关"><ryugi-icon name="panel-right" size="16"></ryugi-icon></button>
+      </div>
+    </nav>
+  </div>
+
+  <script src="./shared-panels.js"></script>
+  <script>
+    (function () {
+      var variant = (window.ryugiProps && window.ryugiProps.variant) || "full_review";
+      document.getElementById("sidebar-list").innerHTML = window.renderSidebarItems("inbox");
+      var mainStage = document.getElementById("main-stage");
+      var rightDrawer = document.getElementById("right-drawer");
+
+      if (variant === "full_review") {
+        var stageTab = "review";
+        rightDrawer.classList.add("is-hidden");
+
+        function renderFullStage() {
+          if (stageTab === "terminal") {
+            mainStage.innerHTML = `
+              <header class="stage-header">
+                <div class="breadcrumb">
+                  <span class="crumb-repo">pingate</span>
+                  <span class="crumb-sep">/</span>
+                  <span class="crumb-branch"><ryugi-icon name="git-branch" size="13"></ryugi-icon> worktree/leak-guard</span>
+                  <span class="crumb-sep">·</span>
+                  <span class="crumb-task">Codex 已完成修改</span>
+                </div>
+                <div class="stage-mode-switch">
+                  <button type="button" class="stage-mode-btn is-active" data-switch="terminal"><ryugi-icon name="terminal" size="13"></ryugi-icon>终端对话</button>
+                  <button type="button" class="stage-mode-btn" data-switch="review"><ryugi-icon name="git-compare" size="13"></ryugi-icon>宽屏审阅 (+84 -12)</button>
+                </div>
+              </header>
+              <section class="terminal-viewport">${window.STEER_TERMINAL_HTML}</section>
+            `;
+          } else {
+            mainStage.innerHTML = `
+              <header class="stage-header">
+                <div class="breadcrumb">
+                  <span class="crumb-repo">pingate</span>
+                  <span class="crumb-sep">/</span>
+                  <span class="crumb-branch"><ryugi-icon name="git-branch" size="13"></ryugi-icon> worktree/leak-guard → main</span>
+                  <span class="crumb-sep">·</span>
+                  <span class="crumb-task">3 个改动文件 · +84 -12</span>
+                </div>
+                <div class="stage-mode-switch">
+                  <button type="button" class="stage-mode-btn" data-switch="terminal"><ryugi-icon name="terminal" size="13"></ryugi-icon>返回终端</button>
+                  <button type="button" class="stage-mode-btn is-active" data-switch="review"><ryugi-icon name="git-compare" size="13"></ryugi-icon>宽屏审阅</button>
+                </div>
+              </header>
+              <section class="review-stage">
+                <div class="merge-bar">
+                  <div>
+                    <div style="font-weight:600;font-size:13px">隔离分支 worktree/leak-guard 已通过单测，可合流回 main</div>
+                    <div style="font-size:12px;color:var(--text-secondary)">合并后可自动移除临时 Worktree 目录并归档会话记录</div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-shrink:0">
+                    <button type="button" class="action-btn">仅提交分支</button>
+                    <button type="button" class="action-btn primary">合并回 main 并清理 Worktree</button>
+                  </div>
+                </div>
+
+                <div class="split-diff">
+                  <div class="diff-file-head">
+                    <span>Sources/PinGateCore/RouteGuard.swift</span>
+                    <span>双栏对比 · 点击任意行直接写返工批注</span>
+                  </div>
+                  <div class="split-grid">
+                    <div class="split-col">
+                      <div class="diff-line"><span class="diff-ln">81</span><span>func verifyInterfaceBind(pid: pid_t) -&gt; Bool {</span></div>
+                      <div class="diff-line del"><span class="diff-ln">82</span><span>-   return activeTable.contains(pid)</span></div>
+                      <div class="diff-line del"><span class="diff-ln">83</span><span>- </span></div>
+                      <div class="diff-line"><span class="diff-ln">84</span><span>}</span></div>
+                    </div>
+                    <div class="split-col">
+                      <div class="diff-line"><span class="diff-ln">81</span><span>func verifyInterfaceBind(pid: pid_t) -&gt; Bool {</span></div>
+                      <div class="diff-line add"><span class="diff-ln">82</span><span>+   guard let route = activeTable.route(for: pid) else { return false }</span></div>
+                      <div class="diff-line add"><span class="diff-ln">83</span><span>+   return route.egressInterface == lockedTunName &amp;&amp; !route.hasIPv6Leak</span></div>
+                      <div class="diff-line"><span class="diff-ln">84</span><span>}</span></div>
+                    </div>
+                  </div>
+                  <div class="inline-comment-card">
+                    <span class="agent-tag">X</span>
+                    <input class="inline-input" type="text" value="第 83 行顺便加上 UDP QUIC 回退阻断校验，再跑一遍单测" aria-label="行级审阅意见">
+                    <button type="button" class="action-btn primary"><ryugi-icon name="send" size="13"></ryugi-icon> 发回 Codex (t6) 修改</button>
+                  </div>
+                </div>
+
+                <div class="split-diff">
+                  <div class="diff-file-head">
+                    <span>Tests/PinGateTests/LeakGuardTests.swift</span>
+                    <span><span class="diff-stats-add">+68</span><span class="diff-stats-del">-0</span></span>
+                  </div>
+                  <div class="diff-lines">
+                    <div class="diff-line add"><span class="diff-ln">12</span><span>+ @Test func blocksFallbackWhenBoundInterfaceDrops() async throws {</span></div>
+                    <div class="diff-line add"><span class="diff-ln">13</span><span>+     let monitor = RouteMonitor(lockedTun: "utun6")</span></div>
+                    <div class="diff-line add"><span class="diff-ln">14</span><span>+     #expect(await monitor.shouldBlockPacket(on: "en0") == true)</span></div>
+                  </div>
+                </div>
+              </section>
+            `;
+          }
+          mainStage.querySelectorAll("[data-switch]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              stageTab = b.dataset.switch;
+              renderFullStage();
+            });
+          });
+        }
+        renderFullStage();
+      } else {
+        mainStage.innerHTML = `
+          <header class="stage-header">
+            <div class="breadcrumb">
+              <span class="crumb-repo">pingate</span>
+              <span class="crumb-sep">/</span>
+              <span class="crumb-branch"><ryugi-icon name="git-branch" size="13"></ryugi-icon> worktree/leak-guard</span>
+              <span class="crumb-sep">·</span>
+              <span class="crumb-task">中央舞台始终固定为终端</span>
+            </div>
+          </header>
+          <section class="terminal-viewport">${window.STEER_TERMINAL_HTML}</section>
+        `;
+        rightDrawer.innerHTML = `
+          <div class="drawer-header"><span class="drawer-title">${window.STEER_PANELS.changes.title}</span></div>
+          <div class="drawer-body">${window.STEER_PANELS.changes.html}</div>
+        `;
+      }
+    })();
+  </script>
+</body>
+</html>

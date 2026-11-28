@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1280, initial-scale=1">
+  <meta name="ryugi-icons" content="1">
+  <title>方案 A · 纯净顶栏 + 右侧 36px 极窄图标轨</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <link rel="stylesheet" href="./shared.css">
+  <style>
+    .dock-rail {
+      width: 40px;
+      flex-shrink: 0;
+      background: var(--bg-rail);
+      border-left: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      height: 800px;
+    }
+    .rail-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+    .rail-divider {
+      width: 20px;
+      height: 1px;
+      background: var(--border-hairline);
+      margin: 4px 0;
+    }
+    .rail-btn {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
+    .rail-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .rail-btn.is-active {
+      background: var(--bg-active);
+      color: var(--text-primary);
+    }
+    .rail-btn.is-active::before {
+      content: "";
+      position: absolute;
+      left: -4px;
+      top: 7px;
+      bottom: 7px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <div class="steer-window">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="工作区与会话导航">
+      <div class="sidebar-top">
+        <div class="brand-group">
+          <div class="mac-lights" aria-hidden="true">
+            <span class="mac-dot close"></span>
+            <span class="mac-dot min"></span>
+            <span class="mac-dot max"></span>
+          </div>
+          <span class="brand-name">Steer</span>
+        </div>
+        <button type="button" class="icon-btn" aria-label="新建任务或隔离分支" title="新建任务 / Worktree">
+          <ryugi-icon name="plus" size="16"></ryugi-icon>
+        </button>
+      </div>
+
+      <div class="sidebar-mode">
+        <div class="seg-group" role="tablist" aria-label="侧栏视图切换">
+          <button type="button" class="seg-btn is-active" data-nav-mode="inbox">
+            <ryugi-icon name="inbox" size="14"></ryugi-icon>
+            <span>收件箱</span>
+            <span class="badge-count">2</span>
+          </button>
+          <button type="button" class="seg-btn" data-nav-mode="spaces">
+            <ryugi-icon name="folder" size="14"></ryugi-icon>
+            <span>工作区</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="sidebar-list" class="sidebar-list"></div>
+
+      <div class="sidebar-footer">
+        <span class="core-pill">
+          <span class="status-dot done"></span>
+          <span>hc 在线 · 4 终端</span>
+        </span>
+        <button type="button" class="icon-btn" aria-label="偏好设置" title="偏好设置">
+          <ryugi-icon name="settings" size="15"></ryugi-icon>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Pure Stage -->
+    <main class="stage">
+      <header class="stage-header">
+        <div class="breadcrumb">
+          <span class="crumb-repo">steer</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-branch">
+            <ryugi-icon name="git-branch" size="13"></ryugi-icon>
+            feat/session-hub
+          </span>
+          <span class="crumb-sep">·</span>
+          <span class="crumb-task">统一会话索引引擎架构实现</span>
+        </div>
+        <div class="stage-actions">
+          <button type="button" class="quiet-btn" aria-label="向右分屏对比或派发子任务">
+            <ryugi-icon name="columns-2" size="14"></ryugi-icon>
+            <span>分屏</span>
+          </button>
+        </div>
+      </header>
+      <section id="term-stage" class="terminal-viewport" aria-label="原生交互终端"></section>
+    </main>
+
+    <!-- Collapsible Single Drawer -->
+    <aside id="right-drawer" class="drawer" aria-label="辅助审阅抽屉">
+      <div class="drawer-header">
+        <span id="drawer-title" class="drawer-title"></span>
+        <button type="button" id="close-drawer" class="icon-btn" aria-label="收起抽屉" title="收起抽屉">
+          <ryugi-icon name="chevron-right" size="15"></ryugi-icon>
+        </button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+
+    <!-- Rightmost 40px Quiet Icon Rail -->
+    <nav class="dock-rail" aria-label="右侧面板快捷停靠轨">
+      <div class="rail-stack">
+        <button type="button" class="rail-btn is-active" data-panel="changes" aria-label="变更审阅" title="变更审阅">
+          <ryugi-icon name="git-compare" size="16"></ryugi-icon>
+        </button>
+        <button type="button" class="rail-btn" data-panel="files" aria-label="文件预览" title="文件预览">
+          <ryugi-icon name="folder" size="16"></ryugi-icon>
+        </button>
+        <button type="button" class="rail-btn" data-panel="history" aria-label="历史归档" title="历史归档（Agy / Claude / Codex）">
+          <ryugi-icon name="rotate-ccw-clock" size="16"></ryugi-icon>
+        </button>
+        <button type="button" class="rail-btn" data-panel="git" aria-label="提交泳道图" title="Git 提交图">
+          <ryugi-icon name="git-graph" size="16"></ryugi-icon>
+        </button>
+        <div class="rail-divider" role="separator"></div>
+        <button type="button" class="rail-btn" data-panel="search" aria-label="全局搜索" title="全局搜索">
+          <ryugi-icon name="search" size="16"></ryugi-icon>
+        </button>
+      </div>
+      <div class="rail-stack">
+        <button type="button" class="rail-btn" id="toggle-drawer-btn" aria-label="切换右侧抽屉" title="展开 / 收起抽屉">
+          <ryugi-icon name="panel-right" size="16"></ryugi-icon>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <script src="./shared-panels.js"></script>
+  <script>
+    (function () {
+      var activePanel = "changes";
+      var drawerOpen = true;
+      var drawer = document.getElementById("right-drawer");
+      var drawerTitle = document.getElementById("drawer-title");
+      var drawerBody = document.getElementById("drawer-body");
+      var sidebarList = document.getElementById("sidebar-list");
+      document.getElementById("term-stage").innerHTML = window.STEER_TERMINAL_HTML;
+
+      function renderDrawer() {
+        var data = window.STEER_PANELS[activePanel] || window.STEER_PANELS.changes;
+        drawerTitle.textContent = data.title;
+        drawerBody.innerHTML = data.html;
+        drawer.classList.toggle("is-hidden", !drawerOpen);
+        document.querySelectorAll(".rail-btn[data-panel]").forEach(function (btn) {
+          btn.classList.toggle("is-active", drawerOpen && btn.dataset.panel === activePanel);
+        });
+      }
+
+      sidebarList.innerHTML = window.renderSidebarItems("inbox");
+      renderDrawer();
+
+      document.querySelectorAll("[data-nav-mode]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll("[data-nav-mode]").forEach(function (b) { b.classList.remove("is-active"); });
+          btn.classList.add("is-active");
+          sidebarList.innerHTML = window.renderSidebarItems(btn.dataset.navMode);
+        });
+      });
+
+      document.querySelectorAll(".rail-btn[data-panel]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var p = btn.dataset.panel === "search" ? "history" : btn.dataset.panel;
+          if (drawerOpen && activePanel === p) {
+            drawerOpen = false;
+          } else {
+            activePanel = p;
+            drawerOpen = true;
+          }
+          renderDrawer();
+        });
+      });
+
+      document.getElementById("close-drawer").addEventListener("click", function () {
+        drawerOpen = false;
+        renderDrawer();
+      });
+      document.getElementById("toggle-drawer-btn").addEventListener("click", function () {
+        drawerOpen = !drawerOpen;
+        renderDrawer();
+      });
+      drawerBody.addEventListener("click", function (e) {
+        if (e.target.closest("[data-send-review]")) {
+          var t = document.getElementById("steer-toast");
+          if (t) t.classList.add("is-visible");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

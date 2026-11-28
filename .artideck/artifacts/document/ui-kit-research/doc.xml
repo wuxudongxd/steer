@@ -1,0 +1,492 @@
+<doc>
+  <h1 id="9LmpTZyr">Steer 组件库调研报告</h1>
+  <p id="8o-STi_A">2026-11-28 · 五路调研合并：herdr 自身组件层、GPUI 生态、Agent 产品界面模式、设计技能仓库（jakubkrehel / emilkowalski / X 帖）、ui-sdk 与 shadcn。</p>
+  <h2 id="v-bdafhi">结论先行</h2>
+  <ol id="5XfLMZ7U">
+    <li><b>不从零造组件，也不换引擎。</b>herdr-app 已内置 <code>gpui-base</code>（longbridge/gpui-kit，Apache-2.0）：只管行为（焦点、键盘、浮层、虚拟列表、停靠区、输入/编辑器），不带视觉。Steer 在它之上建自己的视觉层。</li>
+    <li><b>herdr 默认界面&quot;原始&quot;的根因已查明：</b>它只用 gpui-base 的布局/行为原语，视觉全部在各 mod 里手写像素值（如 <code>.rounded(6).text_color(t.dim)</code>），间距、圆角、字号仍是 gpui-base 默认值，没有统一视觉层。</li>
+    <li><b>推荐路线：令牌 + TypeScript 组件库（steer-kit）</b>，在 fork 里把它注册成内置模块供所有界面共用；Rust 层只给虚拟化 Diff、大表格等性能敏感处补位。</li>
+    <li><b>给 Agent 的规范用三层：</b><code>DESIGN.md</code>（机器可读令牌 + 设计意图）→ <code>steer-design</code> 技能（构建/评审流程，改写自 jakub 与 emil 的媒介无关规则）→ 检查脚本（禁止裸色值/裸像素、四态齐全）。</li>
+    <li><b>Agent 专用组件 14 个</b>（状态徽章、会话行、收件箱卡片、批准条、Diff 块……），全部由 gpui-base 原语组合而成。</li>
+  </ol>
+  <h2 id="elE7QEDJ">一、底座：可选方案对比</h2>
+  <table id="76dZVktS">
+    <tr>
+      <th>
+        <p>方案</p>
+      </th>
+      <th>
+        <p>是什么</p>
+      </th>
+      <th>
+        <p>组件</p>
+      </th>
+      <th>
+        <p>许可</p>
+      </th>
+      <th>
+        <p>引擎风险</p>
+      </th>
+      <th>
+        <p>结论</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><b>gpui-base（已内置）</b></p>
+      </td>
+      <td>
+        <p>longbridge/gpui-kit 的无样式层，对标 Base UI；herdr vendor 了 0.7.1</p>
+      </td>
+      <td>
+        <p>行为原语约 40 个，无视觉</p>
+      </td>
+      <td>
+        <p>Apache-2.0</p>
+      </td>
+      <td>
+        <p>无（已在用）</p>
+      </td>
+      <td>
+        <p><b>采用为底座</b></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>gpui-component 0.7.1</p>
+      </td>
+      <td>
+        <p>同仓库的带样式层，对标 shadcn</p>
+      </td>
+      <td>
+        <p>60+，无 Diff</p>
+      </td>
+      <td>
+        <p>Apache-2.0</p>
+      </td>
+      <td>
+        <p>无（同为 gpui-pre =0.3.8）</p>
+      </td>
+      <td>
+        <p>可借鉴主题结构；herdr 未编译它，引入需改 Rust 注册层</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>gpui-component 0.7.3</p>
+      </td>
+      <td>
+        <p>同上</p>
+      </td>
+      <td>
+        <p>60+，含 Diff</p>
+      </td>
+      <td>
+        <p>Apache-2.0</p>
+      </td>
+      <td>
+        <p>低（需升到 =0.3.9 并重放 herdr 补丁）</p>
+      </td>
+      <td>
+        <p>后备：若 TS 写 Diff 性能不够</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>gpui-component 0.11.0</p>
+      </td>
+      <td>
+        <p>最新，周更</p>
+      </td>
+      <td>
+        <p>75+</p>
+      </td>
+      <td>
+        <p>Apache-2.0</p>
+      </td>
+      <td>
+        <p>高（跨 6 个引擎快照，需全量回归终端渲染）</p>
+      </td>
+      <td>
+        <p>不采用</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Zed ui / theme</p>
+      </td>
+      <td>
+        <p>Zed 自用组件与令牌</p>
+      </td>
+      <td>
+        <p>53，偏编辑器</p>
+      </td>
+      <td>
+        <p><b>GPL-3.0</b></p>
+      </td>
+      <td>
+        <p>—</p>
+      </td>
+      <td>
+        <p>许可阻塞，只借鉴思路（密度三档、143 色结构）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>adabraka / bezel / guise / Ely 等</p>
+      </td>
+      <td>
+        <p>社区 GPUI 组件库</p>
+      </td>
+      <td>
+        <p>不一</p>
+      </td>
+      <td>
+        <p>MIT</p>
+      </td>
+      <td>
+        <p>需换自家 GPUI 分支或版本冲突</p>
+      </td>
+      <td>
+        <p>不采用</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>shadcn / ui-sdk / Astryx / Magic UI</p>
+      </td>
+      <td>
+        <p>Web 组件体系</p>
+      </td>
+      <td>
+        <p>丰富</p>
+      </td>
+      <td>
+        <p>MIT / Apache</p>
+      </td>
+      <td>
+        <p>依赖 DOM/CSS，无法运行</p>
+      </td>
+      <td>
+        <p>只借鉴令牌命名、分件 API、Agent 元数据</p>
+      </td>
+    </tr>
+  </table>
+  <p id="ty67z3HT">依据：herdr-app <code>vendor/gpui-kit/Cargo.toml</code> 注明 vendored from longbridge/gpui-kit @1ccf011（0.7.1，仅 base+fps）；herdr-shell 的 Cargo.toml 不依赖 gpui-component，本机 <code>gpui-kit.d.ts</code> 里的 <code>&quot;gpui-component&quot;</code> 模块是空壳预留。</p>
+  <h3 id="gDn0sRic">为什么推荐 TypeScript 组件库而不是直接引入 gpui-component</h3>
+  <ul id="ehjBV6lz">
+    <li><b>迭代快</b>：herdr 界面本来就是 TS mod，保存后 0.5 秒热重载，配合 <code>app shot</code> 截图验收；Rust 组件每次改都要重编译。</li>
+    <li><b>零引擎风险</b>：不碰 gpui-pre 版本与 herdr 的本地补丁。</li>
+    <li><b>先例</b>：herdr 自带的 <code>defaults/mods/win98/kit.js</code> 就是在 gpui-base 上的一套 TS 绘制套件。</li>
+    <li><b>需要补的一处 Rust</b>：herdr 不允许 mod 之间共享代码（每个 mod 只能读自己的文件）。fork 里把 steer-kit 注册成像 <code>&quot;gpui-base&quot;</code> 一样的内置模块，所有界面 <code>import … from &quot;steer-kit&quot;</code>，避免每个 mod 复制一份。</li>
+  </ul>
+  <mermaid id="y9pq_ZOG">flowchart TB
+  subgraph Agent可读
+    D[&quot;DESIGN.md&lt;br/&gt;令牌 YAML + 设计意图&quot;]
+    S[&quot;steer-design 技能&lt;br/&gt;构建/评审流程&quot;]
+    L[&quot;检查脚本&lt;br/&gt;裸色值/裸像素/四态&quot;]
+  end
+  T[&quot;令牌层&lt;br/&gt;3 个输入生成整套深浅色&quot;] --&gt; K[&quot;steer-kit（TS 内置模块）&lt;br/&gt;通用组件 + 14 个 Agent 组件&quot;]
+  B[&quot;gpui-base（行为原语）&quot;] --&gt; K
+  K --&gt; UI[&quot;Steer 界面&lt;br/&gt;侧栏/收件箱/抽屉/设置/状态栏&quot;]
+  D -.约束.-&gt; K
+  S -.使用.-&gt; K
+  L -.校验.-&gt; UI
+  R[&quot;Rust 补位&lt;br/&gt;虚拟化 Diff/大表格&quot;] -.必要时.-&gt; K</mermaid>
+  <h2 id="USdx-aSe">二、设计令牌</h2>
+  <ul id="OvY24LqB">
+    <li><b>命名</b>：颜色沿用 shadcn 语义名，并与 gpui-base 已有的 18 个 ColorToken 一一对齐（background / foreground / surface / primary / secondary / muted / accent / destructive / border / input / ring / selection，各带 _foreground）。这样 gpui-base 自带行为组件自动跟随主题。</li>
+    <li><b>Steer 扩展令牌</b>：状态四色（working / blocked / done / idle）、Diff 增删、五家 Agent 标识色。状态色与强调色色相差至少 15°，且状态必须&quot;颜色 + 形状&quot;双编码（jakub 规则）。</li>
+    <li><b>生成方式</b>：借 Linear 的做法，只定 <b>基色、强调色、对比度</b> 三个输入，在感知均匀色彩空间（LCH/OKLCH）里推导整套深浅色；深浅色只是同一套语义名的两组值。</li>
+    <li><b>间距</b>：4px 栅格，gpui-base 已有 xxs–xxl 七档（2/4/8/12/16/24/32）；规则：组间距至少是组内的 2 倍。</li>
+    <li><b>圆角</b>：一个基准值派生各档；嵌套时外圆角 = 内圆角 + 内边距。</li>
+    <li><b>排版</b>：中文 PingFang SC，西文与数字在前；界面正文 13–14px，行高约 1.5–1.6；业务信息不小于 12px；变化数字用等宽数字；中西文之间留半角空格；汉字不加负字距。</li>
+    <li><b>格式</b>：令牌写成 DTCG 2025.10 格式（<code>$value / $type / $description</code>，支持别名），放进 DESIGN.md 的 YAML 头，再生成 gpui-base <code>set_theme</code> 需要的结构和 herdr 主题 JSON。</li>
+  </ul>
+  <h2 id="nbJlQK3b">三、给 Agent 用的设计规范</h2>
+  <table id="lFim5B9c">
+    <tr>
+      <th>
+        <p>层</p>
+      </th>
+      <th>
+        <p>内容</p>
+      </th>
+      <th>
+        <p>借鉴来源</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>DESIGN.md</p>
+      </td>
+      <td>
+        <p>YAML 令牌 + 正文：概述、颜色、排版、布局、层级、形状、动效、语气、组件、该做/不该做</p>
+      </td>
+      <td>
+        <p>Google design.md（Apache-2.0，带对比度 lint 与导出）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>AGENTS.md 规则</p>
+      </td>
+      <td>
+        <p>MUST/SHOULD/NEVER 分级：先读 DESIGN.md；只用 steer-kit 组件；禁止自造色值和像素；每个视图四态（正常/加载/错误/空）</p>
+      </td>
+      <td>
+        <p>Astryx 的&quot;初始化即写入 AGENTS.md&quot;、社区 AGENTS.md 写法</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>steer-design 技能</p>
+      </td>
+      <td>
+        <p>构建与评审流程：有证据才算问题、最多 15 条、修复顺序&quot;删除 → 用平台 → 复用令牌 → 改值 → 新增&quot;、无法验证标 Not verified</p>
+      </td>
+      <td>
+        <p>jakubkrehel/skills（MIT）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>动效规则</p>
+      </td>
+      <td>
+        <p>按频率决定：每天上百次的操作（快捷键、切会话、命令面板）不做动画；偶发的弹层、抽屉 200–300ms ease-out；退出比进入短；按压缩放 0.97；从触发点展开</p>
+      </td>
+      <td>
+        <p>emilkowalski/skills（MIT）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>品味沉淀</p>
+      </td>
+      <td>
+        <p>你每次纠正（&quot;这里太挤&quot;&quot;不要动画&quot;）归类写进 DESIGN.md，附原话作为理由，先确认再写</p>
+      </td>
+      <td>
+        <p>emil 的 learn-taste</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>组件发现</p>
+      </td>
+      <td>
+        <p>每个组件一页 Markdown（用途、属性、示例、四态），汇总成 llms.txt；以后可加 MCP 查询</p>
+      </td>
+      <td>
+        <p>shadcn registry / MCP、ui-sdk 的 llms.txt</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>检查</p>
+      </td>
+      <td>
+        <p>脚本扫描界面代码：裸 <code>#hex</code>、非令牌像素值、缺空状态；对比度检查</p>
+      </td>
+      <td>
+        <p>design.md lint</p>
+      </td>
+    </tr>
+  </table>
+  <alert id="2DS_hhw_" type="note">
+    <p>jakub 与 emil 的规则大量绑定 CSS/DOM/React（媒体查询、ARIA、Framer Motion）。只迁移与媒介无关的部分：数值、判断框架、评审纪律；写法改成 GPUI 对应物（动画 API、Flex 间距、TextStyle、macOS 无障碍标签、应用内&quot;减少动态效果&quot;开关）。三个仓库都不原样安装。</p>
+  </alert>
+  <h2 id="ydm6A1iy">四、Agent 专用组件（14 个）</h2>
+  <table id="hpfWo8hC">
+    <tr>
+      <th>
+        <p>组件</p>
+      </th>
+      <th>
+        <p>用途</p>
+      </th>
+      <th>
+        <p>业界参照</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>状态徽章</p>
+      </td>
+      <td>
+        <p>运行 / 等你 / 完成 / 失败 / 空闲，颜色 + 形状双编码</p>
+      </td>
+      <td>
+        <p>cmux ▶●、Superset 分组</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>会话行</p>
+      </td>
+      <td>
+        <p>标题、项目、Agent 标识、分支、相对时间、状态；支持子 Agent 嵌套、归档行&quot;唤醒&quot;</p>
+      </td>
+      <td>
+        <p>Zed Threads、Claude Code 侧栏</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>收件箱卡片</p>
+      </td>
+      <td>
+        <p>只收需要你决定的会话，直接写出 Agent 在问什么</p>
+      </td>
+      <td>
+        <p>Claude Code Needs input 分组</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>批准条</p>
+      </td>
+      <td>
+        <p>允许一次 / 始终允许 / 拒绝，显示作用范围</p>
+      </td>
+      <td>
+        <p>shadcn Confirmation、Claude 权限卡</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Diff 块</p>
+      </td>
+      <td>
+        <p>文件头、hunk、行内批注发回 Agent，虚拟滚动</p>
+      </td>
+      <td>
+        <p>Codex Review 面板</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>变更摘要卡</p>
+      </td>
+      <td>
+        <p>文件数、+/− 行数，一点进入审阅</p>
+      </td>
+      <td>
+        <p>Cursor 3、Conductor</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Worktree / 分支标签</p>
+      </td>
+      <td>
+        <p>分支名、是否有未提交改动、隔离标识</p>
+      </td>
+      <td>
+        <p>Codex、Superset</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>终端状态栏样式</p>
+      </td>
+      <td>
+        <p>五家 CLI 状态栏的统一排版规范（由各 CLI 自己渲染）</p>
+      </td>
+      <td>
+        <p>本项目已定方案</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>额度 / 上下文条</p>
+      </td>
+      <td>
+        <p>剩余比例 + 重置倒计时，临界变色；只显示 CLI 自带数据</p>
+      </td>
+      <td>
+        <p>Vercel AI Elements Context</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>启动卡片</p>
+      </td>
+      <td>
+        <p>选 Agent 预设 + 是否隔离 Worktree</p>
+      </td>
+      <td>
+        <p>本项目第 2/5 轮</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>通知 / Toast</p>
+      </td>
+      <td>
+        <p>只为&quot;等你&quot;发系统通知，其余只亮角标</p>
+      </td>
+      <td>
+        <p>cmux、本项目第 4 轮</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>空状态</p>
+      </td>
+      <td>
+        <p>无会话、无项目、无改动三种，各一个主操作</p>
+      </td>
+      <td>
+        <p>AGENTS.md 四态规则</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>命令面板</p>
+      </td>
+      <td>
+        <p>全部操作可搜索，快捷键可见但不强制</p>
+      </td>
+      <td>
+        <p>Linear、Raycast</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>图标栏 + 抽屉</p>
+      </td>
+      <td>
+        <p>右侧 40px 图标栏与 360px 抽屉的统一壳</p>
+      </td>
+      <td>
+        <p>本项目第 1 轮</p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="xsZpIwPn">五、明确不采用</h2>
+  <ul id="328k8oh-">
+    <li>Zed 的 ui / theme 组件：GPL-3.0，与 Apache-2.0 合并分发不可行。</li>
+    <li>直接升级 gpui-component 到 0.11：引擎跨度过大，终端渲染回归成本高。</li>
+    <li>社区 GPUI 组件库：依赖各自的 GPUI 分支或已停更。</li>
+    <li>ui-sdk 的 Agent 桥（<code>snapshot()/act()</code> 让 Agent 直接读写界面状态）：思路很好，但现阶段不需要，记为以后的选项。</li>
+  </ul>
+  <h2 id="rE1QfRsa">六、需要你拍板</h2>
+  <p id="MblnL-PR">组件库底座路线：<ask id="kit-route" recommend="ts-kit"><option value="ts-kit">令牌 + TS 组件库 steer-kit（Rust 只补位）</option><option value="gpui-component">引入 gpui-component 0.7.3 带样式组件（需升引擎一档）</option><option value="tokens-only">先只统一令牌，组件继续各写各的</option></ask></p>
+  <p id="eEKDtgHs">主题生成方式：<ask id="theme-generation" recommend="three-inputs"><option value="three-inputs">3 个输入（基色/强调色/对比度）自动推导深浅色</option><option value="hand-tuned">逐个手调每个颜色</option></ask></p>
+  <p id="U4ezDp1M">下一步先做什么：<ask id="next-step" recommend="design-md-and-artboard"><option value="design-md-and-artboard">写 DESIGN.md v0，同时在画板第 6 轮出令牌与核心组件样张</option><option value="artboard-first">先只出画板样张，看过再写 DESIGN.md</option></ask></p>
+  <p id="L1O1JnWB">其他想法：<ask id="kit-notes" placeholder="例如：想参考某个产品的质感、某个组件优先" /></p>
+  <details id="xUcsG74T" summary="资料来源" open="false">
+    <ul>
+      <li><a href="https://github.com/longbridge/gpui-kit">longbridge/gpui-kit</a>（gpui-base / gpui-component，Apache-2.0，0.11.0 于 2026-11-23）</li>
+      <li><a href="https://github.com/herdrdev/herdr-app">herdrdev/herdr-app</a>（vendor/gpui-kit、crates/herdr-shell、defaults/）</li>
+      <li><a href="https://github.com/zed-industries/zed/tree/main/crates/ui">Zed crates/ui</a>、<a href="https://github.com/zed-industries/awesome-gpui">awesome-gpui</a></li>
+      <li><a href="https://github.com/jakubkrehel/skills">jakubkrehel/skills</a>、<a href="https://github.com/emilkowalski/skills">emilkowalski/skills</a>、<a href="https://x.com/Feljoy_ix/status/2125502413012668462">Feljoy_ix 帖子</a></li>
+      <li><a href="https://ui-sdk.dev/">ui-sdk.dev</a> = <a href="https://github.com/vercel-labs/ui">vercel-labs/ui</a>、<a href="https://github.com/shadcn-ui/ui">shadcn-ui/ui</a>（registry、MCP、theming）</li>
+      <li><a href="https://github.com/google-labs-code/design.md">google-labs-code/design.md</a>、<a href="https://www.designtokens.org">DTCG</a>、<a href="https://linear.app/now/how-we-redesigned-the-linear-ui">Linear 重设计</a></li>
+      <li><a href="https://zed.dev/blog/parallel-agents">Zed parallel agents</a>、<a href="https://cursor.com/blog/cursor-3">Cursor 3</a>、<a href="https://conductor.build">Conductor</a>、<a href="https://code.claude.com/docs/en/desktop">Claude Code 桌面</a>、<a href="https://ai-sdk.dev/elements">Vercel AI Elements</a></li>
+    </ul>
+  </details>
+</doc>
+

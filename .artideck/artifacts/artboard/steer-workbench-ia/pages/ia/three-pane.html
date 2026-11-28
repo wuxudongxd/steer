@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1280, initial-scale=1">
+  <meta name="ryugi-icons" content="1">
+  <title>方案 B · 纯三栏无窄轨 + 抽屉内分段切换</title>
+  <link rel="stylesheet" href="../tokens.css">
+  <link rel="stylesheet" href="./shared.css">
+  <style>
+    .sidebar-search {
+      margin: 10px 12px 4px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .drawer-tabs {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+    }
+    .drawer-tab {
+      height: 28px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .drawer-tab:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .drawer-tab.is-active {
+      background: var(--bg-active);
+      color: var(--text-primary);
+    }
+  </style>
+</head>
+<body>
+  <div class="steer-window">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="工作区与会话导航">
+      <div class="sidebar-top">
+        <div class="brand-group">
+          <div class="mac-lights" aria-hidden="true">
+            <span class="mac-dot close"></span>
+            <span class="mac-dot min"></span>
+            <span class="mac-dot max"></span>
+          </div>
+          <span class="brand-name">Steer</span>
+        </div>
+        <button type="button" class="icon-btn" aria-label="新建任务" title="新建任务 / Worktree">
+          <ryugi-icon name="plus" size="16"></ryugi-icon>
+        </button>
+      </div>
+
+      <div class="sidebar-search" role="search">
+        <ryugi-icon name="search" size="14"></ryugi-icon>
+        <span>搜索工作区、会话或文件</span>
+      </div>
+
+      <div class="sidebar-mode" style="padding-top:8px">
+        <div class="seg-group" role="tablist" aria-label="侧栏模式">
+          <button type="button" class="seg-btn is-active" data-nav-mode="inbox">
+            <span>收件箱</span>
+            <span class="badge-count">2</span>
+          </button>
+          <button type="button" class="seg-btn" data-nav-mode="spaces">
+            <span>工作区</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="sidebar-list" class="sidebar-list"></div>
+
+      <div class="sidebar-footer">
+        <span class="core-pill">
+          <span class="status-dot done"></span>
+          <span>hc 在线 · 4 终端</span>
+        </span>
+        <button type="button" class="icon-btn" aria-label="偏好设置">
+          <ryugi-icon name="settings" size="15"></ryugi-icon>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Stage -->
+    <main class="stage">
+      <header class="stage-header">
+        <div class="breadcrumb">
+          <span class="crumb-repo">steer</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-branch">
+            <ryugi-icon name="git-branch" size="13"></ryugi-icon>
+            feat/session-hub
+          </span>
+          <span class="crumb-sep">·</span>
+          <span class="crumb-task">统一会话索引引擎架构实现</span>
+        </div>
+        <div class="stage-actions">
+          <button type="button" class="icon-btn" aria-label="分屏" title="向右分屏">
+            <ryugi-icon name="columns-2" size="15"></ryugi-icon>
+          </button>
+          <button type="button" id="toggle-drawer-top" class="icon-btn is-active" aria-label="切换右侧审阅栏" title="展开 / 收起审阅栏">
+            <ryugi-icon name="panel-right" size="15"></ryugi-icon>
+          </button>
+        </div>
+      </header>
+      <section id="term-stage" class="terminal-viewport" aria-label="原生交互终端"></section>
+    </main>
+
+    <!-- Right Drawer with Internal Segmented Tabs (No Outer Rail) -->
+    <aside id="right-drawer" class="drawer" style="width:384px" aria-label="右侧审阅面板">
+      <div class="drawer-tabs" role="tablist" aria-label="审阅面板切换">
+        <button type="button" class="drawer-tab is-active" data-panel="changes">变更 (3)</button>
+        <button type="button" class="drawer-tab" data-panel="files">文件</button>
+        <button type="button" class="drawer-tab" data-panel="history">历史 (62)</button>
+        <button type="button" class="drawer-tab" data-panel="git">提交图</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <script src="./shared-panels.js"></script>
+  <script>
+    (function () {
+      var activePanel = "changes";
+      var drawerOpen = true;
+      var drawer = document.getElementById("right-drawer");
+      var drawerBody = document.getElementById("drawer-body");
+      var sidebarList = document.getElementById("sidebar-list");
+      var toggleBtn = document.getElementById("toggle-drawer-top");
+      document.getElementById("term-stage").innerHTML = window.STEER_TERMINAL_HTML;
+
+      function renderDrawer() {
+        var data = window.STEER_PANELS[activePanel] || window.STEER_PANELS.changes;
+        drawerBody.innerHTML = data.html;
+        drawer.classList.toggle("is-hidden", !drawerOpen);
+        toggleBtn.classList.toggle("is-active", drawerOpen);
+        document.querySelectorAll(".drawer-tab").forEach(function (t) {
+          t.classList.toggle("is-active", t.dataset.panel === activePanel);
+        });
+      }
+
+      sidebarList.innerHTML = window.renderSidebarItems("inbox");
+      renderDrawer();
+
+      document.querySelectorAll("[data-nav-mode]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll("[data-nav-mode]").forEach(function (b) { b.classList.remove("is-active"); });
+          btn.classList.add("is-active");
+          sidebarList.innerHTML = window.renderSidebarItems(btn.dataset.navMode);
+        });
+      });
+
+      document.querySelectorAll(".drawer-tab").forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          activePanel = tab.dataset.panel;
+          renderDrawer();
+        });
+      });
+
+      toggleBtn.addEventListener("click", function () {
+        drawerOpen = !drawerOpen;
+        renderDrawer();
+      });
+
+      drawerBody.addEventListener("click", function (e) {
+        if (e.target.closest("[data-send-review]")) {
+          var t = document.getElementById("steer-toast");
+          if (t) t.classList.add("is-visible");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
