@@ -511,14 +511,27 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// What the next agent is told first.
-pub fn handoff_prompt(terminal: &str, from: &str, path: &Path, turns: usize, tokens: usize, note: Option<&str>) -> String {
+pub fn handoff_prompt(terminal: &str, from: &str, path: &Path, turns: usize, tokens: usize, note: Option<&str>, cfg: &Value) -> String {
+    let h = cfg.get("handoff").cloned().unwrap_or(Value::Null);
+    let recent = h.get("overflow").and_then(Value::as_str) == Some("recent");
+    let restate = h.get("restate").and_then(Value::as_bool).unwrap_or(true);
+    let read = if recent {
+        "文件很长时可以只读最近的部分，但开头的目标和用户的纠正要找到并读完。"
+    } else {
+        "从头读到尾，不要只看开头或摘要；文件很长就分段读并记笔记，直到读完。"
+    };
     let mut p = format!(
         "你接手终端 {terminal} 的工作，之前由 {from} 进行。\n\
-         先完整阅读 {path}（共 {turns} 轮对话，约 {tokens} token）。从头读到尾，不要只看开头或摘要；文件很长就分段读，直到读完。\n\
-         读完后用你自己的话复述：1. 目标；2. 已经定下的决定；3. 用户提过的纠正和约束；4. 已完成的部分；5. 未完成的事项。\n\
-         复述后停下，等用户确认理解无误再继续工作。",
+         先完整阅读 {path}（共 {turns} 轮对话，约 {tokens} token）。{read}\n\
+         再看当前改动（git status、git diff）和这个会话的子 Agent（hc ls 中父会话是 {terminal} 的终端）。",
         path = path.display()
     );
+    p.push('\n');
+    p.push_str(if restate {
+        "读完后用你自己的话复述：1. 目标；2. 已经定下的决定；3. 用户提过的纠正和约束；4. 已完成的部分；5. 未完成的事项。\n复述后停下，等用户确认理解无误再继续工作。"
+    } else {
+        "读完后直接继续未完成的事项；遇到不确定的地方先问用户。"
+    });
     if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
         p.push_str(&format!("\n\n用户的补充说明：{}", n.trim()));
     }
@@ -543,7 +556,7 @@ pub fn handoff(args: &[String]) -> i32 {
         eprintln!("steer handoff: {e}");
         return 1;
     }
-    let prompt = handoff_prompt(terminal, from, &path, turns, estimate_tokens(&md), note);
+    let prompt = handoff_prompt(terminal, from, &path, turns, estimate_tokens(&md), note, &crate::steer::config());
     let task = dir.join("handoff-task.md");
     let _ = std::fs::write(&task, &prompt);
 
@@ -644,10 +657,12 @@ mod tests {
 
     #[test]
     fn the_handoff_prompt_asks_for_all_of_it_and_a_restatement() {
-        let p = handoff_prompt("t4", "Antigravity", Path::new("/h/history.md"), 86, 412_000, Some("状态色以附录为准"));
+        let p = handoff_prompt("t4", "Antigravity", Path::new("/h/history.md"), 86, 412_000, Some("状态色以附录为准"), &Value::Null);
         assert!(p.contains("先完整阅读 /h/history.md（共 86 轮对话，约 412000 token）"));
-        assert!(p.contains("等用户确认"));
+        assert!(p.contains("从头读到尾") && p.contains("git diff") && p.contains("等用户确认"));
         assert!(p.ends_with("用户的补充说明：状态色以附录为准"));
+        let q = handoff_prompt("t4", "Codex", Path::new("/h/h.md"), 1, 10, None, &json!({ "handoff": { "overflow": "recent", "restate": false } }));
+        assert!(q.contains("最近的部分") && !q.contains("等用户确认"));
     }
 
     #[test]

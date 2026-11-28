@@ -44,6 +44,9 @@ export default class Handoff extends View {
         const last = segs[segs.length - 1]?.agent;
         if (last) { this.from = last; if (this.to === last) this.to = last === "codex" ? "claude" : "codex"; }
       }
+      const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
+      const to = cfg.handoff?.default_to;
+      if (to && to !== this.from && AGENTS.some((a) => a.key === to)) this.to = to;
       const known = await knownAgents().catch(() => []);
       for (const a of AGENTS) this.installed[a.key] = known.some((k) => k.key === a.program && k.installed);
       const r = await exec(steer, ["history", this.terminal, "--out", `${appHome()}/sessions/${this.terminal.replace("/", "_")}/preview.md`], { timeout: 60000 }).catch(() => null);

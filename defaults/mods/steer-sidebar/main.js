@@ -43,7 +43,11 @@ export default class Sidebar extends View {
     if (c === "launch") openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 });
     else if (c === "handoff" && terminal) openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal, pane: pane.pane } });
     else if (c === "delegate" && terminal) openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal, cwd: pane.cwd } });
-    else if (c === "settings" || c.startsWith("settings:")) openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640, props: { page: c.split(":")[1] ?? "general" } });
+    else if (c === "settings" || c.startsWith("settings:")) {
+      const page = c.split(":")[1] ?? "general";
+      openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640, props: { page } });
+      if (c.includes(":")) run(`steer-settings.page:${page}`); // already open: turn to that page
+    }
   }
 
   // Where a space is now: its first terminal's live folder, else where it was made.

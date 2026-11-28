@@ -1,6 +1,392 @@
-// Steer settings (placeholder until its milestone).
+// Steer settings (DESIGN 7.7): 通用 · Agent · 协作规则 · 交接 · 项目与 worktree ·
+// 终端 · 会话存档. Only what takes effect: herdr's own preferences go to
+// settings.json (the app reloads it), Steer's to steer.json (read by
+// `steer run`, `steer rules`, `steer handoff` and the panels). Unknown keys in
+// either file are kept. No shortcut page: keys stay at their defaults.
+// Props: { page }.
+
 import { View, div } from "gpui-kit";
-import { theme } from "herdr";
-export default class Placeholder extends View {
-  render() { const t = theme(); return div().p(24).text_color(t.muted).child("settings"); }
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { theme, props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand } from "herdr";
+import { S, R, Z, T, icon, button, mono } from "./kit.js";
+
+const PAGES = [
+  { id: "general", name: "通用", icon: "settings", sub: "外观与提示音" },
+  { id: "agent", name: "Agent", icon: "bot", sub: "已发现的 CLI 与各自的默认值" },
+  { id: "collab", name: "协作规则", icon: "users", sub: "主 Agent 调用子 Agent 时遵守的规则，按会话注入" },
+  { id: "handoff", name: "交接", icon: "arrow-right-left", sub: "同一会话换一个 Agent 接着做" },
+  { id: "projects", name: "项目与 worktree", icon: "folder-git-2", sub: "项目、worktree 与外部编辑器" },
+  { id: "terminal", name: "终端", icon: "square-terminal", sub: "字体与终端行为" },
+  { id: "archive", name: "会话存档", icon: "archive", sub: "Steer 自己保存的会话副本" },
+];
+
+const AGENTS = [
+  { key: "claude", program: "claude", name: "Claude Code", letter: "C", line: "状态栏：命令" },
+  { key: "codex", program: "codex", name: "Codex", letter: "X", line: "状态栏：内置条目" },
+  { key: "agy", program: "antigravity", name: "Antigravity", letter: "A", line: "经 PinGate 代理 · 状态栏：命令" },
+  { key: "droid", program: "droid", name: "droid", letter: "D", line: "状态栏：命令" },
+  { key: "devin", program: "devin", name: "Devin", letter: "V", line: "状态栏：原生" },
+];
+
+const EDITORS = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
+
+const SOURCES = [
+  { key: "claude", letter: "C", name: "Claude Code", path: ".claude/projects", shown: "~/.claude/projects/*.jsonl" },
+  { key: "codex", letter: "X", name: "Codex", path: ".codex/sessions", shown: "~/.codex/sessions/**/rollout-*.jsonl" },
+  { key: "droid", letter: "D", name: "droid", path: ".factory/sessions", shown: "~/.factory/sessions/**/*.jsonl" },
+  { key: "devin", letter: "V", name: "Devin", path: ".local/share/devin/cli/sessions.db", shown: "~/.local/share/devin/cli/sessions.db" },
+  { key: "agy", letter: "A", name: "Antigravity", path: ".gemini/antigravity-cli/conversations", shown: "~/.gemini/antigravity-cli/conversations/*.db", note: "格式未公开，读不了时改用终端输出" },
+];
+
+const tilde = (p) => (p ? p.replace(home(), "~") : p);
+const get = (o, path) => path.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+function set(o, path, value) {
+  const keys = path.split(".");
+  const chain = [o];
+  for (const k of keys.slice(0, -1)) { const v = chain[chain.length - 1]; chain.push(v[k] && typeof v[k] === "object" ? v[k] : (v[k] = {})); }
+  const last = chain[chain.length - 1];
+  if (value === undefined || value === null || value === "") delete last[keys[keys.length - 1]];
+  else last[keys[keys.length - 1]] = value;
+  // An object left empty goes too, so the file keeps only what was chosen.
+  for (let i = chain.length - 1; i > 0; i--) if (!Object.keys(chain[i]).length) delete chain[i - 1][keys[i - 1]];
+}
+
+export default class Settings extends View {
+  init(_props, cx) {
+    this.page = PAGES.some((p) => p.id === props()?.page) ? props().page : "general";
+    this.files = { steer: { path: `${appHome()}/steer.json`, obj: {}, text: null }, prefs: { path: `${appHome()}/settings.json`, obj: {}, text: null } };
+    this.loaded = false;
+    this.error = null;
+    this.saving = Promise.resolve();
+    this.agentKey = "claude";
+    this.found = {};    // agent key -> { installed, path, version }
+    this.editors = [];
+    this.sources = {};  // source key -> exists
+    this.rules = "";
+    this.version = "";
+    this.query = "";
+    this.search = InputState.new({ placeholder: "搜索设置" });
+    this.search.on("change", (_e, cx) => { this.query = this.search.value().trim(); cx.notify(); });
+    this.inputs = {};
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      await this.load();
+      this.loaded = true;
+      this.makeInputs(cx);
+      cx.notify();
+      await this.scan(cx);
+    });
+    // steer-settings.page:<id>: open a page (the "…" menu's 协作规则…, keys, `steer do`).
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c.startsWith("page:") && PAGES.some((p) => p.id === c.slice(5))) { this.page = c.slice(5); cx.notify(); }
+        // set:<steer|prefs>:<key.path>=<json>: what the controls do, for keys and `steer do`.
+        const m = c.match(/^set:(steer|prefs):([\w.]+)=(.*)$/s);
+        if (m && this.loaded) { try { this.change(m[1], m[2], JSON.parse(m[3]), cx); } catch { this.error = `不是 JSON：${m[3]}`; cx.notify(); } }
+      }
+    });
+  }
+
+  async load() {
+    for (const f of Object.values(this.files)) {
+      f.text = await readTextFile(f.path).catch(() => null);
+      try { f.obj = f.text ? JSON.parse(f.text) : {}; } catch { f.obj = {}; this.error = `${tilde(f.path)} 不是有效的 JSON，改动不会保存`; f.broken = true; }
+    }
+  }
+
+  // A text field bound to a key: saved on Enter or when it loses focus.
+  field(file, path, placeholder) {
+    const s = InputState.new({ placeholder, value: String(get(this.files[file].obj, path) ?? "") });
+    const commit = (_e, cx) => {
+      const v = s.value().trim();
+      if (v !== String(get(this.files[file].obj, path) ?? "")) this.change(file, path, v, cx);
+    };
+    s.on("submit", commit);
+    s.on("blur", commit);
+    return s;
+  }
+
+  makeInputs() {
+    for (const a of AGENTS) {
+      this.inputs[`model.${a.key}`] = this.field("steer", `agents.${a.key}.model`, "CLI 自己的默认");
+      this.inputs[`args.${a.key}`] = this.field("steer", `agents.${a.key}.args`, "例如 --yolo");
+    }
+    this.inputs.font = this.field("prefs", "font", settings().font_family ?? "SF Mono");
+  }
+
+  async scan(cx) {
+    const known = await knownAgents().catch(() => []);
+    for (const a of AGENTS) {
+      const installed = known.some((k) => k.key === a.program && k.installed);
+      let path = null, version = null;
+      if (a.key === "agy") path = `${home()}/.local/bin/agy`;
+      else if (installed) path = (await exec("sh", ["-lc", `command -v ${a.key}`]).catch(() => null))?.stdout?.trim() || null;
+      if (installed && path) {
+        const v = await exec(path, ["--version"], { timeout: 8000 }).catch(() => null);
+        version = v?.stdout?.match(/\d+\.\d+[\w.\-]*/)?.[0] ?? null;
+      }
+      this.found[a.key] = { installed, path, version };
+      cx.notify();
+    }
+    for (const e of EDITORS) if ((await exec("test", ["-d", `/Applications/${e}.app`]).catch(() => null))?.code === 0) this.editors.push(e);
+    for (const s of SOURCES) this.sources[s.key] = (await exec("test", ["-e", `${home()}/${s.path}`]).catch(() => null))?.code === 0;
+    this.version = (await exec(`${appHome()}/bin/steer`, ["--version"]).catch(() => null))?.stdout?.trim() ?? "";
+    await this.refreshRules();
+    cx.notify();
+  }
+
+  async refreshRules() {
+    this.rules = (await exec(`${appHome()}/bin/steer`, ["rules"]).catch(() => null))?.stdout?.trim() ?? "";
+  }
+
+  // Changes one key and writes the file (in order; a file changed elsewhere is re-read first).
+  change(file, path, value, cx) {
+    const f = this.files[file];
+    if (f.broken) return;
+    set(f.obj, path, value);
+    cx.notify();
+    this.saving = this.saving.then(async () => {
+      const text = JSON.stringify(f.obj, null, 2) + "\n";
+      try {
+        await writeTextFile(f.path, text, f.text);
+        f.text = text;
+        this.error = null;
+      } catch {
+        const now = await readTextFile(f.path).catch(() => null);
+        try {
+          const obj = now ? JSON.parse(now) : {};
+          set(obj, path, value);
+          const again = JSON.stringify(obj, null, 2) + "\n";
+          await writeTextFile(f.path, again, now);
+          f.obj = obj; f.text = again; this.error = null;
+        } catch (e) { this.error = `没有保存：${String(e?.message ?? e)}`; }
+      }
+      if (file === "steer") await this.refreshRules();
+      cx.notify();
+    });
+  }
+
+  // —— controls ——
+  seg(t, id, options, value, onPick) {
+    return h_flex().flex_none().p(2).gap(2).rounded(R.md).bg(t.hover).children(options.map(([v, label]) =>
+      div().id(`${id}-${v}`).h(Z.button - 4).px(S.md - 2).rounded(R.md - 2).flex().items_center().text_size(T.sm.size).cursor_pointer()
+        .when(v === value, (el) => el.bg(t.popover).text_color(t.foreground).shadow_sm())
+        .when(v !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+        .on_click((_e, cx) => onPick(v, cx)).child(label)));
+  }
+
+  toggle(t, id, on, onFlip, disabled = false) {
+    return div().id(id).flex_none().w(32).h(18).rounded(9).p(2).flex().items_center()
+      .bg(on ? t.foreground : t.input).when(on, (el) => el.justify_end()).when(disabled, (el) => el.opacity(0.5))
+      .when(!disabled, (el) => el.cursor_pointer().on_click((_e, cx) => onFlip(!on, cx)))
+      .child(div().w(14).h(14).rounded(7).bg(on ? t.background : t.popover));
+  }
+
+  stepper(t, id, value, { min, max, step = 1, digits = 0 }, onChange) {
+    const b = (sym, d) => div().id(`${id}-${sym}`).w(24).h(24).rounded(R.md - 2).flex().items_center().justify_center()
+      .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { const v = Math.round((value + d) * 100) / 100; if (v >= min && v <= max) onChange(v, cx); })
+      .child(icon(sym, 12, t.muted));
+    return h_flex().flex_none().gap(S.xs).items_center().p(2).rounded(R.md).border_1().border_color(t.input)
+      .child(b("minus", -step))
+      .child(div().w(40).text_center().font_family(mono()).text_size(T.sm.size).text_color(t.foreground).child(value.toFixed(digits)))
+      .child(b("plus", step));
+  }
+
+  input(t, key, width = 220) {
+    return h_flex().flex_none().w(width).h(Z.control).px(S.sm + 2).rounded(R.md).bg(t.hover).items_center()
+      .child(Input.new(this.inputs[key]).flex_1().h_full().text_size(T.sm.size).text_color(t.foreground));
+  }
+
+  letter(t, l) {
+    return div().flex_none().w(18).h(18).rounded(5).border_1().border_color(t.input).flex().items_center().justify_center()
+      .text_size(10).font_semibold().text_color(t.muted).child(l);
+  }
+
+  value(t, text) {
+    return div().flex_none().font_family(mono()).text_size(T.sm.size).text_color(t.muted).child(text);
+  }
+
+  // —— pages: groups of rows { title, desc, control, full } ——
+  groups(t, page) {
+    const st = this.files.steer.obj, pr = this.files.prefs.obj;
+    const ch = (file, path) => (v, cx) => this.change(file, path, v, cx);
+    if (page === "general") return [
+      { title: "外观", rows: [
+        { title: "主题", desc: "跟随系统时随 macOS 的浅色 / 深色自动切换", control: this.seg(t, "appearance", [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]], pr.appearance ?? "system", (v, cx) => this.change("prefs", "appearance", v === "system" ? null : v, cx)) },
+      ] },
+      { title: "提示", rows: [
+        { title: "提示音", desc: "Agent 待确认、或在你没看着时完成，播放提示音；侧栏和收件箱的角标始终显示", control: this.toggle(t, "sounds", pr.sounds?.enabled !== false, (v, cx) => this.change("prefs", "sounds.enabled", v, cx)) },
+      ] },
+    ];
+    if (page === "agent") {
+      const a = AGENTS.find((x) => x.key === this.agentKey);
+      const cfg = st.agents?.[a.key] ?? {};
+      const count = AGENTS.filter((x) => this.found[x.key]?.installed).length;
+      return [
+        { title: "默认", rows: [
+          { title: "新建会话的默认 Agent", control: this.seg(t, "default", AGENTS.filter((x) => this.found[x.key]?.installed !== false).map((x) => [x.key, x.name]), st.agents?.default ?? "claude", ch("steer", "agents.default")) },
+        ] },
+        { title: `已发现 ${count} 个`, rows: AGENTS.map((x) => {
+          const f = this.found[x.key];
+          return { title: x.name, lead: this.letter(t, x.letter), desc: f ? (f.installed ? `${tilde(f.path) ?? ""}${f.version ? ` · ${f.version}` : ""}` : "未安装") : "正在查找…",
+            control: f?.installed ? div().flex_none().text_size(T.sm.size).text_color(t.muted).child(x.line) : div() };
+        }) },
+        { title: a.name, head: this.seg(t, "which", AGENTS.map((x) => [x.key, x.letter]), a.key, (v, cx) => { this.agentKey = v; cx.notify(); }), rows: [
+          ...(a.key === "agy" ? [{ title: "启动路径", desc: "固定使用 PinGate 的启动脚本，代理 127.0.0.1:17899；系统里的 agy 会直连，不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
+          { title: "默认模型", desc: "留空用 CLI 自己的默认", control: this.input(t, `model.${a.key}`) },
+          ...(a.key === "devin" ? [] : [{ title: "默认努力程度", control: this.seg(t, `effort-${a.key}`, [["", "默认"], ["low", "low"], ["medium", "medium"], ["high", "high"]], cfg.effort ?? "", (v, cx) => this.change("steer", `agents.${a.key}.effort`, v, cx)) }]),
+          { title: "额外启动参数", desc: "每次启动都附加", control: this.input(t, `args.${a.key}`) },
+          { title: "状态栏", desc: "每个会话单独注入，只用 CLI 自带的数据；不改 CLI 的全局配置", control: this.value(t, a.line.replace("经 PinGate 代理 · ", "")) },
+        ] },
+      ];
+    }
+    if (page === "collab") {
+      const c = st.collab ?? {};
+      const allowed = c.allowed?.length ? c.allowed : ["claude", "codex"];
+      return [
+        { title: "子 Agent", rows: [
+          { title: "允许调用的子 Agent", control: h_flex().flex_none().gap(S.xs + 2).children(AGENTS.map((x) => {
+            const on = allowed.includes(x.key);
+            return h_flex().id(`allow-${x.key}`).h(26).px(S.sm + 2).gap(S.xs + 2).rounded(R.md).items_center().text_size(T.sm.size).cursor_pointer()
+              .border_1().border_color(on ? t.foreground : t.input).when(on, (el) => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
+              .on_click((_e, cx) => { const next = on ? allowed.filter((k) => k !== x.key) : [...allowed, x.key]; if (next.length) this.change("steer", "collab.allowed", next, cx); })
+              .child(x.letter).child(x.name);
+          })) },
+          { title: "同时运行上限", desc: "每个主会话最多同时运行的子 Agent 数", control: this.stepper(t, "max", c.max ?? 3, { min: 1, max: 8 }, ch("steer", "collab.max")) },
+          { title: "子 Agent 默认权限", control: this.seg(t, "perm", [["read", "只读"], ["write", "可写"]], c.default_permission ?? "read", ch("steer", "collab.default_permission")) },
+          { title: "可写的子 Agent 须新建 worktree", desc: "避免多个 Agent 同时改同一个目录", control: this.toggle(t, "worktree", c.new_worktree !== false, ch("steer", "collab.new_worktree")) },
+          { title: "完成或受阻时向父会话汇报", desc: "用 hc send 把结果发回主 Agent", control: this.toggle(t, "report", c.report !== false, ch("steer", "collab.report")) },
+        ] },
+        { title: "注入内容预览", rows: [
+          { full: true, control: div().w_full().p(S.md).rounded(R.md).bg(t.hover).font_family(mono()).text_size(11.5).text_color(t.muted)
+            .children((this.rules || "…").split("\n").map((l) => div().child(l))) },
+        ] },
+      ];
+    }
+    if (page === "handoff") {
+      const h = st.handoff ?? {};
+      return [
+        { title: "接手前", rows: [
+          { title: "先读完整历史", desc: "从会话存档导出全部对话、当前改动和子 Agent，不只给摘要", control: this.toggle(t, "full", true, () => {}, true) },
+          { title: "历史超出接手方的上下文窗口时", control: this.seg(t, "overflow", [["chunks", "分段读完并记笔记"], ["recent", "只读最近的部分"]], h.overflow ?? "chunks", ch("steer", "handoff.overflow")) },
+        ] },
+        { title: "读完之后", rows: [
+          { title: "先复述，等你确认再继续", desc: "复述目标、已定决定、你的纠正和未完成事项", control: this.toggle(t, "restate", h.restate !== false, ch("steer", "handoff.restate")) },
+        ] },
+        { title: "默认", rows: [
+          { title: "默认接手 Agent", desc: "交接卡片打开时预先选中", control: this.seg(t, "to", [["", "每次选择"], ...AGENTS.map((x) => [x.key, x.letter])], h.default_to ?? "", ch("steer", "handoff.default_to")) },
+        ], foot: "原 Agent 的会话总是保留，额度恢复后可以交回。" },
+      ];
+    }
+    if (page === "projects") {
+      const ps = panes();
+      const place = (s) => ps.find((p) => s.tabs.some((c) => c.id === p.tab) && p.cwd)?.cwd || s.folder;
+      const projects = [...new Map(spaces().map((s) => [place(s), s.machine]).filter(([f]) => f)).entries()];
+      return [
+        { title: "项目", rows: projects.length ? projects.map(([f, m]) => ({ title: f.split("/").pop(), lead: icon("folder", 14, t.muted), desc: tilde(f), control: this.value(t, m ?? "本机") }))
+          : [{ title: "还没有项目", desc: "用侧栏的 + 新建会话时选择文件夹", control: div() }] },
+        { title: "worktree", rows: [
+          { title: "存放位置", desc: "相对于项目根目录；新建会话和委派可写子 Agent 时使用", control: this.value(t, ".worktrees/") },
+          { title: "新建 worktree 基于", control: this.value(t, "当前分支") },
+        ] },
+        { title: "外部工具", rows: [
+          { title: "编辑器", desc: "文件面板的「在编辑器中打开」", control: this.editors.length
+            ? this.seg(t, "editor", this.editors.map((e) => [e, e.replace("Visual Studio Code", "VS Code")]), st.projects?.editor ?? (this.editors.includes("Visual Studio Code") ? "Visual Studio Code" : this.editors[0]), ch("steer", "projects.editor"))
+            : this.value(t, "没有找到编辑器") },
+        ] },
+      ];
+    }
+    if (page === "terminal") {
+      const s = settings();
+      const oa = pr.option_as_alt ?? "auto";
+      return [
+        { title: "文字", rows: [
+          { title: "字体", desc: "终端和面板里的等宽字", control: this.input(t, "font") },
+          { title: "字号", control: this.stepper(t, "size", pr.font_size ?? s.font_size ?? 13, { min: 9, max: 24 }, ch("prefs", "font_size")) },
+          { title: "行高", control: this.stepper(t, "lh", pr.terminal_line_height ?? 1, { min: 0.8, max: 2, step: 0.1, digits: 1 }, ch("prefs", "terminal_line_height")) },
+          { title: "连字", desc: "编程字体的合字", control: this.toggle(t, "lig", pr.font_ligatures === true, ch("prefs", "font_ligatures")) },
+        ] },
+        { title: "行为", rows: [
+          { title: "选中文字即复制", control: this.toggle(t, "copy", pr.copy_on_select !== false, (v, cx) => this.change("prefs", "copy_on_select", v ? null : false, cx)) },
+          { title: "Option 键作为 Meta 键", desc: "部分 CLI 的快捷键需要", control: this.seg(t, "alt", [["auto", "自动"], ["on", "开"], ["left", "左"], ["right", "右"], ["off", "关"]], oa, (v, cx) => this.change("prefs", "option_as_alt", v === "auto" ? null : v, cx)) },
+        ] },
+      ];
+    }
+    if (page === "archive") return [
+      { title: "存放", rows: [
+        { title: "位置", desc: "每个终端一份：分段记录和交接时导出的完整历史", control: h_flex().flex_none().gap(S.sm).items_center().child(this.value(t, tilde(`${appHome()}/sessions`)))
+          .child(button(t, "open-archive", "打开", { onClick: (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `mkdir -p "$1" && open "$1"`, "sh", `${appHome()}/sessions`]).catch(() => null); }) })) },
+        { title: "原始记录", desc: "只读取，不改动各 CLI 自己的会话记录", control: div() },
+      ] },
+      { title: "导入来源", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter), desc: s.note ? `${s.shown} · ${s.note}` : s.shown,
+        control: this.sources[s.key] === undefined ? this.value(t, "…") : div().flex_none().text_size(T.sm.size).text_color(this.sources[s.key] ? t.done : t.dim).child(this.sources[s.key] ? "可读" : "没有记录") })) },
+      { title: "记忆系统", rows: [
+        { title: "接入外部记忆系统", desc: "例如 Nowledge Mem：后台整理历史会话，新会话启动时注入。以后的版本提供", control: div().flex_none().px(S.sm).h(22).rounded(R.md).border_1().border_color(t.input).flex().items_center().text_size(T.sm.size).text_color(t.dim).child("未开放") },
+      ] },
+    ];
+    return [];
+  }
+
+  row(t, r, last) {
+    if (r.full) return div().p(S.md).child(r.control);
+    return h_flex().min_h(56).px(S.lg).py(S.sm + 2).gap(S.lg).items_center()
+      .when(!last, (el) => el.border_b_1().border_color(t.border))
+      .when(Boolean(r.lead), (el) => el.child(r.lead))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().text_size(T.md.size).text_color(t.foreground).child(r.title))
+        .when(Boolean(r.desc), (el) => el.child(div().text_size(T.sm.size).text_color(t.muted).child(r.desc))))
+      .child(r.control);
+  }
+
+  group(t, g, i) {
+    return v_flex().gap(S.sm)
+      .child(h_flex().h(24).px(S.xs).items_center().justify_between()
+        .child(div().text_size(T.sm.size).font_semibold().text_color(t.muted).child(g.title)).when(Boolean(g.head), (el) => el.child(g.head)))
+      .child(v_flex().rounded(R.lg).border_1().border_color(t.input).bg(t.background).children(g.rows.map((r, j) => this.row(t, r, j === g.rows.length - 1))))
+      .when(Boolean(g.foot), (el) => el.child(div().px(S.xs).text_size(T.sm.size).text_color(t.dim).child(g.foot)));
+  }
+
+  render(cx) {
+    const t = theme();
+    const q = this.query.toLowerCase();
+    let title, sub, groups;
+    if (q) {
+      title = "搜索"; sub = `“${this.query}”`;
+      groups = PAGES.flatMap((p) => this.groups(t, p.id).map((g) => ({ ...g, title: `${p.name} · ${g.title}`, head: null, foot: null,
+        rows: g.rows.filter((r) => !r.full && `${r.title} ${r.desc ?? ""}`.toLowerCase().includes(q)) }))).filter((g) => g.rows.length);
+    } else {
+      const p = PAGES.find((x) => x.id === this.page);
+      title = p.name; sub = p.sub; groups = this.loaded ? this.groups(t, p.id) : [];
+    }
+    const nav = v_flex().w(232).flex_none().h_full().pt(S.lg).px(S.sm + 2).pb(S.md).gap(2).bg(t.canvas ?? t.background)
+      .child(h_flex().id("back").h(30).px(S.sm).gap(S.sm).items_center().rounded(R.md).cursor_pointer().text_size(T.md.size).text_color(t.muted)
+        .hover((s) => s.text_color(t.foreground)).on_click(() => closeOverlay(props().overlay))
+        .child(icon("arrow-left", 14, t.muted)).child("返回会话"))
+      .child(h_flex().h(Z.control + 2).my(S.sm).px(S.sm + 2).gap(S.sm).rounded(R.md).bg(t.hover).items_center()
+        .child(icon("search", 13, t.dim)).child(Input.new(this.search).flex_1().h_full().text_size(T.md.size).text_color(t.foreground)))
+      .children(PAGES.map((p) => {
+        const on = !q && p.id === this.page;
+        return h_flex().id(`nav-${p.id}`).h(32).px(S.sm + 2).gap(S.sm + 2).items_center().rounded(R.md).cursor_pointer().text_size(T.md.size)
+          .when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .text_color(on ? t.foreground : t.muted)
+          .on_click((_e, cx) => { this.page = p.id; if (this.query) { this.search.set_value(""); this.query = ""; } cx.notify(); })
+          .child(icon(p.icon, 14, on ? t.foreground : t.muted)).child(p.name);
+      }))
+      .child(div().flex_1())
+      .child(div().px(S.sm).text_size(T.sm.size).font_family(mono()).text_color(t.dim).child(this.version ? `Steer · herdr-app ${this.version.replace(/^steer\s*/, "")}` : ""));
+    const empty = q && !groups.length ? div().text_size(T.md.size).text_color(t.dim).child("没有匹配的设置项") : null;
+    const body = v_flex().flex_1().min_w(0).h_full().bg(t.surface ?? t.background)
+      .child(v_flex().px(S.xl ?? 28).pt(S.xl ?? 28).pb(S.md).border_b_1().border_color(t.border)
+        .child(div().text_size(T.xl?.size ?? 20).font_semibold().text_color(t.foreground).child(title))
+        .child(div().text_size(T.md.size).text_color(t.muted).child(sub)))
+      .when(Boolean(this.error), (el) => el.child(h_flex().mx(S.xl ?? 28).mt(S.md).gap(S.xs + 2).items_center().text_size(T.sm.size).text_color(t.blocked)
+        .child(icon("triangle-alert", 12, t.blocked)).child(this.error)))
+      .child(v_flex().id("settings-body").flex_1().min_h(0).overflow_y_scrollbar().px(S.xl ?? 28).py(S.lg).gap(S.lg + 4)
+        .when(!this.loaded, (el) => el.child(div().text_size(T.sm.size).text_color(t.dim).child("正在读取设置…")))
+        .children(groups.map((g, i) => this.group(t, g, i)))
+        .when(Boolean(empty), (el) => el.child(empty)));
+    return h_flex().size_full().child(nav).child(body);
+  }
 }
