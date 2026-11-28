@@ -9,7 +9,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props } from "herdr";
+import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
 import { S, R, Z, T, icon, iconButton, tag, statusMark, WORD, ago, tid, mono } from "./kit.js";
 
 const REFRESH = 30000;
@@ -31,6 +31,19 @@ export default class Sidebar extends View {
     this.search.on("change", (_e, cx) => { this.query = this.search.value().trim(); cx.notify(); });
     this.refresh(cx);
     cx.timer.every(REFRESH, (cx) => this.refresh(cx));
+    if (checking()) return;
+    // steer-sidebar.<command>: Steer's dialogs for the palette, keys and `steer do`.
+    cx.spawn(async () => { for (;;) this.command(await nextCommand()); });
+  }
+
+  command(c) {
+    const f = focused();
+    const pane = panes().find((p) => p.pane === f?.pane);
+    const terminal = pane?.terminal;
+    if (c === "launch") openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 });
+    else if (c === "handoff" && terminal) openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal, pane: pane.pane } });
+    else if (c === "delegate" && terminal) openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal, cwd: pane.cwd } });
+    else if (c === "settings" || c.startsWith("settings:")) openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640, props: { page: c.split(":")[1] ?? "general" } });
   }
 
   // Where a space is now: its first terminal's live folder, else where it was made.

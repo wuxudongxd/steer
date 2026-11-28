@@ -234,7 +234,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
                 // Steer's mods read their settings and the status lines' facts at start.
-                "readTextFile" if first == "/fixture/app/steer.json" || first.as_str().is_some_and(|p| p.starts_with("/fixture/app/run/status/")) => Some(Value::Null),
+                "readTextFile" if first == "/fixture/app/steer.json" || first.as_str().is_some_and(|p| p.starts_with("/fixture/app/run/status/") || p.starts_with("/fixture/app/sessions/")) => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
                     .and_then(|p| p.strip_prefix("/fixture/app/layouts/"))

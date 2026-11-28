@@ -22,7 +22,7 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 | M3 | 启动：自动发现 CLI、启动卡片、按会话注入（状态栏、协作规则、`hc --skill` 提示）；agy 走 PinGate | 隔离环境实际启动 5 家 CLI | steer run 完成；Claude Code 实测通过 |
 | M4 | 统一状态栏：claude / agy / droid 命令型、codex MCP、devin 原生 | 各 CLI 实测一轮，状态栏格式符合 DESIGN 7.2 | |
 | M5 | 协作：父子会话树、协作记录、收件箱「待确认」与通知、协作规则、手动委派（「…」菜单） | 主 Agent 实际并行调用子 Agent 一次 | |
-| M6 | 会话存档与交接：5 家导入器、导出 history.md、同会话换 Agent、复述后等确认 | 实测 Claude Code → Codex 交接一次 | |
+| M6 | 会话存档与交接：5 家导入器、导出 history.md、同会话换 Agent、复述后等确认 | 实测 Claude Code → Codex 交接一次 | 完成：Claude Code → Codex → Antigravity 实测 |
 | M7 | 设置：通用 / Agent / 协作规则 / 交接 / 项目与 worktree / 终端 / 会话存档 | 截图对照画板 | |
 | M8 | 总验收：测试、截图逐张对照、端到端流程、文档 | 验收记录写入 docs/STEER-VERIFY.md | |
 
@@ -30,3 +30,5 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 
 - 2026-11-29：M0 改名、令牌脚本完成；首次 release 编译中。
 - 2026-11-29：布局骨架与 6 个 steer-* mod 在隔离窗口跑通；`steer run` / `steer statusline` / `steer rules` 完成，Claude Code 实测显示统一状态栏（`○ 空闲 │ 模型 · high`）。Codex 状态栏改用其内置 `tui.status_line` 条目（含 model-with-reasoning），不走 MCP。
+- 2026-11-29：M6 完成。`steer history` / `steer handoff`、交接卡片（steer-handoff）、委派卡片（steer-delegate）、会话信息「历史」分段与交接记录。实测 t1：Claude Code（WorkBuddy 429）→ 卡片交接 Codex（同一 WorkBuddy 也限流，卡住）→ 命令行交接 Antigravity（经 PinGate，已核对进程代理变量与连接全部走 127.0.0.1:17899）；agy 读完 5 段历史、复述 5 项含补充说明、停下等确认，确认后完成任务。修正：CLI 退出需两次快速 ctrl+c（间隔 250ms）。侧栏新增命令 steer-sidebar.launch / handoff / delegate / settings[:页]。
+- 开发注意：LCU 操作 SteerDev.app 需使用者批准，未批准前用 `steer do` 命令通道驱动；`/var/tmp/steer-dev/relaunch.sh` 原子替换二进制后重启。

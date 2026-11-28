@@ -22,6 +22,10 @@ pub fn statusline(agent: &str) -> String {
     let state = terminal.as_deref().and_then(state_of);
     if let Some(t) = &terminal {
         record(t, agent, &json);
+        let id = text(&json, &["session_id"]).or_else(|| text(&json, &["conversation_id"]));
+        if let Some(id) = id {
+            crate::archive::note_native(t, agent, id, text(&json, &["transcript_path"]).filter(|p| p.ends_with(".jsonl")));
+        }
     }
     line(agent, &json, state.as_deref())
 }
@@ -232,7 +236,7 @@ pub struct Launch {
 }
 
 /// `steer run <agent> [--task TEXT] [--child] [-- extra args]`.
-pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &std::path::Path) -> Result<Launch, String> {
+pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &std::path::Path, session: Option<&str>) -> Result<Launch, String> {
     let a = cfg.get("agents").and_then(|v| v.get(agent)).cloned().unwrap_or(Value::Null);
     let model = a.get("model").and_then(Value::as_str).filter(|s| !s.is_empty());
     let effort = a.get("effort").and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -253,6 +257,7 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
             if let Some(r) = &rules {
                 args.extend(["--append-system-prompt".into(), r.clone()]);
             }
+            if let Some(id) = session { args.extend(["--session-id".into(), id.into()]); }
             if let Some(m) = model { args.extend(["--model".into(), m.into()]); }
             if let Some(e) = effort { args.extend(["--effort".into(), e.into()]); }
             args.extend(user_args);
@@ -309,6 +314,23 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
     Ok(Launch { program, args })
 }
 
+/// A random (v4) UUID, from the system's random source.
+fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    } else {
+        let n = crate::archive::now_ms().to_le_bytes();
+        b[..8].copy_from_slice(&n);
+        b[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
 fn program_of(a: &Value, name: &str) -> String {
     a.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| name.to_owned())
 }
@@ -324,19 +346,33 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     };
     let mut task = None;
+    let mut task_file = None;
     let mut child = false;
     let mut extra = Vec::new();
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--task" => task = it.next().cloned(),
+            "--task-file" => task_file = it.next().cloned(),
             "--child" => child = true,
             "--" => { extra.extend(it.by_ref().cloned()); }
             other => extra.push(other.to_owned()),
         }
     }
+    if let Some(f) = task_file {
+        match std::fs::read_to_string(&f) {
+            Ok(t) => task = Some(t),
+            Err(e) => { eprintln!("steer run: cannot read {f}: {e}"); return 1; }
+        }
+    }
     let cfg = config();
-    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir()) {
+    // Claude Code takes the session id it will use: the archive knows it from the start.
+    let session = (agent == "claude").then(new_uuid);
+    if let Ok(t) = std::env::var("HC_TERMINAL_ID") {
+        let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::archive::start_segment(&t, agent, &cwd, session.as_deref());
+    }
+    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref()) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("steer run: {e}");
@@ -413,7 +449,7 @@ mod tests {
     fn launches_inject_only_into_this_session() {
         let home = std::env::temp_dir().join(format!("steer-launch-{}", std::process::id()));
         let cfg = json!({"agents": {"claude": {"model": "claude-opus-5-5", "effort": "high"}}, "collab": {"allowed": ["codex"], "max": 2}});
-        let l = launch("claude", Some("修复登录"), false, &[], &cfg, &home).unwrap();
+        let l = launch("claude", Some("修复登录"), false, &[], &cfg, &home, Some("00000000-0000-4000-8000-000000000000")).unwrap();
         assert_eq!(l.program, "claude");
         assert!(l.args.iter().any(|a| a.contains("statusLine") && a.contains("statusline claude")));
         let rules = &l.args[l.args.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
@@ -421,14 +457,14 @@ mod tests {
         assert_eq!(l.args.last().unwrap(), "修复登录");
         assert!(l.args.windows(2).any(|w| w == ["--effort", "high"]));
 
-        let child = launch("codex", Some("补测试"), true, &[], &Value::Null, &home).unwrap();
+        let child = launch("codex", Some("补测试"), true, &[], &Value::Null, &home, None).unwrap();
         assert!(child.args.iter().any(|a| a.contains("model-with-reasoning")));
         assert_eq!(child.args.last().unwrap(), "补测试", "a child gets no orchestration rules");
 
-        let devin = launch("devin", Some("看日志"), false, &[], &Value::Null, &home).unwrap();
+        let devin = launch("devin", Some("看日志"), false, &[], &Value::Null, &home, None).unwrap();
         let first = devin.args.last().unwrap();
         assert!(first.starts_with("先运行 hc --skill") && first.ends_with("看日志"));
-        assert!(launch("gemini", None, false, &[], &Value::Null, &home).is_err());
+        assert!(launch("gemini", None, false, &[], &Value::Null, &home, None).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

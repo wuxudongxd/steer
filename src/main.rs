@@ -32,6 +32,7 @@ mod setup;
 mod sound;
 mod spawn;
 mod steer;
+mod archive;
 mod sprites;
 mod telemetry;
 mod feedback;
@@ -54,11 +55,13 @@ Usage:
   steer feedback <text>            draft feedback for the person to review and send
   steer commands                   every command, its arguments, what it does
   steer status                     what the window shows, and any errors
-  steer shot [file.png]            save the current window frame (default: herdr-shot.png)
+  steer shot [file.png]            save the current window frame (default: steer-shot.png)
   steer check <mod folder>         load a mod once and report what's wrong
   steer statusline <agent>         the status line Steer gives its sessions (JSON on stdin)
   steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
   steer rules                      the collaboration rules a main session starts with
+  steer history <terminal>         the whole conversation of a session, as Markdown
+  steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
   steer --skill                    Agent Skill: driving the window, and where hc fits
   steer --version                  The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
@@ -73,7 +76,7 @@ fn test_tmp() -> std::path::PathBuf {
     std::env::var_os("HERDR_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
 }
 
-/// A Windows window app has no console: answers to `herdr-app ls` and the
+/// A Windows window app has no console: answers to `steer ls` and the
 /// like go to the terminal it was started from. Output already piped (agents,
 /// scripts) keeps its pipes.
 #[cfg(windows)]
@@ -100,7 +103,7 @@ fn main() {
     if args.len() > 1 {
         attach_console();
     }
-    // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
+    // `steer check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
         mods::install_check_policy();
         if args[1] == "check" && let Some(path) = link_check_path(&args[2..]) {
@@ -112,7 +115,7 @@ fn main() {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("herdr-app check: {error:#}");
+                    eprintln!("steer check: {error:#}");
                     std::process::exit(1);
                 }
             }
@@ -127,6 +130,12 @@ fn main() {
     // `steer run <agent> ...`: start an agent with this session's status line and rules.
     if args.get(1).map(String::as_str) == Some("run") {
         std::process::exit(steer::run(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("history") {
+        std::process::exit(archive::history(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("handoff") {
+        std::process::exit(archive::handoff(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("rules") {
         return println!("{}", steer::rules(&steer::config()));
@@ -143,7 +152,7 @@ fn main() {
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
         Some("-V" | "--version" | "version") => return println!("steer {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
-            eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
+            eprint!("steer: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
         }
     }

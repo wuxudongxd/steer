@@ -4,8 +4,8 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, panes, terminals, spaces, exec, run, theme } from "herdr";
-import { S, R, T, icon, mono, tid, tidChip } from "./kit.js";
+import { focused, panes, terminals, spaces, agents, exec, run, theme } from "herdr";
+import { S, R, T, icon, mono, tid, tidChip, agentOf } from "./kit.js";
 
 export default class Crumb extends View {
   init(_props, cx) {
@@ -40,7 +40,7 @@ export default class Crumb extends View {
     if (child && !(child.address in this.branches)) { this.branches[child.address] = null; this.refreshChild(cx); }
 
     const branch = child ? this.branches[child.address] : pane?.branch;
-    const task = child ? (child.name || child.template || child.program?.name || "") : (tab?.named ? tab.name : pane?.title || tab?.name || "");
+    const task = child ? (child.name || child.template || child.program?.name || "") : (tab?.named ? tab.name : (agentOf(pane?.program, agents().find((a) => a.address === pane?.terminal)?.app)?.name || pane?.name || tab?.name || ""));
     const address = child ? child.address : pane?.terminal;
     const sep = (s) => div().flex_none().text_color(t.dim).child(s);
 
