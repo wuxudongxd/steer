@@ -10,7 +10,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
-import { S, R, Z, T, icon, iconButton, tag, statusMark, WORD, ago, tid, mono, agentOf } from "./kit.js";
+import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf } from "./kit.js";
 
 const REFRESH = 30000;
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
@@ -91,7 +91,7 @@ export default class Sidebar extends View {
         const children = address ? this.children(ts, address) : [];
         groups.get(key).rows.push({
           space: s, tab, agent, pane, address, program, app: agent?.app ?? pane?.app,
-          title: tab.named ? tab.name : (agent?.pane_name || pane?.name || agentOf(program, agent?.app ?? pane?.app)?.name || program?.name || tab.name),
+          title: tab.named && tab.name !== "steer" ? tab.name : ([agent?.pane_name, pane?.name].find((n) => n && n !== "steer") || agentOf(program, agent?.app ?? pane?.app)?.name || program?.name || tab.name),
           status: tab.status, changed: tab.changed_at,
           selected: s.active && tab.active && !(f?.shown && f.shown !== pane?.terminal),
           children,
@@ -243,7 +243,12 @@ export default class Sidebar extends View {
     }
     if (!events.length) return;
     const log = { ...(shared("steer.log") ?? {}) };
-    for (const e of events) log[e.root] = [...(log[e.root] ?? []), e].slice(-60);
+    // Seen before a restart: a child already in the log is not a new delegation,
+    // and a state it last had is not news.
+    const last = (e) => (log[e.root] ?? []).filter((x) => x.child === e.child).pop();
+    const fresh = events.filter((e) => (e.kind === "delegate" ? !last(e) : last(e)?.kind !== e.kind));
+    if (!fresh.length) return;
+    for (const e of fresh) log[e.root] = [...(log[e.root] ?? []), e].slice(-60);
     setShared("steer.log", log);
   }
 
@@ -276,8 +281,10 @@ export default class Sidebar extends View {
           .child(`搜索结果 · ${all.filter((r) => this.matches(r)).length} 个会话`)
         : this.segment(t, inboxCount))
       .child(v_flex().id("tree").flex_1().min_h(0).px(S.xs).pt(S.xs).overflow_y_scrollbar()
-        .children(list.length ? list : [div().px(S.md).py(S.lg).text_size(T.sm.size).text_color(t.dim)
-          .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "没有待确认的会话" : "还没有会话")]))
+        .children(list.length ? list : [v_flex().px(S.md).py(S.lg).gap(S.sm + 2).items_start().text_size(T.sm.size).text_color(t.dim)
+          .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "没有待确认的会话" : "还没有会话")
+          .when(!searching && this.view() !== "inbox", (el) => el.child(button(t, "empty-new", "新建会话", { iconName: "plus",
+            onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) })))]))
       .child(h_flex().h(44).px(S.sm).items_center()
         .child(iconButton(t, "settings", "settings", { size: 28, onClick: () => openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640 }) })));
   }

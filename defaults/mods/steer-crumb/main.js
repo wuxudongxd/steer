@@ -40,7 +40,7 @@ export default class Crumb extends View {
     if (child && !(child.address in this.branches)) { this.branches[child.address] = null; this.refreshChild(cx); }
 
     const branch = child ? this.branches[child.address] : pane?.branch;
-    const task = child ? (child.name || child.template || child.program?.name || "") : (tab?.named ? tab.name : (agentOf(pane?.program, agents().find((a) => a.address === pane?.terminal)?.app)?.name || pane?.name || tab?.name || ""));
+    const task = child ? (child.name || child.template || child.program?.name || "") : (tab?.named && tab.name !== "steer" ? tab.name : (agentOf(pane?.program, agents().find((a) => a.address === pane?.terminal)?.app ?? pane?.app)?.name || pane?.name || tab?.name || ""));
     const address = child ? child.address : pane?.terminal;
     const sep = (s) => div().flex_none().text_color(t.dim).child(s);
 

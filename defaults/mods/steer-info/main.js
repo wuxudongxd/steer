@@ -210,7 +210,7 @@ export default class Info extends View {
       const ptab = spaces().flatMap((s) => s.tabs).find((c) => c.id === parentPane?.tab);
       body = [
         this.card(t, [
-          this.kv(t, "父会话", `${tid(parent)} ${ptab?.named ? ptab.name : (parentTerm?.name ?? "")}`.trim(), { link: () => parentPane && run("terminal.show", { terminal: parent, pane: parentPane.pane }) }),
+          this.kv(t, "父会话", `${tid(parent)} ${ptab?.named && ptab.name !== "steer" ? ptab.name : (parentTerm?.name ?? "")}`.trim(), { link: () => parentPane && run("terminal.show", { terminal: parent, pane: parentPane.pane }) }),
           this.kv(t, "任务", ctx.term?.name || ctx.term?.template || null),
           this.kv(t, "汇报方式", `hc send ${tid(parent)}`, { mono: true, last: true }),
         ]),
