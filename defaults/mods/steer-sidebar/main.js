@@ -10,7 +10,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
-import { S, R, Z, T, icon, iconButton, tag, statusMark, WORD, ago, tid, mono } from "./kit.js";
+import { S, R, Z, T, icon, iconButton, tag, statusMark, WORD, ago, tid, mono, agentOf } from "./kit.js";
 
 const REFRESH = 30000;
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
@@ -91,7 +91,7 @@ export default class Sidebar extends View {
         const children = address ? this.children(ts, address) : [];
         groups.get(key).rows.push({
           space: s, tab, agent, pane, address, program, app: agent?.app ?? pane?.app,
-          title: tab.named ? tab.name : (agent?.pane_name || pane?.name || program?.name || tab.name),
+          title: tab.named ? tab.name : (agent?.pane_name || pane?.name || agentOf(program, agent?.app ?? pane?.app)?.name || program?.name || tab.name),
           status: tab.status, changed: tab.changed_at,
           selected: s.active && tab.active && !(f?.shown && f.shown !== pane?.terminal),
           children,

@@ -6,8 +6,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { hc, exec, theme, props, closeOverlay, appHome, readTextFile, knownAgents, terminals, checking } from "herdr";
-import { S, R, Z, T, icon, button, tid } from "./kit.js";
+import { hc, exec, theme, props, closeOverlay, appHome, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
+import { S, R, Z, T, icon, button, tid, excludeWorktrees } from "./kit.js";
 
 const AGENTS = [
   { key: "codex", program: "codex", name: "Codex", letter: "X" },
@@ -31,6 +31,16 @@ export default class Delegate extends View {
     this.task.on("submit", (_e, cx) => this.go(cx));
     if (checking()) return;
     this.task.focus();
+    // steer-delegate.task:<text> / .agent:<key> / .writable / .readonly / .go: the same as the controls, for keys and `steer do`.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "go") this.go(cx);
+        else if (c === "writable" || c === "readonly") { this.writable = c === "writable"; cx.notify(); }
+        else if (c.startsWith("task:")) { this.task.set_value(c.slice(5)); cx.notify(); }
+        else if (c.startsWith("agent:") && this.allowed.includes(c.slice(6))) { this.agent = c.slice(6); cx.notify(); }
+      }
+    });
     cx.spawn(async (cx) => {
       const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
       const c = cfg.collab ?? {};
@@ -59,6 +69,7 @@ export default class Delegate extends View {
           if (top.code !== 0) throw new Error("这个目录不是 git 仓库，不能新建 worktree");
           const repo = top.stdout.trim();
           cwd = `${repo}/.worktrees/${name}`;
+          await excludeWorktrees(exec, repo);
           const r = await exec("git", ["worktree", "add", cwd, "-b", `steer/${name}`], { cwd: repo });
           if (r.code !== 0) throw new Error(r.stderr.trim() || "git worktree add 失败");
         }

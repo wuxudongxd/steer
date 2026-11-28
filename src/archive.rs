@@ -581,6 +581,10 @@ pub fn handoff(args: &[String]) -> i32 {
         }
         let _ = run(&["keys", terminal, key]);
         ms(250);
+        // A second ctrl+d at the shell would end the terminal itself.
+        if shell_has_it() {
+            break;
+        }
         let _ = run(&["keys", terminal, key]);
         for _ in 0..6 {
             ms(300);

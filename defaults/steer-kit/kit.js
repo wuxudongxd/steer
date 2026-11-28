@@ -112,3 +112,9 @@ export function findNode(node, id) {
   }
   return null;
 }
+
+/** Keeps `.worktrees/` out of the repo's changes, locally only (.git/info/exclude, not .gitignore). */
+export async function excludeWorktrees(exec, repo) {
+  const script = 'cd "$1" && f=$(git rev-parse --git-path info/exclude) && mkdir -p "$(dirname "$f")" && touch "$f" && (grep -qx "/.worktrees/" "$f" || echo "/.worktrees/" >> "$f")';
+  await exec("sh", ["-c", script, "sh", repo]).catch(() => null);
+}

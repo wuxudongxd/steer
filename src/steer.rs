@@ -34,7 +34,7 @@ pub fn statusline(agent: &str) -> String {
 /// status line: `$STEER_HOME/run/status/<terminal>.json`. Only these fields,
 /// never identity fields (Antigravity's email stays out).
 fn record(terminal: &str, agent: &str, j: &Value) {
-    let size = number(j, &["context_window", "context_window_size"]);
+    let size = number(j, &["context_window", "context_window_size"]).or_else(|| number(j, &["context", "token_limit"]));
     let used = context_used(j);
     let info = serde_json::json!({
         "agent": agent,
@@ -51,6 +51,17 @@ fn record(terminal: &str, agent: &str, j: &Value) {
     let tmp = dir.join(format!(".{name}.tmp"));
     if std::fs::write(&tmp, info.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{name}.json")));
+    }
+    // What the CLI gave, for working out its fields; never its account email.
+    let _ = std::fs::write(dir.join(format!("{name}.raw.json")), without_email(j).to_string());
+}
+
+fn without_email(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| !k.to_lowercase().contains("email")).map(|(k, v)| (k.clone(), without_email(v))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(without_email).collect()),
+        Value::String(s) if s.contains('@') && s.contains('.') && !s.contains(' ') && !s.contains('/') => Value::String("…".into()),
+        other => other.clone(),
     }
 }
 
@@ -129,6 +140,7 @@ fn context_used(j: &Value) -> Option<u32> {
         .or_else(|| number(j, &["context", "used_percentage"]))
         .or_else(|| number(j, &["context", "usedPercentage"]))
         .or_else(|| number(j, &["context", "percent"]))
+        .or_else(|| number(j, &["context", "percentage"]))
         .or_else(|| number(j, &["context_window", "remaining_percentage"]).map(|r| 100.0 - r))?;
     Some(used.clamp(0.0, 100.0).round() as u32)
 }
@@ -220,10 +232,13 @@ pub fn rules(cfg: &Value) -> String {
     ];
     out.push(if writable { "子 Agent 默认可写。".to_owned() } else { "子 Agent 默认只读，只分析和汇报，不改文件。".to_owned() });
     if new_worktree {
-        out.push("需要改代码的子 Agent，先用 git worktree add .worktrees/<名字> -b <分支> 新建 worktree，再用 hc run --cwd 让它在那里工作；不要让多个 Agent 改同一个目录。".to_owned());
+        out.push("需要改代码的子 Agent，先用 git worktree add .worktrees/<名字> -b <分支> 新建 worktree（并确认 .git/info/exclude 里有 /.worktrees/，不要改 .gitignore），再用 hc run --cwd 让它在那里工作；不要让多个 Agent 改同一个目录。".to_owned());
     }
     if report {
-        out.push("要求子 Agent 完成或受阻时用 hc send 向你汇报。".to_owned());
+        out.push(match std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty()) {
+            Some(me) => format!("你的终端是 {me}。要求子 Agent 完成或受阻时用 hc send {me} 向你汇报（直接写 {me}，不用再查）。"),
+            None => "要求子 Agent 完成或受阻时用 hc send 向你汇报。".to_owned(),
+        });
     }
     out.join("\n")
 }
@@ -405,6 +420,20 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn droid_context_reads() {
+        let j = serde_json::json!({ "model": { "display_name": "Opus 5.5", "reasoning_effort": "medium" }, "context": { "percentage": 2, "token_limit": 400000 } });
+        assert_eq!(context_used(&j), Some(2));
+        assert_eq!(plain(&line("droid", &j, Some("done"))), "✓ 已完成 │ Opus 5.5 · medium │ Context 2%");
+    }
+
+    #[test]
+    fn raw_status_drops_emails() {
+        let j = serde_json::json!({ "user": { "email": "a@b.co", "id": "x" }, "account": "a@b.co", "model": "m" });
+        let out = without_email(&j).to_string();
+        assert!(!out.contains("a@b.co") && out.contains("\"model\":\"m\""));
+    }
     use serde_json::json;
 
     fn plain(s: &str) -> String {

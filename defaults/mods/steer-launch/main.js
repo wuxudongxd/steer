@@ -6,7 +6,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, knownAgents, pickFolder, exec, run, theme, props, closeOverlay, appHome, readTextFile, checking } from "herdr";
-import { S, R, Z, T, icon, button, agentOf } from "./kit.js";
+import { S, R, Z, T, icon, button, agentOf, excludeWorktrees } from "./kit.js";
 
 const AGENTS = [
   { key: "claude", program: "claude", name: "Claude Code", letter: "C" },
@@ -57,6 +57,7 @@ export default class Launch extends View {
         const repo = top.stdout.trim();
         const branch = `steer/${new Date().toISOString().slice(5, 16).replace(/[-T:]/g, "")}`;
         const dir = `${repo}/.worktrees/${branch.replace("/", "-")}`;
+        await excludeWorktrees(exec, repo);
         const r = await exec("git", ["worktree", "add", dir, "-b", branch], { cwd: repo });
         if (r.code !== 0) throw new Error(r.stderr.trim() || "git worktree add 失败");
         folder = dir;
