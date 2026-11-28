@@ -16,10 +16,10 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 
 | # | 内容 | 验收 | 状态 |
 |---|---|---|---|
-| M0 | fork、改名、关闭 Herdr 更新与遥测、令牌层（主题 + tokens.js）、能编译 | `cargo build`、`cargo test` 通过；`--check` 通过 | 进行中 |
-| M1 | Steer 布局骨架：侧栏（搜索、收件箱/工作区、按项目分组的会话树与子 Agent 行）、顶栏面包屑、终端卡片、右侧图标栏 + 抽屉 | 隔离环境截图与画板对照（深浅两套） | |
+| M0 | fork、改名、关闭 Herdr 更新与遥测、令牌层（主题 + tokens.js）、能编译 | `cargo build`、`cargo test` 通过；`--check` 通过 | 完成（debug 全量测试复核中） |
+| M1 | Steer 布局骨架：侧栏（搜索、收件箱/工作区、按项目分组的会话树与子 Agent 行）、顶栏面包屑、终端卡片、右侧图标栏 + 抽屉 | 隔离环境截图与画板对照（深浅两套） | 骨架完成，深色已截图 |
 | M2 | 三个面板：变更（按分支范围、退回修改、暂存并提交）、文件（搜索、树、预览）、会话信息（汇总卡、协作记录、子会话视图） | 截图对照；对真实 git 仓库操作 | |
-| M3 | 启动：自动发现 CLI、启动卡片、按会话注入（状态栏、协作规则、`hc --skill` 提示）；agy 走 PinGate | 隔离环境实际启动 5 家 CLI | |
+| M3 | 启动：自动发现 CLI、启动卡片、按会话注入（状态栏、协作规则、`hc --skill` 提示）；agy 走 PinGate | 隔离环境实际启动 5 家 CLI | steer run 完成；Claude Code 实测通过 |
 | M4 | 统一状态栏：claude / agy / droid 命令型、codex MCP、devin 原生 | 各 CLI 实测一轮，状态栏格式符合 DESIGN 7.2 | |
 | M5 | 协作：父子会话树、协作记录、收件箱「待确认」与通知、协作规则、手动委派（「…」菜单） | 主 Agent 实际并行调用子 Agent 一次 | |
 | M6 | 会话存档与交接：5 家导入器、导出 history.md、同会话换 Agent、复述后等确认 | 实测 Claude Code → Codex 交接一次 | |
@@ -29,3 +29,4 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 ## 进度记录
 
 - 2026-11-29：M0 改名、令牌脚本完成；首次 release 编译中。
+- 2026-11-29：布局骨架与 6 个 steer-* mod 在隔离窗口跑通；`steer run` / `steer statusline` / `steer rules` 完成，Claude Code 实测显示统一状态栏（`○ 空闲 │ 模型 · high`）。Codex 状态栏改用其内置 `tui.status_line` 条目（含 model-with-reasoning），不走 MCP。

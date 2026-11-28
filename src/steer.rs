@@ -18,8 +18,36 @@ pub fn statusline(agent: &str) -> String {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let json: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-    let state = std::env::var("HC_TERMINAL_ID").ok().and_then(|t| state_of(&t));
+    let terminal = std::env::var("HC_TERMINAL_ID").ok();
+    let state = terminal.as_deref().and_then(state_of);
+    if let Some(t) = &terminal {
+        record(t, agent, &json);
+    }
     line(agent, &json, state.as_deref())
+}
+
+/// What the session info panel shows, from the same JSON the CLI gave its
+/// status line: `$STEER_HOME/run/status/<terminal>.json`. Only these fields,
+/// never identity fields (Antigravity's email stays out).
+fn record(terminal: &str, agent: &str, j: &Value) {
+    let size = number(j, &["context_window", "context_window_size"]);
+    let used = context_used(j);
+    let info = serde_json::json!({
+        "agent": agent,
+        "model": model(agent, j),
+        "context_used": used,
+        "context_size": size,
+        "quota": quota(agent, j),
+        "cwd": text(j, &["workspace", "current_dir"]).or_else(|| text(j, &["cwd"])),
+        "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+    });
+    let dir = crate::mods::app_dir().join("run/status");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = terminal.replace('/', "_");
+    let tmp = dir.join(format!(".{name}.tmp"));
+    if std::fs::write(&tmp, info.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{name}.json")));
+    }
 }
 
 /// The agent status herdr-core reports for a terminal (working, blocked, done, idle).

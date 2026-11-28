@@ -195,6 +195,41 @@ export default class Sidebar extends View {
       .child(seg("inbox", "收件箱", badge)).child(seg("workspace", "工作区", null));
   }
 
+  // The collaboration log (DESIGN 7.2 协作记录), per main session: a child
+  // appearing is a delegation, then its waits and finishes. Kept in shared
+  // state so the info panel shows it and it survives restarts. The sidebar
+  // records because it is always on screen; the panel only reads.
+  record(ts) {
+    if (checking()) return;
+    const seen = this.seen ?? (this.seen = new Map());
+    const first = !this.recorded;
+    this.recorded = true;
+    const rootOf = (addr) => {
+      let a = addr, guard = 0;
+      for (;;) {
+        const p = ts.find((x) => x.address === a)?.parent;
+        if (!p || guard++ > 8) return a;
+        a = p;
+      }
+    };
+    const events = [];
+    for (const term of ts) {
+      if (!term.parent) continue;
+      const status = term.status === "unknown" ? null : term.status;
+      const before = seen.get(term.address);
+      seen.set(term.address, status);
+      if (first) continue;
+      const base = { at: Date.now(), parent: term.parent, root: rootOf(term.parent), child: term.address,
+        name: term.name || term.template || term.program?.name || tid(term.address), program: term.program?.key ?? null, cwd: term.cwd ?? null };
+      if (before === undefined) events.push({ ...base, kind: "delegate" });
+      else if (status !== before && (status === "blocked" || status === "done")) events.push({ ...base, kind: status });
+    }
+    if (!events.length) return;
+    const log = { ...(shared("steer.log") ?? {}) };
+    for (const e of events) log[e.root] = [...(log[e.root] ?? []), e].slice(-60);
+    setShared("steer.log", log);
+  }
+
   render() {
     const t = theme();
     if (this.top) {
@@ -202,6 +237,7 @@ export default class Sidebar extends View {
         .child(div().flex_1())
         .child(iconButton(t, "new-session", "plus", { size: 26, onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) }));
     }
+    this.record(terminals());
     const groups = this.sessions();
     const all = groups.flatMap((g) => g.rows);
     let inboxCount = 0;
