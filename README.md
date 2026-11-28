@@ -1,3 +1,16 @@
+# Steer
+
+Steer is a desktop workbench for running several coding agents (Claude Code,
+Codex, Antigravity, droid, Devin) side by side: one agent orchestrates, the
+others work in their own worktrees, and you confirm, correct and hand off.
+
+Steer is a fork of [Herdr](https://github.com/herdrdev/herdr-app) (Apache-2.0)
+and runs on an unmodified [herdr-core](https://github.com/herdrdev/herdr-core).
+Its design lives in [DESIGN.md](DESIGN.md). The rest of this file is Herdr's
+original README, kept for reference.
+
+---
+
 # Herdr
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.

@@ -80,8 +80,9 @@ const PAPER: Palette = Palette {
 pub const PRESETS: &[&str] = &["graphite", "ink", "moss", "paper"];
 
 /// The theme a layout without one shows, by appearance.
-pub const DEFAULT_DARK: &str = "graphite";
-pub const DEFAULT_LIGHT: &str = "paper";
+/// Steer: its own themes, generated from DESIGN.md by scripts/steer-tokens.ts.
+pub const DEFAULT_DARK: &str = "steer-dark";
+pub const DEFAULT_LIGHT: &str = "steer-light";
 
 fn preset(name: &str) -> Option<&'static Palette> {
     match name {
@@ -97,8 +98,10 @@ fn preset(name: &str) -> Option<&'static Palette> {
 const THEMES: &[(&str, &str)] = &[
     ("atom-one-dark", include_str!("../defaults/themes/atom-one-dark.json")),
     ("win98", include_str!("../defaults/themes/win98.json")),
+    ("steer-dark", include_str!("../defaults/themes/steer-dark.json")),
+    ("steer-light", include_str!("../defaults/themes/steer-light.json")),
 ];
-pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "win98"];
+pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "win98", "steer-dark", "steer-light"];
 
 /// `themes/<name>.json`: a palette, plus `colors` overrides like settings.json's.
 #[derive(Deserialize)]
@@ -182,8 +185,12 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
         return Ok((p.clone(), BTreeMap::new()));
     }
     let path = theme_path(name);
+    // Steer's default themes must work before themes/ is written (first start, tests).
+    let shipped = || THEMES.iter().find(|(n, _)| *n == name && n.starts_with("steer-")).map(|(_, t)| t.to_string());
     let text = std::fs::read_to_string(&path)
-        .map_err(|_| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?;
+        .ok()
+        .or_else(shipped)
+        .ok_or_else(|| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?;
     parse_theme_file(name, &text)
 }
 
@@ -531,7 +538,7 @@ pub struct Settings {
 
 /// Attention sounds: when an agent needs you, and when one finished while you
 /// weren't looking. `done` / `blocked`: an MP3 file instead of the bundled one
-/// (absolute, or relative to ~/.config/herdr-app).
+/// (absolute, or relative to ~/.config/steer).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sounds {

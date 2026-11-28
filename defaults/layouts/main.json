@@ -2,81 +2,46 @@
   "id": "root",
   "type": "row",
   "titlebar": "none",
-  "traffic_lights": [
-    12,
-    16
-  ],
+  "traffic_lights": [20, 22],
   "background": "canvas",
-  "terminal_padding": [
-    14,
-    12
-  ],
+  "padding": 8,
+  "gap": 8,
+  "terminal_padding": [14, 12],
   "divider": {
     "width": 1,
-    "color": "border"
+    "color": "#00000000",
+    "hover": "input"
   },
   "children": [
     {
       "id": "sidebar",
       "type": "column",
       "size": {
-        "px": 268
+        "px": 248
       },
-      "min": 44,
-      "max": 480,
-      "background": "chrome",
+      "min": 200,
+      "max": 420,
       "resizable": false,
       "children": [
         {
-          "id": "brand",
+          "id": "sidebar-top",
           "type": "block",
           "size": {
-            "px": 46
+            "px": 36
           },
           "window_drag": true,
           "content": {
-            "mod": "workspace-chrome"
+            "mod": "steer-sidebar",
+            "props": {
+              "part": "top"
+            }
           }
         },
         {
-          "id": "sidebar-lists",
-          "type": "column",
-          "children": [
-            {
-              "id": "spaces",
-              "type": "block",
-              "size": {
-                "weight": 1
-              },
-              "min": 90,
-              "content": {
-                "mod": "spaces"
-              }
-            },
-            {
-              "id": "agents",
-              "type": "block",
-              "size": {
-                "weight": 1
-              },
-              "min": 90,
-              "content": {
-                "mod": "agents"
-              }
-            }
-          ]
-        },
-        {
-          "id": "sidebar-footer",
+          "id": "sidebar-body",
           "type": "block",
-          "size": {
-            "px": 69
-          },
           "content": {
-            "mod": "workspace-chrome",
-            "props": {
-              "footer": true
-            }
+            "mod": "steer-sidebar"
           }
         }
       ]
@@ -84,100 +49,105 @@
     {
       "id": "work",
       "type": "column",
+      "background": "surface",
+      "radius": 12,
+      "border": {
+        "width": 1,
+        "color": "border"
+      },
+      "shadow": "sm",
       "resizable": false,
       "children": [
         {
-          "id": "tabs",
+          "id": "crumb",
           "type": "block",
           "size": {
-            "px": 42
+            "px": 44
           },
           "window_drag": true,
           "content": {
-            "mod": "tabs"
+            "mod": "steer-crumb"
           }
         },
         {
-          "id": "work-body",
-          "type": "row",
-          "padding": 8,
-          "gap": 8,
-          "children": [
-            {
-              "id": "main",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "gap": 8,
-                  "radius": 10,
-                  "background": "background",
-                  "lone": true,
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "header": {
-                    "content": {
-                      "mod": "pane"
-                    },
-                    "height": 30,
-                    "position": "top",
-                    "reveal": "always"
-                  }
-                }
-              }
-            },
-            {
-              "id": "panel",
-              "type": "column",
-              "hidden": true,
-              "size": {
-                "px": 368
-              },
-              "min": 280,
-              "max": 900,
-              "children": [
-                {
-                  "id": "panel-body",
-                  "type": "stack",
-                  "active": "files",
-                  "children": [
-                    {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "files"
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "changes"
-                      }
-                    }
-                  ]
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "id": "status",
+          "id": "main",
           "type": "block",
-          "size": {
-            "px": 28
-          },
           "content": {
-            "mod": "workspace-status"
+            "tab": "active",
+            "pane": {
+              "gap": 8,
+              "radius": 8,
+              "background": "background",
+              "lone": false,
+              "border": {
+                "width": 1,
+                "color": "border"
+              },
+              "focus": {
+                "width": 1,
+                "color": "input"
+              }
+            }
           }
         }
       ]
+    },
+    {
+      "id": "panel",
+      "type": "column",
+      "hidden": true,
+      "size": {
+        "px": 360
+      },
+      "min": 300,
+      "max": 720,
+      "background": "surface",
+      "radius": 12,
+      "border": {
+        "width": 1,
+        "color": "border"
+      },
+      "shadow": "sm",
+      "children": [
+        {
+          "id": "panel-body",
+          "type": "stack",
+          "active": "changes",
+          "children": [
+            {
+              "id": "changes",
+              "type": "block",
+              "content": {
+                "mod": "steer-changes"
+              }
+            },
+            {
+              "id": "files",
+              "type": "block",
+              "content": {
+                "mod": "steer-files"
+              }
+            },
+            {
+              "id": "info",
+              "type": "block",
+              "content": {
+                "mod": "steer-info"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rail",
+      "type": "block",
+      "size": {
+        "px": 40
+      },
+      "content": {
+        "mod": "steer-rail"
+      }
     }
   ]
 }

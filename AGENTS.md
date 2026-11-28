@@ -1,3 +1,26 @@
+# Steer (fork of herdr-app)
+
+Read this first; the upstream guide below still applies unless it says otherwise.
+
+- Steer is a fork of herdr-app. Keep the diff against `upstream/master` small:
+  rename only what users see (app name, bundle, CLI `steer`, home
+  `~/.config/steer`, `STEER_HOME`); keep crate names and internal identifiers.
+- herdr-core is used as-is. Never patch it here.
+- `DESIGN.md` is the source of every visual value. `defaults/themes/steer-*.json`
+  are generated: run `bun scripts/steer-tokens.ts` after changing tokens, and
+  `bun scripts/steer-tokens.ts --check` before committing.
+- Never set `HERDR_APP_RELEASE`: it turns on Herdr's updater, telemetry and
+  feedback endpoints.
+- The person also runs the real Herdr app and core. Test only with
+  `HC_SESSION=steer-dev STEER_HOME=<scratch dir>`; never stop or restart their
+  app or core.
+- Commits here are not upstream contributions: Steer's own rules apply to them.
+- Building needs Zig 0.16.0 (upstream CI's version) for vendor/ghostty: point
+  `ZIG` at it if it is not on PATH, e.g. `ZIG=~/.local/zig-0.16.0/zig cargo build`.
+  Run `git submodule update --init --depth 1` once after cloning.
+
+---
+
 # Herdr app
 
 The Herdr 2 desktop app (`herdr-app`): a native GPUI client of
