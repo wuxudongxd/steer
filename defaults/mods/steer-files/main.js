@@ -1,7 +1,8 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, appHome } from "herdr";
+import { S, R as RAD, Z, T, icon, button, mono } from "./kit.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -64,7 +65,7 @@ async function directory(path, on) {
     // Other reparse points (OneDrive's folders) have no LinkType and are folders.
     // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
     const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
-    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+    if (r.code !== 0) throw new Error(r.stderr || "无法列出这个文件夹");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
@@ -76,7 +77,7 @@ async function directory(path, on) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
     throw e;
   }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  if (r.code !== 0) throw new Error(r.stderr || "无法列出这个文件夹");
   const fields = r.stdout.split("\0"), out = [];
   for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
   return out;
@@ -84,6 +85,9 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    this.query = ""; this.results = null;
+    this.searchInput = InputState.new({ placeholder: "搜索文件名或内容" });
+    this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value().trim(); this.search(cx); });
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
@@ -238,13 +242,13 @@ export default class Files extends View {
       try {
         const text = await readTextFile(`${root}/${path}`, { on });
         if (this.file !== path || !this.current(context)) return;
-        if (text === null) { this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        if (text === null) { this.fileError = "这个文件已不存在"; return; }
+        if (text.includes("\0")) { this.fileError = "二进制文件，无法预览"; return; }
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-      } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
+      } catch { if (this.file === path && this.current(context)) this.fileError = "无法预览这个文件（二进制、太大或无法读取）"; }
       finally { cx.notify(); }
     });
   }
@@ -265,21 +269,67 @@ export default class Files extends View {
     return out;
   }
 
+  // Search (DESIGN 7.2): file names and contents, through git, both local.
+  search(cx) {
+    const q = this.query, root = this.root, on = this.context?.on ?? null;
+    if (!q || !root) { this.results = null; cx.notify(); return; }
+    const ask = (this.asked = (this.asked ?? 0) + 1);
+    cx.spawn(async (cx) => {
+      const names = await exec("git", ["ls-files", "-co", "--exclude-standard"], { cwd: root, on }).catch(() => null);
+      const hits = await exec("git", ["grep", "-I", "-i", "-n", "--max-count", "1", "-F", "--", q], { cwd: root, on }).catch(() => null);
+      if (ask !== this.asked) return;
+      const lower = q.toLowerCase();
+      const byName = (names?.stdout ?? "").split("\n").filter((f) => f && f.toLowerCase().includes(lower)).slice(0, 30).map((path) => ({ path }));
+      const byText = (hits?.stdout ?? "").split("\n").filter(Boolean).slice(0, 30).map((l) => {
+        const m = l.match(/^(.*?):(\d+):(.*)$/);
+        return m ? { path: m[1], line: Number(m[2]), text: m[3].trim() } : null;
+      }).filter((h) => h && !byName.some((n) => n.path === h.path));
+      this.results = [...byName, ...byText];
+      cx.notify();
+    });
+  }
+
+  openInEditor(cx) {
+    const path = this.file && this.root ? `${this.root}/${this.file}` : null;
+    if (!path) return;
+    cx.spawn(async () => {
+      const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
+      const app = cfg?.projects?.editor || "Visual Studio Code";
+      await exec("open", ["-a", app, path]).catch(() => null);
+    });
+  }
+
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
     const font = this.code ? settings() : null;
-    return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
-        .child(div().font_semibold().child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
+    if (!this.searchInput) return div();
+    const results = this.query && this.results ? this.results.map((r, i) => h_flex().id(`hit-${i}`).flex_none().min_h(30).px(S.sm).gap(S.sm).items_center().rounded(RAD.md - 2)
+      .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.show(r.path); cx.notify(); })
+      .child(icon("file", 13, t.muted))
+      .child(v_flex().min_w(0).flex_1()
+        .child(div().truncate().font_family(mono()).text_size(T.sm.size).text_color(t.foreground).child(r.path))
+        .when(Boolean(r.text), (el) => el.child(div().truncate().text_size(T.sm.size).text_color(t.dim).child(`${r.line}: ${r.text}`))))) : null;
+    return v_flex().id("files").size_full().min_h(0).text_color(t.foreground).text_size(T.md.size)
+      .child(h_flex().h(Z.header).flex_none().px(S.lg).gap(S.sm).items_center().border_b_1().border_color(t.border)
+        .when(Boolean(this.file), el => el.child(div().id("files-back").cursor_pointer().on_click((_e, cx) => { this.show(null); cx.notify(); }).child(icon("arrow-left", 14, t.muted))))
+        .when(!this.file, (el) => el.child(icon("folder-tree", 14, t.foreground)))
+        .child(div().text_size(T.lg.size).font_semibold().child("文件"))
+        .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+      .when(!this.file, el => el
+        .child(h_flex().id("files-search").mx(S.md).mt(S.md).h(Z.control).px(S.sm + 2).gap(S.sm).rounded(RAD.md).bg(t.hover).items_center()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(icon("search", 14, t.dim)).child(Input.new(this.searchInput).flex_1().h_full().text_size(T.md.size).text_color(t.foreground)))
+        .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(S.sm).children(results ?? this.rows("", 0, [], t))
+          .when(Boolean(results) && !results.length, (el) => el.child(div().p(S.sm).text_size(T.sm.size).text_color(t.dim).child("没有匹配的文件")))
+          .when(!results && (Boolean(this.error) || !this.entries.get("")?.length), el => el.child(div().p(S.sm).text_size(T.sm.size).text_color(t.dim).child(this.error || (this.loading ? "正在读取文件…" : this.root ? "没有文件" : "没有文件夹"))))
+          .when(this.limited, el => el.child(div().p(S.sm).text_size(T.xs.size).text_color(t.dim).child("每个文件夹最多显示 500 项，共 5,000 项")))))
       .when(Boolean(this.file), el => el.child(this.code
-        ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
-        : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…")));
+        ? Editor.new(this.code).font_family(font.font_family).text_size(Math.min(font.font_size ?? 13, 12.5)).flex_1().min_h(0)
+        : div().p(S.md).text_color(t.dim).child(this.fileError || "正在读取文件…"))
+        .child(h_flex().flex_none().h(52).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+          .child(div().flex_1())
+          .child(button(t, "open-editor", "在编辑器中打开", { iconName: "external-link", onClick: (_e, cx) => this.openInEditor(cx) }))));
   }
 }
