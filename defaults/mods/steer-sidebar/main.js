@@ -121,11 +121,11 @@ export default class Sidebar extends View {
     return row.children.some((c) => c.address === address || this.within(c, address));
   }
 
-  // DESIGN 7.2: 待确认 > 已完成 > terminal id (running) > time (ended).
+  // DESIGN 7.2: 待确认 > 已完成 > terminal id (a live terminal) > time (ended).
   meta(t, row) {
     if (row.status === "blocked") return div().flex_none().text_size(T.sm.size).text_color(t.blocked).child(WORD.blocked);
     if (row.status === "done") return div().flex_none().text_size(T.sm.size).text_color(t.muted).child(WORD.done);
-    if (row.address && (row.status === "working" || !row.changed)) {
+    if (row.address) {
       return div().flex_none().font_family(mono()).text_size(T.xs.size).text_color(t.dim).child(tid(row.address));
     }
     return div().flex_none().text_size(T.sm.size).text_color(t.dim).child(ago(row.changed));

@@ -31,6 +31,7 @@ mod settings;
 mod setup;
 mod sound;
 mod spawn;
+mod steer;
 mod sprites;
 mod telemetry;
 mod feedback;
@@ -44,21 +45,22 @@ mod window;
 use gpui::*;
 
 const HELP: &str = "\
-herdr-app: the Herdr desktop app. With no arguments it opens the window.
+steer: the Steer desktop app (a fork of Herdr). With no arguments it opens the window.
 
 Usage:
-  herdr-app                        open the window
-  herdr-app ls                     spaces, their tabs and terminals, in the open window
-  herdr-app do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  herdr-app feedback <text>        draft feedback for the person to review and send
-  herdr-app commands               every command, its arguments, what it does
-  herdr-app status                 what the window shows, and any errors
-  herdr-app shot [file.png]        save the current window frame (default: herdr-shot.png)
-  herdr-app check <mod folder>     load a mod once and report what's wrong
-  herdr-app --skill                Agent Skill: driving the window, and where hc fits
-  herdr-app --version
-
-The terminals run in herdr-core (`hc`), which keeps them alive when the
+  steer                            open the window
+  steer ls                         spaces, their tabs and terminals, in the open window
+  steer do <command> [args]        run a command: --name api --argv '[\"pi\"]', or one JSON object
+  steer feedback <text>            draft feedback for the person to review and send
+  steer commands                   every command, its arguments, what it does
+  steer status                     what the window shows, and any errors
+  steer shot [file.png]            save the current window frame (default: herdr-shot.png)
+  steer check <mod folder>         load a mod once and report what's wrong
+  steer statusline <agent>         the status line Steer gives its sessions (JSON on stdin)
+  steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
+  steer rules                      the collaboration rules a main session starts with
+  steer --skill                    Agent Skill: driving the window, and where hc fits
+  steer --version                  The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
@@ -118,6 +120,17 @@ fn main() {
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
+    // Steer: `steer statusline <agent>` (the status line command of the sessions Steer starts).
+    if args.get(1).map(String::as_str) == Some("statusline") {
+        return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
+    }
+    // `steer run <agent> ...`: start an agent with this session's status line and rules.
+    if args.get(1).map(String::as_str) == Some("run") {
+        std::process::exit(steer::run(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("rules") {
+        return println!("{}", steer::rules(&steer::config()));
+    }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));
     }
@@ -128,7 +141,7 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("steer {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
             eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);
@@ -172,6 +185,7 @@ fn main() {
     };
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
+    steer::install_shim();
     if let Ok(core) = &core {
         update::after_update(core.clone());
     }

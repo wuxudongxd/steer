@@ -144,10 +144,11 @@ fn launch_failure(record: &Value, output: &str) -> Option<String> {
     Some(if tail.is_empty() { format!("Exit code {code}") } else { format!("Exit code {code}\n{tail}") })
 }
 
-/// The shipped layouts (defaults/layouts): `main` is Herdr's window (spaces
-/// sidebar, tab bar).
+/// The shipped layouts (defaults/layouts): `main` is Steer's window (DESIGN.md);
+/// `herdr` keeps Herdr's own (spaces sidebar, tab bar).
 const LAYOUTS: &[(&str, &str)] = &[
     ("main", include_str!("../defaults/layouts/main.json")),
+    ("herdr", include_str!("../defaults/layouts/herdr.json")),
     ("terminals", include_str!("../defaults/layouts/terminals.json")),
     ("win98", include_str!("../defaults/layouts/win98.json")),
 ];
@@ -6352,7 +6353,7 @@ mod tests {
     #[gpui::test]
     fn traffic_light_dividers_start_below_the_toolbar(cx: &mut TestAppContext) {
         use std::{cell::Cell, rc::Rc};
-        let mut layout: crate::layout::Node = serde_json::from_str(include_str!("../defaults/layouts/main.json")).unwrap();
+        let mut layout: crate::layout::Node = serde_json::from_str(include_str!("../defaults/layouts/herdr.json")).unwrap();
         let context = cx.add_empty_window();
         for (macos, titlebar, width, zoom, expected) in [
             (true, crate::layout::Titlebar::Layout, 44.0, 1.0, 42.0),
@@ -6430,7 +6431,7 @@ mod tests {
 
     #[test]
     fn terminal_menu_is_a_root_layout_choice_that_roundtrips() {
-        let mut root = super::default_layout("main");
+        let mut root = super::default_layout("herdr");
         assert_eq!(root.terminal_menu, None);
         assert!(serde_json::to_value(&root).unwrap().get("terminal_menu").is_none());
         root.terminal_menu = Some("personal-menu".into());
@@ -8304,7 +8305,7 @@ export default class Probe extends View { render() { return div().child("probe")
 
     #[test]
     fn toast_is_a_root_layout_choice_that_roundtrips() {
-        let mut root = super::default_layout("main");
+        let mut root = super::default_layout("herdr");
         assert_eq!(root.toast, None);
         assert!(serde_json::to_value(&root).unwrap().get("toast").is_none());
         root.toast = Some("system-toast".into());
