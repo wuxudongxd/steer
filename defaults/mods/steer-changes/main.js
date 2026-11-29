@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, terminals, exec, hc, readTextFile, watchFolder, theme, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago } from "./kit.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -325,12 +325,21 @@ export default class Changes extends View {
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
+  loadBranch(cx) {
+    const root = this.root, on = this.on;
+    if (!root) return;
+    cx.spawn(async (cx) => {
+      const r = await exec("git", [...READ, "branch", "--show-current"], { cwd: root, on }).catch(() => null);
+      if (this.root === root) { this.branchHere = r?.stdout?.trim() || null; cx.notify(); }
+    });
+  }
+
   loadLog(cx) {
     const root = this.root, on = this.on;
     if (!root) return;
     cx.spawn(async (cx) => {
-      const r = await exec("git", [...READ, "log", "-30", "--format=%h%x09%s%x09%an%x09%ar"], { cwd: root, on }).catch(() => null);
-      this.log = (r?.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [hash, subject, author, when] = l.split("\t"); return { hash, subject, author, when }; });
+      const r = await exec("git", [...READ, "log", "-30", "--format=%h%x09%s%x09%an%x09%at"], { cwd: root, on }).catch(() => null);
+      this.log = (r?.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [hash, subject, author, when] = l.split("\t"); return { hash, subject, author, when: ago(Number(when) * 1000) }; });
       cx.notify();
     });
   }
@@ -357,10 +366,12 @@ export default class Changes extends View {
     else this.refreshIfDue(cx);
     const t = theme(), size = Math.min(settings().font_size ?? 13, 12.5);
     const tab = this.tab ?? "uncommitted";
+    // The log belongs to the scope shown: switching scope loads that one's.
+    if (this.root !== this.logRoot) { this.logRoot = this.root; this.log = null; this.branchHere = null; this.loadBranch(cx); }
     if (tab === "commits" && this.log == null && this.root) { this.log = []; this.loadLog(cx); }
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const all = scopes(), here = location().cwd;
-    const branch = (spaces().find((x) => x.active)?.branch) ?? null;
+    const branch = this.branchHere ?? (spaces().find((x) => x.active)?.branch) ?? null;
     const seg = (id, label) => h_flex().id(`ctab-${id}`).flex_1().h(26).rounded(RAD.md - 2).justify_center().items_center().gap(S.xs + 2).cursor_pointer().text_size(T.sm.size)
       .when(tab === id, (el) => el.bg(t.surface).border_1().border_color(t.input).text_color(t.foreground))
       .when(tab !== id, (el) => el.text_color(t.muted))

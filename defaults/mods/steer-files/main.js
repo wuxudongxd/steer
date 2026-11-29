@@ -306,7 +306,7 @@ export default class Files extends View {
     const font = this.code ? settings() : null;
     if (!this.searchInput) return div();
     const results = this.query && this.results ? this.results.map((r, i) => h_flex().id(`hit-${i}`).flex_none().min_h(30).px(S.sm).gap(S.sm).items_center().rounded(RAD.md - 2)
-      .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.show(r.path); cx.notify(); })
+      .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.show(r.path, cx); cx.notify(); })
       .child(icon("file", 13, t.muted))
       .child(v_flex().min_w(0).flex_1()
         .child(div().truncate().font_family(mono()).text_size(T.sm.size).text_color(t.foreground).child(r.path))

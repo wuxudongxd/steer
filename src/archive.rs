@@ -46,7 +46,9 @@ fn save(terminal: &str, segs: &[Value]) {
 }
 
 /// `steer run` starting an agent in a terminal: a new segment, the last one ended.
-pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>) {
+/// `shell` is the shell that ran it: still there with no agent means the
+/// person quit the agent; gone (core crash, reboot, logout) means it was lost.
+pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, shell: Option<u32>) {
     let mut segs = segments(terminal);
     let now = now_ms();
     if let Some(last) = segs.last_mut()
@@ -54,8 +56,117 @@ pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str
     {
         last["ended"] = json!(now);
     }
-    segs.push(json!({ "agent": agent, "cwd": cwd, "started": now, "ended": null, "native": native }));
+    segs.push(json!({ "agent": agent, "cwd": cwd, "started": now, "ended": null, "native": native, "shell": shell }));
     save(terminal, &segs);
+}
+
+/// `steer run --resume`: the open segment goes on, in a new shell.
+pub fn resumed_segment(terminal: &str, shell: Option<u32>) -> Option<Value> {
+    let mut segs = segments(terminal);
+    let last = segs.last_mut()?;
+    last["shell"] = json!(shell);
+    last["resumed"] = json!(now_ms());
+    last["ended"] = Value::Null;
+    let out = last.clone();
+    save(terminal, &segs);
+    Some(out)
+}
+
+fn end_segment(terminal: &str) {
+    let mut segs = segments(terminal);
+    if let Some(last) = segs.last_mut() {
+        last["ended"] = json!(now_ms());
+        save(terminal, &segs);
+    }
+}
+
+/// The CLI's own id for a segment's conversation, for resuming it: noted from
+/// the status line (Claude Code, droid, Antigravity), else found in the
+/// CLI's own records by folder and start time (Codex, Devin).
+pub fn native_id(seg: &Value) -> Option<String> {
+    if let Some(id) = seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(id.to_owned());
+    }
+    let agent = seg.get("agent").and_then(Value::as_str)?;
+    let cwd = seg.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let started = seg.get("started").and_then(Value::as_u64).unwrap_or(0);
+    let h = home();
+    match agent {
+        "codex" => {
+            let mut files = Vec::new();
+            files_under(&h.join(".codex/sessions"), 4, "jsonl", &mut files);
+            let path = newest(files.into_iter(), started, |p| {
+                first_line_json(p).and_then(|d| d.pointer("/payload/cwd").and_then(Value::as_str).map(|c| c == cwd)).unwrap_or(false)
+            })?;
+            // rollout-<time>-<uuid>.jsonl, and the meta line names it too.
+            first_line_json(&path).and_then(|d| d.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned))
+                .or_else(|| path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.get(s.len().saturating_sub(36)..)).map(str::to_owned))
+        }
+        "devin" => {
+            let db = h.join(".local/share/devin/cli/sessions.db");
+            let q = cwd.replace('\'', "''");
+            sqlite(&db, &format!("select id from sessions where working_directory = '{q}' and created_at * 1000 + 1000 >= {started} order by created_at desc limit 1")).into_iter().next()
+        }
+        _ => None,
+    }
+}
+
+/// Whether a terminal's shell has it back (`hc get --json`): core reports no
+/// foreground then, or the shell itself.
+fn at_shell(d: &Value) -> bool {
+    match d.get("foreground") {
+        None | Some(Value::Null) => true,
+        Some(fg) => fg.get("name").and_then(Value::as_str).is_some_and(|n| SHELLS.contains(&n.trim_start_matches('-'))),
+    }
+}
+
+const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
+
+/// `steer resume [--auto] [terminal…]`: agents lost with their shell (core
+/// crash, reboot, logout) start again in their terminal, on their own
+/// conversation, with nothing sent to them. An agent the person quit stays
+/// quit. `--auto` follows `archive.auto_resume` (on unless false).
+pub fn resume(args: &[String]) -> i32 {
+    let auto = args.iter().any(|a| a == "--auto");
+    if auto && crate::steer::config().pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
+        return 0;
+    }
+    let only: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let hc = crate::core_bin::path();
+    let run = |a: &[&str]| std::process::Command::new(&hc).args(a).output().ok();
+    let Some(ls) = run(&["ls", "--json"]).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { return 1 };
+    let mut out = Vec::new();
+    for t in ls.get("terminals").and_then(Value::as_array).into_iter().flatten() {
+        let Some(addr) = t.get("address").and_then(Value::as_str) else { continue };
+        if addr.contains('/') || (!only.is_empty() && !only.iter().any(|o| o.as_str() == addr)) {
+            continue;
+        }
+        let segs = segments(addr);
+        let Some(last) = segs.last() else { continue };
+        if !last.get("ended").map_or(true, Value::is_null) {
+            continue;
+        }
+        let Some(d) = run(&["get", addr, "--json"]).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { continue };
+        if !at_shell(&d) {
+            continue; // the agent (or something else) is running there
+        }
+        // Only sessions that noted their shell: without it a quit can't be told from a loss.
+        let Some(shell) = last.get("shell").and_then(Value::as_u64) else { continue };
+        if d.get("pid").and_then(Value::as_u64) == Some(shell) {
+            end_segment(addr); // the same shell: the person quit the agent
+            continue;
+        }
+        if last.get("resumed").and_then(Value::as_u64).is_some_and(|r| now_ms().saturating_sub(r) < 120_000) {
+            continue; // tried a moment ago; don't loop
+        }
+        let Some(agent) = last.get("agent").and_then(Value::as_str) else { continue };
+        let line = format!("{} run {agent} --resume", crate::steer::shim());
+        if run(&["send", addr, &line]).is_some_and(|o| o.status.success()) {
+            out.push(json!({ "terminal": addr, "agent": agent }));
+        }
+    }
+    println!("{}", json!({ "resumed": out }));
+    0
 }
 
 /// The status line saw the CLI's own session id: remember it on the open segment.
@@ -563,12 +674,10 @@ pub fn handoff(args: &[String]) -> i32 {
     // End the agent in that terminal, back to its shell (Steer runs agents in a
     // shell that stays): stop key, then the CLI's quit keys, until the shell has it.
     let run = |a: &[&str]| std::process::Command::new(&hc).args(a).output().ok();
-    const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
     let shell_has_it = || {
         run(&["get", terminal, "--json"])
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .and_then(|d| d.pointer("/foreground/name").and_then(Value::as_str).map(|n| SHELLS.contains(&n.trim_start_matches('-'))))
-            .unwrap_or(false)
+            .is_some_and(|d| at_shell(&d))
     };
     if !shell_has_it() {
         let _ = run(&["interrupt", terminal]);
@@ -667,6 +776,13 @@ mod tests {
         assert!(p.ends_with("用户的补充说明：状态色以附录为准"));
         let q = handoff_prompt("t4", "Codex", Path::new("/h/h.md"), 1, 10, None, &json!({ "handoff": { "overflow": "recent", "restate": false } }));
         assert!(q.contains("最近的部分") && !q.contains("等用户确认"));
+    }
+
+    #[test]
+    fn a_shell_has_the_terminal_with_no_foreground_or_a_shell_one() {
+        assert!(at_shell(&json!({ "pid": 7, "foreground": null })));
+        assert!(at_shell(&json!({ "foreground": { "name": "-zsh", "pid": 7 } })));
+        assert!(!at_shell(&json!({ "foreground": { "name": "devin", "pid": 9 } })));
     }
 
     #[test]

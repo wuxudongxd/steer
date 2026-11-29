@@ -22,7 +22,7 @@ export default class Handoff extends View {
     this.terminal = props()?.terminal;
     const agent = agents().find((a) => a.address === this.terminal);
     this.from = KEY_OF[agentOf(agent?.program, agent?.app)?.keys?.[0]] ?? null;
-    this.to = this.from === "claude" ? "codex" : "claude";
+    this.to = null; // 每次选择 unless settings name a default (handoff.default_to)
     this.installed = {};
     this.history = null; this.diff = null; this.busy = false; this.error = null;
     this.note = InputState.new({ placeholder: "例如：继续完成浅色主题对比度报告" });
@@ -42,7 +42,7 @@ export default class Handoff extends View {
       if (!this.from) {
         const segs = JSON.parse((await readTextFile(`${appHome()}/sessions/${this.terminal.replace("/", "_")}/segments.json`).catch(() => null)) || "[]");
         const last = segs[segs.length - 1]?.agent;
-        if (last) { this.from = last; if (this.to === last) this.to = last === "codex" ? "claude" : "codex"; }
+        if (last) this.from = last;
       }
       const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
       const to = cfg.handoff?.default_to;
@@ -53,8 +53,10 @@ export default class Handoff extends View {
       try { this.history = JSON.parse(r?.stdout ?? "null"); } catch { this.history = null; }
       const cwd = panes().find((p) => p.terminal === this.terminal)?.cwd;
       if (cwd) {
-        const d = await exec("git", ["diff", "HEAD", "--shortstat"], { cwd }).catch(() => null);
-        this.diff = d?.stdout?.trim() || null;
+        // git status counts new files too, as the changes panel does.
+        const d = await exec("git", ["status", "--porcelain"], { cwd }).catch(() => null);
+        const n = (d?.stdout ?? "").split("\n").filter(Boolean).length;
+        this.diff = n ? `${n} 个文件未提交` : null;
       }
       cx.notify();
     });
@@ -62,6 +64,7 @@ export default class Handoff extends View {
 
   go(cx) {
     if (this.busy || !this.terminal) return;
+    if (!this.to) { this.error = "先选一个接手的 Agent"; cx.notify(); return; }
     this.busy = true; this.error = null; cx.notify();
     const note = this.note.value().trim();
     cx.spawn(async (cx) => {
@@ -121,11 +124,11 @@ export default class Handoff extends View {
           .child(div().pt(2).child(icon("history", 12, t.dim)))
           .child(div().child(`仍是 ${tid(this.terminal)} 这个会话：分支、目录、子 Agent 不变；${fromA?.name ?? "原 Agent"} 的原会话保留，额度恢复后可交回`)))
         .child(div().p(S.sm + 2).rounded(R.md).bg(t.hover).font_family(mono()).text_size(11.5).text_color(t.muted)
-          .child(`执行命令  ${steer} handoff ${tid(this.terminal)} ${this.to}${this.note.value?.() ? " --note …" : ""}`))
+          .child(`执行命令  ${steer} handoff ${tid(this.terminal)} ${this.to ?? "<Agent>"}${this.note.value?.() ? " --note …" : ""}`))
         .when(Boolean(this.error), (el) => el.child(h_flex().gap(S.xs + 2).items_center().text_size(T.sm.size).text_color(t.blocked)
           .child(icon("triangle-alert", 12, t.blocked)).child(this.error))))
       .child(h_flex().px(S.lg).py(S.md - 2).gap(S.sm).justify_end().border_t_1().border_color(t.border)
         .child(button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }))
-        .child(button(t, "go", this.busy ? "正在交接…" : "交接", { primary: true, onClick: (_e, cx) => this.go(cx) })));
+        .child(button(t, "go", this.busy ? "正在交接…" : "交接", { primary: Boolean(this.to), onClick: (_e, cx) => this.go(cx) })));
   }
 }

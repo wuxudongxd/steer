@@ -21,7 +21,7 @@ pub fn statusline(agent: &str) -> String {
     let terminal = std::env::var("HC_TERMINAL_ID").ok();
     let state = terminal.as_deref().and_then(state_of);
     if let Some(t) = &terminal {
-        record(t, agent, &json);
+        record(t, agent, &json, state.as_deref());
         let id = text(&json, &["session_id"]).or_else(|| text(&json, &["conversation_id"]));
         if let Some(id) = id {
             crate::archive::note_native(t, agent, id, text(&json, &["transcript_path"]).filter(|p| p.ends_with(".jsonl")));
@@ -33,12 +33,13 @@ pub fn statusline(agent: &str) -> String {
 /// What the session info panel shows, from the same JSON the CLI gave its
 /// status line: `$STEER_HOME/run/status/<terminal>.json`. Only these fields,
 /// never identity fields (Antigravity's email stays out).
-fn record(terminal: &str, agent: &str, j: &Value) {
+fn record(terminal: &str, agent: &str, j: &Value, state: Option<&str>) {
     let size = number(j, &["context_window", "context_window_size"]).or_else(|| number(j, &["context", "token_limit"]));
     let used = context_used(j);
     let info = serde_json::json!({
         "agent": agent,
         "model": model(agent, j),
+        "state": state,
         "context_used": used,
         "context_size": size,
         "quota": quota(agent, j),
@@ -225,10 +226,11 @@ pub fn rules(cfg: &Value) -> String {
     let new_worktree = c.get("new_worktree").and_then(Value::as_bool).unwrap_or(true);
     let report = c.get("report").and_then(Value::as_bool).unwrap_or(true);
     let shim = shim();
+    let first = allowed.first().cloned().unwrap_or_else(|| "codex".into());
     let mut out = vec![
         "先运行 hc --skill 了解 herdr 的用法。".to_owned(),
         format!("你可以用 hc run --bg 调用子 Agent：只能是 {}，同时最多 {max} 个。", allowed.join(" 或 ")),
-        format!("启动子 Agent 时用 {shim} run <agent> --child --task \"<任务>\" 作为命令（例如 hc run --bg --name tests -- {shim} run codex --child --task \"补对比度测试\"），这样它有统一的状态栏。"),
+        format!("启动子 Agent 时用 {shim} run <agent> --child --task \"<任务>\" 作为命令（例如 hc run --bg --name tests -- {shim} run {first} --child --task \"补对比度测试\"），这样它有统一的状态栏。"),
     ];
     out.push(if writable { "子 Agent 默认可写。".to_owned() } else { "子 Agent 默认只读，只分析和汇报，不改文件。".to_owned() });
     if new_worktree {
@@ -240,6 +242,7 @@ pub fn rules(cfg: &Value) -> String {
             None => "要求子 Agent 完成或受阻时用 hc send 向你汇报。".to_owned(),
         });
     }
+    out.push("用户也可能在 Steer 里直接给你派子 Agent，它们同样会用 hc send 向你汇报；照常接收，汇总进你的工作。".to_owned());
     out.join("\n")
 }
 
@@ -251,13 +254,17 @@ pub struct Launch {
 }
 
 /// `steer run <agent> [--task TEXT] [--child] [-- extra args]`.
-pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &std::path::Path, session: Option<&str>) -> Result<Launch, String> {
+/// `resume`: go on with an earlier conversation, by its id, or the folder's
+/// latest (`Some(None)`); nothing is sent to it.
+pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &std::path::Path, session: Option<&str>, resume: Option<Option<&str>>) -> Result<Launch, String> {
     let a = cfg.get("agents").and_then(|v| v.get(agent)).cloned().unwrap_or(Value::Null);
     let model = a.get("model").and_then(Value::as_str).filter(|s| !s.is_empty());
     let effort = a.get("effort").and_then(Value::as_str).filter(|s| !s.is_empty());
     let shim = shim();
     let status = format!("{} statusline {agent}", shell_quote(&shim));
     let rules = (!child).then(|| rules(cfg));
+    // A resumed conversation has its rules and task already.
+    let task = if resume.is_some() { None } else { task };
     // Rules travel in the system prompt where a CLI takes one; else ahead of the task.
     let first_message = |rules: Option<&String>| match (rules, task) {
         (Some(r), Some(t)) => Some(format!("{r}\n\n---\n\n{t}")),
@@ -272,7 +279,11 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
             if let Some(r) = &rules {
                 args.extend(["--append-system-prompt".into(), r.clone()]);
             }
-            if let Some(id) = session { args.extend(["--session-id".into(), id.into()]); }
+            match resume {
+                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
+                Some(None) => args.push("--continue".into()),
+                None => if let Some(id) = session { args.extend(["--session-id".into(), id.into()]); },
+            }
             if let Some(m) = model { args.extend(["--model".into(), m.into()]); }
             if let Some(e) = effort { args.extend(["--effort".into(), e.into()]); }
             args.extend(user_args);
@@ -289,6 +300,11 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
             if let Some(r) = &rules {
                 args.extend(["--append-system-prompt".into(), r.clone()]);
             }
+            match resume {
+                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
+                Some(None) => args.extend(["--resume".into(), "--last".into()]),
+                None => {}
+            }
             args.extend(user_args);
             args.extend(extra.iter().cloned());
             if let Some(t) = task { args.push(t.into()); }
@@ -301,7 +317,11 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
             if let Some(e) = effort { args.extend(["--effort".into(), e.into()]); }
             args.extend(user_args);
             args.extend(extra.iter().cloned());
-            if let Some(m) = first_message(rules.as_ref()) { args.extend(["--prompt-interactive".into(), m]); }
+            match resume {
+                Some(Some(id)) => args.extend(["--conversation".into(), id.into()]),
+                Some(None) => args.push("--continue".into()),
+                None => if let Some(m) = first_message(rules.as_ref()) { args.extend(["--prompt-interactive".into(), m]); },
+            }
             // Always PinGate's script: the agy on PATH goes to Google directly.
             let pinned = home_dir().join(".local/bin/agy");
             if !pinned.is_file() {
@@ -310,18 +330,28 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
             pinned.to_string_lossy().into_owned()
         }
         "codex" => {
+            match resume {
+                Some(Some(id)) => args.extend(["resume".into(), id.into()]),
+                Some(None) => args.extend(["resume".into(), "--last".into()]),
+                None => {}
+            }
             args.extend(["-c".into(), "tui.status_line=[\"run-state\",\"model-with-reasoning\",\"context-used\",\"five-hour-limit\",\"weekly-limit\"]".into()]);
             if let Some(m) = model { args.extend(["-m".into(), m.into()]); }
             if let Some(e) = effort { args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]); }
             args.extend(user_args);
             args.extend(extra.iter().cloned());
-            if let Some(m) = first_message(rules.as_ref()) { args.push(m); }
+            if resume.is_none() && let Some(m) = first_message(rules.as_ref()) { args.push(m); }
             program_of(&a, "codex")
         }
         "devin" => {
+            match resume {
+                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
+                Some(None) => args.push("--continue".into()),
+                None => {}
+            }
             args.extend(user_args);
             args.extend(extra.iter().cloned());
-            if let Some(m) = first_message(rules.as_ref()) { args.extend(["--".into(), m]); }
+            if resume.is_none() && let Some(m) = first_message(rules.as_ref()) { args.extend(["--".into(), m]); }
             program_of(&a, "devin")
         }
         other => return Err(format!("unknown agent {other:?}: claude, codex, agy, droid or devin")),
@@ -363,6 +393,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut task = None;
     let mut task_file = None;
     let mut child = false;
+    let mut resume = false;
     let mut extra = Vec::new();
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -370,6 +401,7 @@ pub fn run(args: &[String]) -> i32 {
             "--task" => task = it.next().cloned(),
             "--task-file" => task_file = it.next().cloned(),
             "--child" => child = true,
+            "--resume" => resume = true,
             "--" => { extra.extend(it.by_ref().cloned()); }
             other => extra.push(other.to_owned()),
         }
@@ -382,12 +414,24 @@ pub fn run(args: &[String]) -> i32 {
     }
     let cfg = config();
     // Claude Code takes the session id it will use: the archive knows it from the start.
-    let session = (agent == "claude").then(new_uuid);
-    if let Ok(t) = std::env::var("HC_TERMINAL_ID") {
-        let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        crate::archive::start_segment(&t, agent, &cwd, session.as_deref());
+    let session = (agent == "claude" && !resume).then(new_uuid);
+    // The shell that runs this (herdr's or the one typed into): it outlives the agent.
+    #[cfg(unix)]
+    let shell = Some(unsafe { libc::getppid() } as u32);
+    #[cfg(not(unix))]
+    let shell = None;
+    let terminal = std::env::var("HC_TERMINAL_ID").ok();
+    let mut resume_id = None;
+    if let Some(t) = &terminal {
+        if resume {
+            resume_id = crate::archive::resumed_segment(t, shell).as_ref().and_then(crate::archive::native_id);
+        } else {
+            let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), shell);
+        }
     }
-    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref()) {
+    let resume = resume.then_some(resume_id.as_deref());
+    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("steer run: {e}");
@@ -420,6 +464,21 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_goes_on_with_the_conversation_and_sends_nothing() {
+        let home = std::path::Path::new("/tmp/steer-test-home");
+        let cfg = Value::Null;
+        let c = launch("claude", Some("修复登录"), false, &[], &cfg, home, None, Some(Some("abc"))).unwrap();
+        assert!(c.args.windows(2).any(|w| w == ["--resume", "abc"]) && !c.args.iter().any(|a| a == "修复登录" || a == "--session-id"));
+        let x = launch("codex", Some("补测试"), false, &[], &cfg, home, None, Some(None)).unwrap();
+        assert_eq!(&x.args[..2], ["resume", "--last"]);
+        assert!(!x.args.iter().any(|a| a.contains("补测试")));
+        let v = launch("devin", Some("看日志"), false, &[], &cfg, home, None, Some(Some("s1"))).unwrap();
+        assert!(v.args.windows(2).any(|w| w == ["--resume", "s1"]) && !v.args.iter().any(|a| a == "--"));
+        let d = launch("droid", None, false, &[], &cfg, home, None, Some(Some("d1"))).unwrap();
+        assert!(d.args.windows(2).any(|w| w == ["--resume", "d1"]));
+    }
 
     #[test]
     fn droid_context_reads() {
@@ -478,7 +537,7 @@ mod tests {
     fn launches_inject_only_into_this_session() {
         let home = std::env::temp_dir().join(format!("steer-launch-{}", std::process::id()));
         let cfg = json!({"agents": {"claude": {"model": "claude-opus-5-5", "effort": "high"}}, "collab": {"allowed": ["codex"], "max": 2}});
-        let l = launch("claude", Some("修复登录"), false, &[], &cfg, &home, Some("00000000-0000-4000-8000-000000000000")).unwrap();
+        let l = launch("claude", Some("修复登录"), false, &[], &cfg, &home, Some("00000000-0000-4000-8000-000000000000"), None).unwrap();
         assert_eq!(l.program, "claude");
         assert!(l.args.iter().any(|a| a.contains("statusLine") && a.contains("statusline claude")));
         let rules = &l.args[l.args.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
@@ -486,14 +545,14 @@ mod tests {
         assert_eq!(l.args.last().unwrap(), "修复登录");
         assert!(l.args.windows(2).any(|w| w == ["--effort", "high"]));
 
-        let child = launch("codex", Some("补测试"), true, &[], &Value::Null, &home, None).unwrap();
+        let child = launch("codex", Some("补测试"), true, &[], &Value::Null, &home, None, None).unwrap();
         assert!(child.args.iter().any(|a| a.contains("model-with-reasoning")));
         assert_eq!(child.args.last().unwrap(), "补测试", "a child gets no orchestration rules");
 
-        let devin = launch("devin", Some("看日志"), false, &[], &Value::Null, &home, None).unwrap();
+        let devin = launch("devin", Some("看日志"), false, &[], &Value::Null, &home, None, None).unwrap();
         let first = devin.args.last().unwrap();
         assert!(first.starts_with("先运行 hc --skill") && first.ends_with("看日志"));
-        assert!(launch("gemini", None, false, &[], &Value::Null, &home, None).is_err());
+        assert!(launch("gemini", None, false, &[], &Value::Null, &home, None, None).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

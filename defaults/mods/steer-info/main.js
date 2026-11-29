@@ -60,7 +60,9 @@ export default class Info extends View {
     // Where a worktree branch came from: its upstream, else the main checkout's branch.
     const main = await g(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     const mainBranch = main ? (await exec("git", ["branch", "--show-current"], { cwd: main.replace(/\/\.git$/, "") }).catch(() => null))?.stdout?.trim() : null;
-    const base = up || (mainBranch && mainBranch !== branch ? mainBranch : (branch !== "main" ? "main" : null));
+    // Else the repo's main line: main or master, whichever it has.
+    const line = (await g(["rev-parse", "--verify", "--quiet", "main"])) ? "main" : (await g(["rev-parse", "--verify", "--quiet", "master"])) ? "master" : null;
+    const base = up || (mainBranch && mainBranch !== branch ? mainBranch : (line && line !== branch ? line : null));
     const ahead = base ? await g(["rev-list", "--count", `${base}..HEAD`]) : null;
     return { branch, base, ahead: ahead ? Number(ahead) : null };
   }
@@ -114,7 +116,11 @@ export default class Info extends View {
     return this.card(t, [
       this.kv(t, "Agent", h_flex().gap(S.xs + 2).items_center().child(tag(t, agent?.program ?? ctx.term?.program, agent?.app)).child(div().text_color(t.foreground).child(this.agentName(agent?.program ?? ctx.term?.program, agent?.app)))),
       this.kv(t, "模型", st?.model ?? null),
-      this.kv(t, "状态", status && status !== "unknown" ? h_flex().gap(S.xs + 2).items_center().child(statusMark(t, status)).child(div().text_color(t.foreground).child(WORD[status] ?? status)) : null),
+      this.kv(t, "状态", status && status !== "unknown" ? (() => {
+        // Looking turns herdr's done into idle; the turn still finished, as the status line says.
+        const shown = status === "idle" && st?.state === "done" ? "done" : status;
+        return h_flex().gap(S.xs + 2).items_center().child(statusMark(t, shown)).child(div().text_color(t.foreground).child(WORD[shown] ?? shown));
+      })() : null),
       this.kv(t, "上下文", ctxLine, { mono: true }),
       ...(st?.quota?.length ? [this.kv(t, "额度", st.quota.join(" · "), { mono: true })] : []),
       this.kv(t, "终端", tid(ctx.address), { mono: true, last: true }),
@@ -124,7 +130,9 @@ export default class Info extends View {
   summary(t, kids) {
     const n = (s) => kids.filter((k) => k.status === s).length;
     const item = (s, label) => h_flex().gap(S.xs + 2).items_center().text_size(T.md.size).text_color(t.foreground).child(statusMark(t, s)).child(label);
-    const done = kids.filter((k) => k.status === "done" || k.status === "idle" || k.state === "finished").length;
+    // 已汇报: a child that finished (its done in the log, or ended), not one still starting.
+    const reported = new Set(((shared("steer.log") ?? {})[this.context().address] ?? []).filter((e) => e.kind === "done").map((e) => e.child));
+    const done = kids.filter((k) => k.status === "done" || k.state === "finished" || (k.status !== "working" && k.status !== "blocked" && reported.has(k.address))).length;
     return this.card(t, [
       h_flex().h(34).items_center().justify_between().text_size(T.md.size)
         .child(div().text_color(t.muted).child("子 Agent")).child(div().font_family(mono()).text_color(t.muted).child(String(kids.length))),
@@ -139,7 +147,16 @@ export default class Info extends View {
     const segs = this.segs[address] ?? [];
     const handoffs = segs.slice(1).map((s, i) => ({ at: s.started, kind: "handoff", child: address, from: segs[i].agent, to: s.agent }))
       .filter((e) => e.from !== e.to);
-    const entries = [...((shared("steer.log") ?? {})[address] ?? []).filter((e) => e.kind !== "handoff"), ...handoffs].sort((a, b) => a.at - b.at);
+    // One delegation per child, and no repeat of the state a child already had
+    // (logs written before the restart fix may hold such doubles).
+    const seenKey = new Set();
+    const raw = ((shared("steer.log") ?? {})[address] ?? []).filter((e) => e.kind !== "handoff").filter((e) => {
+      const k = e.kind === "delegate" ? `d:${e.child}` : `${e.kind}:${e.child}:${Math.floor(e.at / 60000)}`;
+      if (seenKey.has(k)) return false;
+      seenKey.add(k);
+      return true;
+    });
+    const entries = [...raw, ...handoffs].sort((a, b) => a.at - b.at);
     const rows = entries.slice(-12).map((e, i) => {
       const who = `${tid(e.parent)}`;
       const text = e.kind === "delegate" ? [div().child(`${who} 委派 `), div().font_semibold().child(e.name), div().font_family(mono()).text_color(t.dim).child(` ${tid(e.child)}`)]

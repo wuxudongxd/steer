@@ -68,7 +68,11 @@ export default class Settings extends View {
     this.search = InputState.new({ placeholder: "搜索设置" });
     this.search.on("change", (_e, cx) => { this.query = this.search.value().trim(); cx.notify(); });
     this.inputs = {};
+    // A window overlay doesn't take the keyboard by itself: take it, so Esc
+    // closes settings instead of reaching the terminal behind (an agent's rewind).
+    this.handle = cx.focus_handle();
     if (checking()) return;
+    this.handle.focus();
     cx.spawn(async (cx) => {
       await this.load();
       this.loaded = true;
@@ -146,25 +150,32 @@ export default class Settings extends View {
     if (f.broken) return;
     set(f.obj, path, value);
     cx.notify();
-    this.saving = this.saving.then(async () => {
-      const text = JSON.stringify(f.obj, null, 2) + "\n";
+    // A click's cx is gone once the handler returns: notify through a spawned one,
+    // or the next write never runs. The chain survives a failed save too.
+    const prev = this.saving;
+    let done;
+    this.saving = new Promise((r) => { done = r; });
+    cx.spawn(async (cx) => { try { await prev; await this.save(f, file, path, value, cx); } finally { done(); } });
+  }
+
+  async save(f, file, path, value, cx) {
+    const text = JSON.stringify(f.obj, null, 2) + "\n";
+    try {
+      await writeTextFile(f.path, text, f.text);
+      f.text = text;
+      this.error = null;
+    } catch {
+      const now = await readTextFile(f.path).catch(() => null);
       try {
-        await writeTextFile(f.path, text, f.text);
-        f.text = text;
-        this.error = null;
-      } catch {
-        const now = await readTextFile(f.path).catch(() => null);
-        try {
-          const obj = now ? JSON.parse(now) : {};
-          set(obj, path, value);
-          const again = JSON.stringify(obj, null, 2) + "\n";
-          await writeTextFile(f.path, again, now);
-          f.obj = obj; f.text = again; this.error = null;
-        } catch (e) { this.error = `没有保存：${String(e?.message ?? e)}`; }
-      }
-      if (file === "steer") await this.refreshRules();
-      cx.notify();
-    });
+        const obj = now ? JSON.parse(now) : {};
+        set(obj, path, value);
+        const again = JSON.stringify(obj, null, 2) + "\n";
+        await writeTextFile(f.path, again, now);
+        f.obj = obj; f.text = again; this.error = null;
+      } catch (e) { this.error = `没有保存：${String(e?.message ?? e)}`; }
+    }
+    if (file === "steer") await this.refreshRules();
+    cx.notify();
   }
 
   // —— controls ——
@@ -320,6 +331,9 @@ export default class Settings extends View {
           .child(button(t, "open-archive", "打开", { onClick: (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `mkdir -p "$1" && open "$1"`, "sh", `${appHome()}/sessions`]).catch(() => null); }) })) },
         { title: "原始记录", desc: "只读取，不改动各 CLI 自己的会话记录", control: div() },
       ] },
+      { title: "恢复", rows: [
+        { title: "重启后自动恢复 Agent", desc: "电脑重启或 core 崩溃后，原终端里的 Agent 接着原来的对话启动（子 Agent 也一样），不替你发任何消息；你自己退出的不恢复", control: this.toggle(t, "auto-resume", st.archive?.auto_resume !== false, (v, cx) => this.change("steer", "archive.auto_resume", v ? null : false, cx)) },
+      ] },
       { title: "导入来源", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter), desc: s.note ? `${s.shown} · ${s.note}` : s.shown,
         control: this.sources[s.key] === undefined ? this.value(t, "…") : div().flex_none().text_size(T.sm.size).text_color(this.sources[s.key] ? t.done : t.dim).child(this.sources[s.key] ? "可读" : "没有记录") })) },
       { title: "记忆系统", rows: [
@@ -387,6 +401,8 @@ export default class Settings extends View {
         .when(!this.loaded, (el) => el.child(div().text_size(T.sm.size).text_color(t.dim).child("正在读取设置…")))
         .children(groups.map((g, i) => this.group(t, g, i)))
         .when(Boolean(empty), (el) => el.child(empty)));
-    return h_flex().size_full().child(nav).child(body);
+    return h_flex().size_full().track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(props().overlay); } })
+      .child(nav).child(body);
   }
 }

@@ -62,6 +62,7 @@ Usage:
   steer rules                      the collaboration rules a main session starts with
   steer history <terminal>         the whole conversation of a session, as Markdown
   steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
+  steer resume [--auto]            agents lost with their shell (reboot, core crash) start again on their own conversation
   steer --skill                    Agent Skill: driving the window, and where hc fits
   steer --version                  The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
@@ -133,6 +134,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("history") {
         std::process::exit(archive::history(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("resume") {
+        std::process::exit(archive::resume(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("handoff") {
         std::process::exit(archive::handoff(&args[2..]));

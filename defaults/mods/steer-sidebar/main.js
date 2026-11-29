@@ -9,7 +9,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
+import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand, appHome } from "herdr";
 import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf } from "./kit.js";
 
 const REFRESH = 30000;
@@ -32,8 +32,15 @@ export default class Sidebar extends View {
     this.refresh(cx);
     cx.timer.every(REFRESH, (cx) => this.refresh(cx));
     if (checking()) return;
+    // Agents lost with their shell (reboot, core crash) come back on their own
+    // conversation: at start, and when the terminals change (a core restarting).
+    this.resume(cx);
     // steer-sidebar.<command>: Steer's dialogs for the palette, keys and `steer do`.
     cx.spawn(async () => { for (;;) this.command(await nextCommand()); });
+  }
+
+  resume(cx) {
+    cx.spawn(async () => { await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null); });
   }
 
   command(c) {
@@ -58,6 +65,7 @@ export default class Sidebar extends View {
 
   refresh(cx) {
     if (checking()) return;
+    this.resume(cx);
     const ps = panes();
     const places = [...new Set(spaces().filter((s) => !s.machine).map((s) => this.place(s, ps)).filter(Boolean))];
     cx.spawn(async (cx) => {
@@ -116,7 +124,9 @@ export default class Sidebar extends View {
   matches(row) {
     if (!this.query) return true;
     const q = this.query.toLowerCase();
-    return [row.title, row.tab?.name, tid(row.address)].some((s) => s && s.toLowerCase().includes(q))
+    // Its title, the agent it runs, its terminal id and folder.
+    const agent = agentOf(row.program, row.app)?.name ?? row.program?.name;
+    return [row.title, row.tab?.name, tid(row.address), agent, row.pane?.cwd?.split("/").pop()].some((s) => s && s.toLowerCase().includes(q))
       || row.children.some((c) => this.matches(c));
   }
 
@@ -129,9 +139,11 @@ export default class Sidebar extends View {
   openChild(child, rows) {
     const owner = rows.find((r) => r.address && this.within(r, child.address));
     if (!owner?.pane) return run("terminal.peek", { terminal: child.address });
+    // Swap the child in before its tab shows, so the parent is never on screen
+    // (and marked seen) on the way: looking at a child is looking at the child.
+    run("terminal.show", { terminal: child.address, pane: owner.pane.pane });
     run("space.select", { id: owner.space.id });
     run("tab.select", { id: owner.tab.id });
-    run("terminal.show", { terminal: child.address, pane: owner.pane.pane });
   }
 
   within(row, address) {
