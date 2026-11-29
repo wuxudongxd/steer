@@ -2609,6 +2609,13 @@ impl Render for TerminalView {
             .relative()
             // Below 1, the layout's background shows through (cells a program colors stay solid).
             .bg(hsla(vt::theme().bg).opacity(crate::settings::get().terminal_opacity))
+            // Rounded where the card around it is (`set_corners`), as the grid paints.
+            .map(|mut d| {
+                let c = self.grid.borrow().corners;
+                let r = &mut d.style().corner_radii;
+                (r.top_left, r.top_right, r.bottom_right, r.bottom_left) = (Some(c.top_left.into()), Some(c.top_right.into()), Some(c.bottom_right.into()), Some(c.bottom_left.into()));
+                d
+            })
             .on_action(cx.listener(|this, a: &herdr_shell::action::ShellAction, window, cx| {
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
