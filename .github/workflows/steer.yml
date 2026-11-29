@@ -1,15 +1,11 @@
-# Steer: test on Linux for every push, build Steer.app on macOS for releases.
+# Steer: test on Linux and build Steer.app on macOS for every push.
 #
 # Separate from upstream's ci.yml (master) and release.yml (v* tags, Herdr's
 # signing keys, R2 and update manifest), which stay untouched so merging
 # upstream stays easy. Needs no secrets and never sets HERDR_APP_RELEASE
-# (Herdr's updater, telemetry and feedback stay off).
-#
-# Cost: in a private repo macOS minutes cost about 10x Linux ones ($0.062 vs
-# $0.006 a minute, against $12 of included compute a month on GitHub Free), so
-# pushes and PRs run the Linux tests only; the macOS build runs for a
-# steer-v* tag (which also publishes a GitHub Release with the repo's own
-# GITHUB_TOKEN) or by hand (Actions → steer → Run workflow, artifact only).
+# (Herdr's updater, telemetry and feedback stay off). The repo is public, so
+# GitHub's standard runners cost nothing. A steer-v* tag also publishes a
+# GitHub Release with the repo's own GITHUB_TOKEN; the app is signed ad hoc.
 name: steer
 
 on:
@@ -25,7 +21,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces an older run on a branch; a tag's run always finishes.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   RUST_TOOLCHAIN: 1.95.0
@@ -36,7 +33,6 @@ env:
 
 jobs:
   linux:
-    if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     defaults:
@@ -89,7 +85,6 @@ jobs:
           done
 
   macos:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/steer-v')
     runs-on: macos-15
     timeout-minutes: 60
     defaults:

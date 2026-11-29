@@ -74,9 +74,10 @@ herdr-shell 的 2 个失败与 Steer 无关：
 
 ## 6. GitHub Actions
 
-`.github/workflows/steer.yml`（上游的 ci.yml / release.yml 不动）：
+仓库：https://github.com/wuxudongxd/steer（公开，标准 runner 免费）。工作流是 `.github/workflows/steer.yml`，上游的 ci.yml 和 release.yml 不动。
 
-- 触发：`main` 分支的 push / PR、`steer-v*` 标签、手动触发。
-- 在 macOS 15 上依次执行：令牌校验、herdr-app 测试、`steer check` 全部 steer-* mod、`scripts/package`，产物 `steer-macos-aarch64` 作为构建产物上传。
-- 打 `steer-v*` 标签时，用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。不需要额外密钥，不设 `HERDR_APP_RELEASE`。
-- 所用 action 的固定版本都与上游工作流一致。仓库目前还没有 GitHub 远程，尚未实际运行。
+- 每次推送 main 或提交 PR 时：
+  - Linux：令牌校验、herdr-app 测试、`steer check` 全部 steer-* mod；
+  - macOS 15：`scripts/package` 打出 Steer.app，用同一个 release 二进制检查 mod，上传构建产物 `steer-macos-aarch64`。
+- 打 `steer-v*` 标签时，再用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。
+- 不需要额外密钥，不设 `HERDR_APP_RELEASE`；所用 action 的固定版本都与上游一致。
