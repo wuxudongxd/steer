@@ -1739,7 +1739,7 @@ impl App {
         self.platform.dismiss_system_notification(tag);
     }
 
-    /// HERDR: whether a posted notification would be shown (`None`: not known yet).
+    /// HERDR: whether a posted notification would be shown (`None`: not known yet, e.g. no answer).
     pub fn system_notifications_available(&self) -> Option<bool> {
         self.platform.system_notifications_available()
     }

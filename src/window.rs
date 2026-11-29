@@ -8192,6 +8192,16 @@ export default class Fill extends View {
         let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
         let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
 
+        // Whatever the app opened itself (What's new) is out of the way.
+        cx.run_until_parked();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+                    this.remove_overlay(&id, window, cx);
+                }
+            });
+        }).unwrap();
         // The card: 20 px in, 1 px border; the green node fills inside it.
         let (image, scale, mut grid) = shot(&mut cx);
         cx.update_window(window.into(), |view, _, cx| {

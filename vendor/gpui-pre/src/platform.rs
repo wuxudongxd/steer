@@ -504,7 +504,7 @@ pub trait Platform: 'static {
         None
     }
 
-    /// HERDR: asks for permission to show notifications now, so the system's
+    /// HERDR: asks for permission to show notifications now (once), so the system's
     /// prompt (shown once per app) comes at a moment the app chooses.
     fn request_system_notification_permission(&self) {}
 
