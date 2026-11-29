@@ -967,6 +967,7 @@ t_R07() {   # crash: kill the steer-dev core holder with live agents
   delegate "$td" droid "只回复：好" 0; tc=$(children_of "$td" | head -1); [ -n "$tc" ] && created "$tc"
   [ -n "$tc" ] && hcx wait "$tc" --timeout 90 >/dev/null 2>&1
   hcx keys "$tq" ctrl+c >/dev/null; sleep 0.25; hcx keys "$tq" ctrl+c >/dev/null; wait_until 15 is_at_shell "$tq" || warn "quit droid not at shell"
+  sleep 3 # allow watch-exit's 2 s confirmation window to mark the quit segment ended before simulating a crash
   for t in $td $ta $tq $tc; do note "$t before: $(segs "$t" | tr -d '\n' | cut -c1-400)"; done
   hp=$(steer_dev_holder_pid) || { bad "refusing: holder pid not verified as steer-dev"; return; }
   note "killing steer-dev holder $hp: $(ps -o command= -p "$hp")"

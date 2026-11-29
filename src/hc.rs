@@ -88,6 +88,11 @@ impl EventLines {
         json!({ "terminals": live })
     }
 
+    /// Every known terminal record (live and finished), for Steer's crash recovery watcher.
+    pub fn all_terminals(&self) -> &[Value] {
+        &self.terminals
+    }
+
     /// Parent references from cores may still use host names. All app
     /// consumers need the same addresses as the terminal records themselves.
     pub fn live_for(&self, hello: &Value, machines: &Value) -> Value {

@@ -62,7 +62,9 @@ export default class Sidebar extends View {
           this.resumeAgain = false;
           const r = await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null);
           needRetry = false;
-          if (r?.code === 0 && r.stdout) {
+          if (!r || r.code !== 0) {
+            needRetry = true;
+          } else if (r.stdout) {
             try { needRetry = Boolean(JSON.parse(r.stdout).retry); } catch { needRetry = false; }
           }
         } while (this.resumeAgain);

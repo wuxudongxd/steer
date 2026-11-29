@@ -757,6 +757,13 @@ impl AppWindow {
             let mut event_lines = crate::hc::EventLines::default();
             let mut known_machines = Value::Null;
             let (mut tick, mut relist) = (0u64, false);
+            let mut resume_pids: HashMap<String, Option<u64>> = HashMap::new();
+            let mut resume_lost: HashSet<String> = HashSet::new();
+            let mut resume_first = true;
+            #[cfg(not(test))]
+            let resume_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(not(test))]
+            let resume_again = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 let Ok((core, generation)) = this.update(cx, |this, _| {
                     (this.core.clone(), this.core_generation)
@@ -823,6 +830,50 @@ impl AppWindow {
                 event_lines = lines;
                 known_machines = machine_names;
                 let (seen, resynced) = event_lines.take_seen();
+                let trigger_resume = listed.is_some()
+                    && crate::archive::crash_resume_needed(
+                        &mut resume_pids,
+                        &mut resume_lost,
+                        event_lines.all_terminals(),
+                        resynced,
+                        &mut resume_first,
+                    );
+                #[cfg(not(test))]
+                if trigger_resume {
+                    use std::sync::atomic::Ordering;
+                    resume_again.store(true, Ordering::SeqCst);
+                    if !resume_busy.swap(true, Ordering::SeqCst) {
+                        let busy = resume_busy.clone();
+                        let again = resume_again.clone();
+                        let bg = cx.background_executor().clone();
+                        cx.background_executor().spawn(async move {
+                            let mut retries = 0u32;
+                            loop {
+                                again.store(false, Ordering::SeqCst);
+                                let report = crate::archive::resume_auto_in_process();
+                                let retry = report.as_ref().is_none_or(|r| r.retry);
+                                if again.load(Ordering::SeqCst) {
+                                    retries = 0;
+                                    continue;
+                                }
+                                if retry && retries < 4 {
+                                    let delay = Duration::from_secs(1u64 << retries);
+                                    retries += 1;
+                                    bg.timer(delay).await;
+                                    continue;
+                                }
+                                busy.store(false, Ordering::SeqCst);
+                                if again.load(Ordering::SeqCst) && !busy.swap(true, Ordering::SeqCst) {
+                                    retries = 0;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }).detach();
+                    }
+                }
+                #[cfg(test)]
+                let _ = trigger_resume;
                 if this.update_in(cx, |this, window, cx| {
                     if generation != this.core_generation { return; }
                     // Our seen writes the core has applied (or, after a fresh

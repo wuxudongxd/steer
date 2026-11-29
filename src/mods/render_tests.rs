@@ -2182,7 +2182,7 @@ fn steer_changes_caches_newly_created_ignored_dirs(cx: &mut TestAppContext) {
     calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
         "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
         "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "--ignored")) => ran(0, ""),
-        "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "check-ignore")) => ran(0, "new-target/\u{0}"),
+        "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "check-ignore")) => ran(0, "new-target/\n"),
         "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "status")) => ran(0, ""),
         "exec" | "hc" => ran(0, ""),
         "readTextFile" => Some(Ok(Value::Null)),

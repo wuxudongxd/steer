@@ -14,6 +14,7 @@
 //! restate it and wait for the person before going on.
 
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -841,17 +842,80 @@ fn resume_line(shim: &str, agent: &str, cwd: &str) -> String {
 
 /// Result of one `steer resume` pass.
 #[derive(Debug, Default)]
-struct ResumeReport {
-    resumed: Vec<Value>,
+pub struct ResumeReport {
+    pub resumed: Vec<Value>,
     /// True when at least one recoverable terminal hit a transient failure
     /// (holder restarting, `hc send` / `hc run` failed) and should be retried.
-    retry: bool,
+    pub retry: bool,
 }
 
 enum Decision {
     Skip,
     Retry,
     Resumed(Value),
+}
+
+/// Fast local check: whether any session under `$STEER_HOME/sessions/` has an
+/// open segment (avoids spawning `hc` on unrelated terminal events).
+fn has_open_segments(app: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(app.join("sessions")) else { return false };
+    entries.flatten().any(|e| {
+        let p = e.path().join("segments.json");
+        std::fs::read_to_string(p).ok()
+            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .is_some_and(|segs| segs.last().is_some_and(is_open))
+    })
+}
+
+/// Decides whether the app's background event loop should trigger an automatic
+/// crash-recovery pass: at startup, after stream resync, whenever an existing
+/// terminal's pid changes (lost/restarted), or when a terminal newly finishes
+/// with `reason == "holder_lost"`.
+pub fn crash_resume_needed(
+    prev_pids: &mut HashMap<String, Option<u64>>,
+    prev_lost: &mut HashSet<String>,
+    terminals: &[Value],
+    resynced: bool,
+    first: &mut bool,
+) -> bool {
+    let mut pids = HashMap::new();
+    let mut lost = HashSet::new();
+    for t in terminals {
+        let Some(addr) = t.get("address").and_then(Value::as_str) else { continue };
+        match t.get("state").and_then(Value::as_str) {
+            Some("live") => {
+                pids.insert(addr.to_owned(), t.get("pid").and_then(Value::as_u64));
+            }
+            Some("finished") if t.get("reason").and_then(Value::as_str) == Some("holder_lost") => {
+                lost.insert(addr.to_owned());
+            }
+            _ => {}
+        }
+    }
+    let mut trigger = std::mem::take(first) || resynced;
+    if !trigger {
+        for (addr, pid) in &pids {
+            if prev_pids.get(addr).is_some_and(|old| old != pid) {
+                trigger = true;
+                break;
+            }
+        }
+    }
+    if !trigger && lost.iter().any(|addr| !prev_lost.contains(addr)) {
+        trigger = true;
+    }
+    *prev_pids = pids;
+    *prev_lost = lost;
+    trigger
+}
+
+/// In-process `--auto` pass used by the app's background event loop so core
+/// crashes recover even when the window is hidden or occluded (and without
+/// spawning an extra app process).
+#[cfg_attr(test, allow(dead_code))]
+pub fn resume_auto_in_process() -> Option<ResumeReport> {
+    let args = [String::from("--auto")];
+    with_real_ctx(|cx| resume_in(cx, &args))
 }
 
 /// `steer resume [--auto] [terminal…]`: agents lost with their shell (core
@@ -875,9 +939,12 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<ResumeReport> {
     if auto && cx.cfg.pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
         return Some(ResumeReport::default());
     }
+    let only: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
+    if only.is_empty() && !has_open_segments(&cx.app) {
+        return Some(ResumeReport::default());
+    }
     // One resume at a time: another one running already does this.
     let Some(_guard) = lock(&cx.app.join("run/resume.lock"), false) else { return Some(ResumeReport::default()) };
-    let only: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
     let ls = cx.json(&["ls", "--json"])?;
     let live: Vec<&str> = ls.get("terminals")?.as_array()?.iter().filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
     let now = (cx.now)();
@@ -2549,6 +2616,42 @@ mod tests {
         let seg = read_segments(&app, "t4d")[0].clone();
         assert!(!seg["ended"].is_null() && seg["resumed_child"] == json!(true));
         let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn crash_resume_needed_detects_pid_change_and_holder_lost() {
+        let mut prev_pids = HashMap::new();
+        let mut prev_lost = HashSet::new();
+        let mut first = true;
+        let base = vec![json!({ "address": "t1", "state": "live", "pid": 100 })];
+        assert!(crash_resume_needed(&mut prev_pids, &mut prev_lost, &base, false, &mut first), "triggers once at startup");
+        assert!(!crash_resume_needed(&mut prev_pids, &mut prev_lost, &base, false, &mut first), "no change -> no trigger");
+        // Normal new terminal created: no existing pid changed, not holder_lost.
+        let with_new = vec![
+            json!({ "address": "t1", "state": "live", "pid": 100 }),
+            json!({ "address": "t2", "state": "live", "pid": 200 }),
+        ];
+        assert!(!crash_resume_needed(&mut prev_pids, &mut prev_lost, &with_new, false, &mut first));
+        // Core crash: existing terminal loses pid (null), then comes back with new pid.
+        let lost = vec![
+            json!({ "address": "t1", "state": "live", "pid": null }),
+            json!({ "address": "t2", "state": "live", "pid": 200 }),
+        ];
+        assert!(crash_resume_needed(&mut prev_pids, &mut prev_lost, &lost, false, &mut first));
+        let back = vec![
+            json!({ "address": "t1", "state": "live", "pid": 300 }),
+            json!({ "address": "t2", "state": "live", "pid": 200 }),
+        ];
+        assert!(crash_resume_needed(&mut prev_pids, &mut prev_lost, &back, false, &mut first));
+        assert!(!crash_resume_needed(&mut prev_pids, &mut prev_lost, &back, false, &mut first));
+        // Child agent finishes with holder_lost: triggers once.
+        let child_lost = vec![
+            json!({ "address": "t1", "state": "live", "pid": 300 }),
+            json!({ "address": "t2", "state": "live", "pid": 200 }),
+            json!({ "address": "t3", "state": "finished", "reason": "holder_lost" }),
+        ];
+        assert!(crash_resume_needed(&mut prev_pids, &mut prev_lost, &child_lost, false, &mut first));
+        assert!(!crash_resume_needed(&mut prev_pids, &mut prev_lost, &child_lost, false, &mut first));
     }
 
     #[cfg(unix)]

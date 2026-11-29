@@ -486,8 +486,9 @@ async function checkNewIgnoredDirs(paths, root, on, ignored) {
   if (!candidates.length) return ignored;
   // Cap per-repo cache size so unbounded temp dirs never bloat RSS.
   if (checked.size > 1000) checked.clear();
-  const r = await exec("git", ["--no-optional-locks", "check-ignore", "-z", "--", ...candidates], { cwd: root, on, timeout: 5000 }).catch(() => null);
-  const hit = new Set((r && (r.code === 0 || r.code === 1) ? r.stdout : "").split("\0").filter(Boolean));
+  const r = await exec("git", ["-c", "core.quotePath=false", "--no-optional-locks", "check-ignore", "--", ...candidates], { cwd: root, on, timeout: 5000 }).catch(() => null);
+  if (!r || (r.code !== 0 && r.code !== 1)) return ignored;
+  const hit = new Set((r.code === 0 ? r.stdout : "").split("\n").map((s) => s.replace(/\r$/, "")).filter(Boolean));
   let added = false;
   for (const d of candidates) {
     const isIgn = hit.has(d) || hit.has(d.slice(0, -1));
@@ -510,7 +511,7 @@ export const gitNoise = (p, root) => {
 /** Whether a path is inside one of the repo's ignored folders. */
 export const inIgnored = (p, root, ignored) => {
   const rel = p.startsWith(`${root}/`) ? p.slice(root.length + 1) : null;
-  return rel !== null && ignored.some((d) => rel.startsWith(d));
+  return rel !== null && ignored.some((d) => rel.startsWith(d) || `${rel}/` === d);
 };
 
 /**
