@@ -174,7 +174,12 @@ pub fn install_themes() {
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
+    let current = std::fs::read_to_string(path).ok();
+    // Steer's own themes are generated from DESIGN.md (scripts/steer-tokens.ts)
+    // and follow it: rewritten whenever they differ, so a token change reaches
+    // every install. A personal theme is a copy under another name.
+    let steer = name.starts_with("steer-") && current.as_deref() != Some(text);
+    if steer || current.is_none() || current.as_deref().is_some_and(|s| Some(s) == previous) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
     }
 }
@@ -240,6 +245,18 @@ fn shipped_theme_upgrades_preserve_personal_edits() {
         std::fs::remove_file(&path).unwrap();
     }
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn steers_own_themes_follow_the_design_tokens() {
+    let root = std::env::temp_dir().join(format!("herdr-steer-theme-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("steer-dark.json");
+    let current = THEMES.iter().find(|(n, _)| *n == "steer-dark").unwrap().1;
+    std::fs::write(&path, current.replace("\"popover\"", "\"popover_old\"")).unwrap();
+    install_theme(&path, "steer-dark", current);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "an older generated file is replaced");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

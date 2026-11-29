@@ -8193,7 +8193,13 @@ export default class Fill extends View {
         let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
 
         // The card: 20 px in, 1 px border; the green node fills inside it.
-        let (image, scale, grid) = shot(&mut cx);
+        let (image, scale, mut grid) = shot(&mut cx);
+        cx.update_window(window.into(), |view, _, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            for (slot, copy) in &view.read(cx).copies {
+                grid.push_str(&format!("\n{slot}: {} {:?}", copy.root.is_some(), copy.error));
+            }
+        }).unwrap();
         let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
         assert!(green(at(60., 60.)), "the node fills the card: {:?}\n{}", at(60., 60.), grid);
         for (x, y) in [(21.5, 21.5), (378.5, 21.5), (21.5, 278.5), (378.5, 278.5)] {
