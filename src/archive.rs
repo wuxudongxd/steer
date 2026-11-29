@@ -147,6 +147,11 @@ pub fn resume(args: &[String]) -> i32 {
             continue;
         }
         let Some(d) = run(&["get", addr, "--json"]).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { continue };
+        // Steer brings its sessions back (agy only through the PinGate shim):
+        // Revive's switch for the terminal keeps it from starting them again.
+        if d.pointer("/labels/revive.auto").and_then(Value::as_str) != Some("off") {
+            let _ = run(&["label", addr, "revive.auto=off"]);
+        }
         if !at_shell(&d) {
             continue; // the agent (or something else) is running there
         }
