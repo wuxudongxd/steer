@@ -8164,6 +8164,8 @@ export default class Fill extends View {
         let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
         gpui::TextSystem::new(platform.clone()).add_fonts(vec![
             std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
         ]).unwrap();
         let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
         cx.update(crate::mods::init);
