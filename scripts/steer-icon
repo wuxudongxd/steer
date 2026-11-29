@@ -1,0 +1,31 @@
+#!/bin/bash
+# Renders assets/icons/steer/steer-icon.svg (the source) into the files the
+# app and packages use, under their upstream names so the build and the
+# install scripts stay as they are: the macOS .icns, the Windows .ico, the
+# window icon PNG (src/setup.rs) and the plain SVG (Linux, Windows installer).
+# Needs Google Chrome (headless, to render the SVG) and Python with Pillow.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=assets/icons/steer/steer-icon.svg
+chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$src" "$work/icon.svg"
+printf '<html><body style="margin:0;background:transparent"><img src="icon.svg" width="1024" height="1024"></body></html>' >"$work/i.html"
+"$chrome" --headless=new --disable-gpu --hide-scrollbars --default-background-color=00000000 \
+  --force-device-scale-factor=1 --window-size=1024,1024 --screenshot="$work/icon-1024.png" "file://$work/i.html" 2>/dev/null
+python3 - "$work" <<'PY'
+import sys, os
+from PIL import Image
+w = sys.argv[1]
+im = Image.open(f"{w}/icon-1024.png").convert("RGBA")
+os.makedirs(f"{w}/Steer.iconset")
+for s in (16, 32, 128, 256, 512):
+    im.resize((s, s), Image.LANCZOS).save(f"{w}/Steer.iconset/icon_{s}x{s}.png")
+    im.resize((s * 2, s * 2), Image.LANCZOS).save(f"{w}/Steer.iconset/icon_{s}x{s}@2x.png")
+im.save("assets/icons/herdr-app.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+im.save("assets/icons/herdr-ui-icon-clean.png")
+PY
+iconutil -c icns "$work/Steer.iconset" -o assets/icons/Herdr.icns
+cp "$src" assets/icons/herdr-ui-icon-clean.svg
+echo "steer-icon: wrote Herdr.icns, herdr-app.ico, herdr-ui-icon-clean.png/.svg"

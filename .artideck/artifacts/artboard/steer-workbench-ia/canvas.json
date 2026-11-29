@@ -1,9 +1,9 @@
 {
   "version": 1,
   "title": "Steer 桌面端信息架构与视觉方案",
-  "activePage": "ia",
+  "activePage": "icon",
   "focus": {
-    "target": "herdr-collab"
+    "target": "icon-tone"
   },
   "pages": [
     {
@@ -13,6 +13,10 @@
     {
       "id": "look",
       "name": "视觉质感"
+    },
+    {
+      "id": "icon",
+      "name": "应用图标"
     }
   ],
   "boards": {
@@ -529,6 +533,180 @@
         "tab": "agents"
       },
       "interactive": true
+    },
+    "icon-helm": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 0,
+      "y": 473,
+      "w": 720,
+      "h": 440,
+      "title": "舵轮 · 珊瑚",
+      "props": {
+        "variant": "helm"
+      }
+    },
+    "icon-prompt": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 800,
+      "y": 473,
+      "w": 720,
+      "h": 440,
+      "title": "提示符转向",
+      "props": {
+        "variant": "prompt"
+      }
+    },
+    "icon-compass": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 1600,
+      "y": 473,
+      "w": 720,
+      "h": 440,
+      "title": "导航箭头",
+      "props": {
+        "variant": "compass"
+      }
+    },
+    "icon-stack": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 0,
+      "y": 1073,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端",
+      "props": {
+        "variant": "stack"
+      }
+    },
+    "icon-beams": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 800,
+      "y": 1073,
+      "w": 720,
+      "h": 440,
+      "title": "光束汇聚",
+      "props": {
+        "variant": "beams"
+      }
+    },
+    "icon-mono": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 1600,
+      "y": 1073,
+      "w": 720,
+      "h": 440,
+      "title": "几何 S",
+      "props": {
+        "variant": "mono"
+      }
+    },
+    "stack-graphite": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 0,
+      "y": 2096,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 石墨",
+      "props": {
+        "variant": "stack",
+        "tone": "graphite",
+        "caption": [
+          "石墨",
+          "深灰金属底，浅灰后卡片：和 Steer 窗口同一套近黑色，最稳"
+        ]
+      }
+    },
+    "stack-ocean": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 800,
+      "y": 2096,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 深海蓝",
+      "props": {
+        "variant": "stack",
+        "tone": "ocean",
+        "caption": [
+          "深海蓝",
+          "蓝色渐变：取自「运行中」的蓝，冷静、像工具"
+        ]
+      }
+    },
+    "stack-teal": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 1600,
+      "y": 2096,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 青绿",
+      "props": {
+        "variant": "stack",
+        "tone": "teal",
+        "caption": [
+          "青绿",
+          "青绿渐变，状态点换成琥珀：清爽，和终端绿呼应"
+        ]
+      }
+    },
+    "stack-violet": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 0,
+      "y": 2696,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 紫罗兰",
+      "props": {
+        "variant": "stack",
+        "tone": "violet",
+        "caption": [
+          "紫罗兰",
+          "蓝紫渐变：和多数开发工具拉开距离"
+        ]
+      }
+    },
+    "stack-amber": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 800,
+      "y": 2696,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 琥珀",
+      "props": {
+        "variant": "stack",
+        "tone": "amber",
+        "caption": [
+          "琥珀",
+          "橙黄渐变：暖，但比珊瑚红柔和"
+        ]
+      }
+    },
+    "stack-silver": {
+      "file": "pages/icon/icon.html",
+      "page": "icon",
+      "x": 1600,
+      "y": 2696,
+      "w": 720,
+      "h": 440,
+      "title": "叠放终端 · 银白",
+      "props": {
+        "variant": "stack",
+        "tone": "silver",
+        "caption": [
+          "银白",
+          "浅银底配深色卡片：浅色 Dock 里最干净"
+        ]
+      }
     }
   },
   "groups": {
@@ -630,6 +808,32 @@
         "settings-archive",
         "settings-agents-dark"
       ]
+    },
+    "icon": {
+      "title": "Steer 用哪个应用图标？",
+      "boards": [
+        "icon-helm",
+        "icon-prompt",
+        "icon-compass",
+        "icon-stack",
+        "icon-beams",
+        "icon-mono"
+      ],
+      "choose": true,
+      "recommend": "icon-helm"
+    },
+    "icon-tone": {
+      "title": "叠放终端用哪种底色？",
+      "boards": [
+        "stack-graphite",
+        "stack-ocean",
+        "stack-teal",
+        "stack-violet",
+        "stack-amber",
+        "stack-silver"
+      ],
+      "choose": true,
+      "recommend": "stack-graphite"
     }
   },
   "notes": {
@@ -760,6 +964,30 @@
       "y": 7717,
       "text": "多 Agent 协作：主 Agent 调度，人负责确认与纠偏",
       "description": "主 Agent 按协作规则用 hc 自行委派子 Agent（如 Antigravity 并行调用多个 Codex），子 Agent 自动出现在会话树中。人工操作集中在：回答待确认、点开子 Agent 纠偏或中断、按分支审阅改动、额度不足时交接。手动委派保留在「…」菜单。"
+    },
+    "round-icon": {
+      "kind": "title",
+      "page": "icon",
+      "x": 0,
+      "y": 0,
+      "text": "Steer · 应用图标",
+      "description": "六个方向，每张都给出 Dock 大小（深浅两种底）和 64 / 32 / 16 小尺寸。选一个点底部 Submit；想改细节直接在图上批注。"
+    },
+    "round-icon-tone": {
+      "kind": "title",
+      "page": "icon",
+      "x": 0,
+      "y": 1681,
+      "text": "Steer · 应用图标第 2 轮：底色",
+      "description": "图形定为「叠放终端」，换掉珊瑚红。六种底色，选一个点底部提交。"
+    },
+    "icon-applied": {
+      "kind": "sticky",
+      "page": "icon",
+      "x": 2440,
+      "y": 2096,
+      "w": 360,
+      "text": "已采用：叠放终端 · 银白（2026-11-29）。源文件 assets/icons/steer/steer-icon.svg，scripts/steer-icon 生成 .icns / .ico / PNG / SVG，已换进 Steer.app。"
     }
   }
 }

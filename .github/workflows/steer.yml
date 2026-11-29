@@ -1,11 +1,15 @@
-# Steer: build, test and package Steer.app on macOS.
+# Steer: test on Linux for every push, build Steer.app on macOS for releases.
 #
 # Separate from upstream's ci.yml (master) and release.yml (v* tags, Herdr's
 # signing keys, R2 and update manifest), which stay untouched so merging
-# upstream stays easy. This one runs on Steer's main branch and steer-v* tags,
-# needs no secrets, and never sets HERDR_APP_RELEASE (Herdr's updater,
-# telemetry and feedback stay off). A tag publishes the archive as a GitHub
-# Release with the repo's own GITHUB_TOKEN; the app is signed ad hoc.
+# upstream stays easy. Needs no secrets and never sets HERDR_APP_RELEASE
+# (Herdr's updater, telemetry and feedback stay off).
+#
+# Cost: in a private repo macOS minutes cost about 10x Linux ones ($0.062 vs
+# $0.006 a minute, against $12 of included compute a month on GitHub Free), so
+# pushes and PRs run the Linux tests only; the macOS build runs for a
+# steer-v* tag (which also publishes a GitHub Release with the repo's own
+# GITHUB_TOKEN) or by hand (Actions → steer → Run workflow, artifact only).
 name: steer
 
 on:
@@ -31,7 +35,61 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "1"
 
 jobs:
+  linux:
+    if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Restore build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: steer-v1-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
+          restore-keys: steer-v1-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      # The same packages upstream's ci.yml installs for its Linux tests.
+      - name: Linux build dependencies
+        timeout-minutes: 10
+        run: |
+          scripts/ci-apt \
+            pkg-config clang libclang-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev
+      - name: Install Bun
+        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
+      # The themes and tokens.js must match DESIGN.md.
+      - name: Check design tokens
+        run: ~/.bun/bin/bun scripts/steer-tokens.ts --check
+      - name: Tests
+        run: |
+          cargo test --locked -p herdr-app \
+            --config 'profile.dev.package."*".opt-level=0' \
+            -- --test-threads 4
+      - name: Check Steer's mods
+        run: |
+          cargo build --locked -p herdr-app --config 'profile.dev.package."*".opt-level=0'
+          for m in defaults/mods/steer-*; do
+            STEER_HOME="$RUNNER_TEMP/steer-home" target/debug/herdr-app check "$m"
+          done
+
   macos:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/steer-v')
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -56,33 +114,16 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: steer-v1-macos-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
-          restore-keys: steer-v1-macos-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
-      - name: Install Bun
-        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
-      # The themes and tokens.js must match DESIGN.md.
-      - name: Check design tokens
-        run: ~/.bun/bin/bun scripts/steer-tokens.ts --check
-      # herdr-app only: herdr-shell's own tests fail on macOS upstream too
-      # (upstream's ci.yml runs them on Linux only).
-      - name: Tests
-        run: |
-          only=()
-          for t in tests/*.rs; do
-            name=$(basename "$t" .rs)
-            [ "$name" = shot_pixels ] || only+=(--test "$name")
-          done
-          cargo test --locked -p herdr-app \
-            --config 'profile.dev.package."*".opt-level=0' \
-            "${only[@]}" --bins
-      - name: Check Steer's mods
-        run: |
-          cargo build --locked
-          for m in defaults/mods/steer-*; do
-            STEER_HOME="$RUNNER_TEMP/steer-home" target/debug/herdr-app check "$m"
-          done
+          key: steer-v1-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
+          restore-keys: steer-v1-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      # One release build serves both: the package, then checking the mods with it.
       - name: Package Steer.app
         run: scripts/package
+      - name: Check Steer's mods
+        run: |
+          for m in defaults/mods/steer-*; do
+            STEER_HOME="$RUNNER_TEMP/steer-home" target/release/herdr-app check "$m"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: steer-macos-aarch64
