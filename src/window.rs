@@ -776,6 +776,8 @@ impl AppWindow {
                             } else { (refresh, closed) = (true, true); }
                         }
                     }
+                    // Steer: each terminal's agent state, for `steer statusline` (no hc call per tick).
+                    if terminals { crate::steer::note_states(&event_lines.live()); }
                     // A stream that ended is subscribed to again, with a fresh snapshot.
                     if closed { sub = None; }
                     let machines = if ask_machines || terminals { core.call("machine.list", json!({})).ok() } else { None };

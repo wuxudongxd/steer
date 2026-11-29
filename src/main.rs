@@ -59,12 +59,14 @@ Usage:
   steer check <mod folder>         load a mod once and report what's wrong
   steer statusline <agent>         the status line Steer gives its sessions (JSON on stdin)
   steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
-  steer rules                      the collaboration rules a main session starts with
+  steer rules [--send <terminal>]  the collaboration rules a main session starts with; --send types them to that agent
   steer history <terminal>         the whole conversation of a session, as Markdown
   steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
   steer resume [--auto]            agents lost with their shell (reboot, core crash) start again on their own conversation
   steer --skill                    Agent Skill: driving the window, and where hc fits
-  steer --version                  The terminals run in herdr-core (`hc`), which keeps them alive when the
+  steer --version                  the version
+
+The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
@@ -98,6 +100,11 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Steer: `steer statusline <agent>` (the status line command of the sessions
+    // Steer starts), first: the CLIs run it every few seconds.
+    if args.get(1).map(String::as_str) == Some("statusline") {
+        return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
+    }
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
     #[cfg(windows)]
@@ -124,10 +131,6 @@ fn main() {
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
-    // Steer: `steer statusline <agent>` (the status line command of the sessions Steer starts).
-    if args.get(1).map(String::as_str) == Some("statusline") {
-        return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
-    }
     // `steer run <agent> ...`: start an agent with this session's status line and rules.
     if args.get(1).map(String::as_str) == Some("run") {
         std::process::exit(steer::run(&args[2..]));
@@ -142,7 +145,7 @@ fn main() {
         std::process::exit(archive::handoff(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("rules") {
-        return println!("{}", steer::rules(&steer::config()));
+        std::process::exit(steer::rules_cli(&args[2..]));
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));
@@ -199,6 +202,8 @@ fn main() {
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
     steer::install_shim();
+    // The agent states this app keeps for `steer statusline` are its own (run/status/app.pid).
+    steer::note_app_started();
     if let Ok(core) = &core {
         update::after_update(core.clone());
     }
@@ -234,6 +239,7 @@ fn main() {
                     }
                 }
                 mods::finish_shared();
+                steer::forget_states();
                 telemetry::quit();
                 let _ = update::apply();
                 async {}
