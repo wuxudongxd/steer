@@ -1,0 +1,111 @@
+# Steer: build, test and package Steer.app on macOS.
+#
+# Separate from upstream's ci.yml (master) and release.yml (v* tags, Herdr's
+# signing keys, R2 and update manifest), which stay untouched so merging
+# upstream stays easy. This one runs on Steer's main branch and steer-v* tags,
+# needs no secrets, and never sets HERDR_APP_RELEASE (Herdr's updater,
+# telemetry and feedback stay off). A tag publishes the archive as a GitHub
+# Release with the repo's own GITHUB_TOKEN; the app is signed ad hoc.
+name: steer
+
+on:
+  push:
+    branches: [main]
+    tags: ["steer-v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Restore build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: steer-v1-macos-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
+          restore-keys: steer-v1-macos-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Install Bun
+        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
+      # The themes and tokens.js must match DESIGN.md.
+      - name: Check design tokens
+        run: ~/.bun/bin/bun scripts/steer-tokens.ts --check
+      # herdr-app only: herdr-shell's own tests fail on macOS upstream too
+      # (upstream's ci.yml runs them on Linux only).
+      - name: Tests
+        run: |
+          only=()
+          for t in tests/*.rs; do
+            name=$(basename "$t" .rs)
+            [ "$name" = shot_pixels ] || only+=(--test "$name")
+          done
+          cargo test --locked -p herdr-app \
+            --config 'profile.dev.package."*".opt-level=0' \
+            "${only[@]}" --bins
+      - name: Check Steer's mods
+        run: |
+          cargo build --locked
+          for m in defaults/mods/steer-*; do
+            STEER_HOME="$RUNNER_TEMP/steer-home" target/debug/herdr-app check "$m"
+          done
+      - name: Package Steer.app
+        run: scripts/package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: steer-macos-aarch64
+          path: dist/steer-macos-aarch64.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/steer-v')
+    needs: macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: steer-macos-aarch64
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/steer-macos-aarch64.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --title "Steer ${TAG#steer-v}" \
+            --notes "Steer.app for Apple Silicon (ad hoc signed: right-click → Open the first time)."

@@ -16,6 +16,7 @@ herdr-shell 的 2 个失败与 Steer 无关：
 
 - `a_readonly_script_editor_remains_selectable`：在上游 fork 点 4c14b47 的原始代码上同样失败（render.rs:5796 断言），fork 之后 `crates/` 没有任何改动。
 - `websocket_sends_ordinary_and_custom_protocol_headers`：单独运行通过，只在整套并行运行时偶发失败。
+- 上游 `ci.yml` 也写明 herdr-shell 的测试在 macOS / Windows 上本就失败，只在 Linux 上运行。
 
 ## 2. 端到端流程（真实 CLI）
 
@@ -70,3 +71,12 @@ herdr-shell 的 2 个失败与 Steer 无关：
 - Claude Code 和 Codex 本机走 WorkBuddy，测试当天被限流（429）。Codex 交接这一跳只验证到「收到交接提示并开始工作」，没有拿到模型回复，后半程改用 Antigravity 验证。
 - 首次在新目录启动时，各 CLI 会问一次是否信任该目录，这是 CLI 自己的行为。
 - 会话名在命令行直接 `steer run` 时取 Agent 名；经启动卡片且填写了任务时取任务名。
+
+## 6. GitHub Actions
+
+`.github/workflows/steer.yml`（上游的 ci.yml / release.yml 不动）：
+
+- 触发：`main` 分支的 push / PR、`steer-v*` 标签、手动触发。
+- 在 macOS 15 上依次执行：令牌校验、herdr-app 测试、`steer check` 全部 steer-* mod、`scripts/package`，产物 `steer-macos-aarch64` 作为构建产物上传。
+- 打 `steer-v*` 标签时，用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。不需要额外密钥，不设 `HERDR_APP_RELEASE`。
+- 所用 action 的固定版本都与上游工作流一致。仓库目前还没有 GitHub 远程，尚未实际运行。
