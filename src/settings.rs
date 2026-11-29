@@ -730,12 +730,40 @@ pub fn load_person() -> Result<Person, String> {
     if !p.exists() {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
-    let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+    let mut text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+    if let Some(migrated) = migrate(&text) {
+        let _ = crate::persist::write_atomic(&p, &migrated);
+        text = migrated;
+    }
     let person: Person = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if !(ZOOM_MIN..=ZOOM_MAX).contains(&person.zoom) {
         return Err(format!("zoom {} is outside {ZOOM_MIN}..{ZOOM_MAX}", person.zoom));
     }
     Ok(person)
+}
+
+/// Steer's one-time settings.json fixes already done, by name (kept beside
+/// the person's keys; writes keep keys `Person` doesn't own).
+const MIGRATIONS: &str = "steer_migrations";
+
+/// settings.json's text after the fixes it hasn't had yet, or None when it
+/// needs none (or isn't an object: `load_person` reports that).
+/// `minimum_contrast_default`: builds before Steer's contrast floor wrote
+/// `"minimum_contrast": 1` on every save, so a 1 from then isn't a choice;
+/// dropped once, so the default applies. A 1 set later stays.
+fn migrate(text: &str) -> Option<String> {
+    let mut raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+    let done: Vec<String> = raw.get(MIGRATIONS).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if done.iter().any(|m| m == "minimum_contrast_default") {
+        return None;
+    }
+    if raw.get("minimum_contrast").and_then(serde_json::Value::as_f64) == Some(1.0) {
+        raw.remove("minimum_contrast");
+    }
+    let mut done = done;
+    done.push("minimum_contrast_default".into());
+    raw.insert(MIGRATIONS.into(), serde_json::json!(done));
+    serde_json::to_string_pretty(&raw).ok().map(|t| t + "\n")
 }
 
 /// The value of settings.json's own `telemetry`, read even when the file has
@@ -941,6 +969,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_old_builds_contrast_of_one_is_dropped_once_and_a_later_one_stays() {
+        let old = r#"{"zoom":1,"minimum_contrast":1,"font_size":14}"#;
+        let migrated = migrate(old).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&migrated).unwrap();
+        assert!(v.get("minimum_contrast").is_none());
+        assert_eq!(v["font_size"], 14);
+        assert_eq!(v[MIGRATIONS], serde_json::json!(["minimum_contrast_default"]));
+        let person: Person = serde_json::from_str(&migrated).unwrap();
+        assert_eq!(Settings::compose(&person, &crate::layout::Look::default(), true).minimum_contrast, MINIMUM_CONTRAST);
+        assert_eq!(migrate(&migrated), None, "once");
+        // Chosen after the fix: kept, also through a save.
+        let chosen = r#"{"minimum_contrast":1,"steer_migrations":["minimum_contrast_default"]}"#;
+        assert_eq!(migrate(chosen), None);
+        let person: Person = serde_json::from_str(chosen).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&person_text(&person, chosen).unwrap()).unwrap();
+        assert_eq!(saved["minimum_contrast"], 1.0);
+        assert_eq!(saved[MIGRATIONS], serde_json::json!(["minimum_contrast_default"]), "saves keep the record");
+        // Any other value was a choice.
+        let v: serde_json::Value = serde_json::from_str(&migrate(r#"{"minimum_contrast":1.6}"#).unwrap()).unwrap();
+        assert_eq!(v["minimum_contrast"], 1.6);
+        // An unset floor isn't written back by a save.
+        let saved: serde_json::Value = serde_json::from_str(&person_text(&Person::default(), "{}").unwrap()).unwrap();
+        assert!(saved.get("minimum_contrast").is_none());
+        assert_eq!(migrate("[]"), None);
+    }
 
     #[test]
     fn zoom_writes_preserve_mod_preferences_and_clear_unset_app_fields() {
