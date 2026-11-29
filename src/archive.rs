@@ -1576,7 +1576,7 @@ mod tests {
     #[test]
     fn segments_start_resume_end_and_note_native() {
         let app = temp("segs");
-        let o = Origin { shell: Some(10), shell_start: Some(99), terminal_created: Some(5) };
+        let o = Origin { shell: Some(10), shell_start: Some(99), terminal_created: Some(5), in_shell: Some(true) };
         start_segment_in(&app, "t1", "claude", "/w", Some("c1"), &o, 1000);
         start_segment_in(&app, "t1", "codex", "/w", None, &o, 2000);
         let s = read_segments(&app, "t1");
@@ -1594,7 +1594,7 @@ mod tests {
         assert_eq!(resume_native_in(&app, &app, "t1", "claude", 3000), None);
 
         end_segment_in(&app, "t1", 3000);
-        let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5) };
+        let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5), in_shell: Some(true) };
         resumed_segment_in(&app, "t1", "codex", "/w", &o2, 4000);
         let s = read_segments(&app, "t1");
         assert_eq!(s.len(), 2);
