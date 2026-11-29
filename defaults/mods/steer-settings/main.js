@@ -140,8 +140,12 @@ export default class Settings extends View {
       this.found[a.key] = { installed: Boolean(k?.installed), path, version: FOUND.get(a.key)?.version ?? null };
     }
     cx.notify();
-    for (const e of EDITORS) if ((await exec("test", ["-d", `/Applications/${e}.app`]).catch(() => null))?.code === 0) this.editors.push(e);
-    for (const s of SOURCES) this.sources[s.key] = (await exec("test", ["-e", `${home()}/${s.path}`]).catch(() => null))?.code === 0;
+    // Which editors and session sources exist: one process for all of them.
+    const paths = [...EDITORS.map((e) => `/Applications/${e}.app`), ...SOURCES.map((s) => `${home()}/${s.path}`)];
+    const r = await exec("sh", ["-c", 'for p; do [ -e "$p" ] && printf "%s\\n" "$p"; done; exit 0', "exists", ...paths]).catch(() => null);
+    const have = new Set((r?.stdout ?? "").split("\n").filter(Boolean));
+    for (const e of EDITORS) if (have.has(`/Applications/${e}.app`)) this.editors.push(e);
+    for (const s of SOURCES) this.sources[s.key] = have.has(`${home()}/${s.path}`);
     this.version = (await exec(`${appHome()}/bin/steer`, ["--version"]).catch(() => null))?.stdout?.trim() ?? "";
     await this.refreshRules();
     cx.notify();

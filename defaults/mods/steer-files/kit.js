@@ -416,7 +416,7 @@ export function refreshIfDue(view, page, cx) {
   if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || (!context.watch && now >= context.pollAt)) { view.refresh(cx); return; }
   // Not yet (a slow repo backs off): come back once, when it is due.
   const at = context.dirtyAt ? context.watchAt : !context.watch ? context.pollAt : 0;
-  if (at && !(context.wakeAt > now && context.wakeAt <= at)) {
+  if (at && Number.isFinite(at) && !(context.wakeAt > now && context.wakeAt <= at)) {
     context.wakeAt = at;
     cx.timer.after(Math.max(1, at - now + 1), (cx) => { if (view.context === context) refreshIfDue(view, page, cx); });
   }
