@@ -34,6 +34,8 @@ const SEND_MS: u64 = 15_000;
 const READ_MS: u64 = 10_000;
 /// A resume typed less than this ago is not typed again.
 const RESUME_GAP_MS: u64 = 120_000;
+/// Resume lines typed without the agent coming back before giving up.
+const RESUME_TRIES: u64 = 2;
 
 /// The agents a handoff may start.
 const AGENTS: &[&str] = &["claude", "codex", "agy", "droid", "devin"];
@@ -94,8 +96,11 @@ pub struct Ctx<'a> {
     pub core: &'a dyn Core,
     pub now: Box<dyn Fn() -> u64 + 'a>,
     pub sleep: Box<dyn Fn(u64) + 'a>,
-    /// Whether this process (pid, start time if known) still runs.
-    pub shell_alive: Box<dyn Fn(u32, Option<u64>) -> bool + 'a>,
+    /// Whether a process (pid, its recorded start time) still runs: None
+    /// when that can't be told (it runs, but its start time is unknown).
+    pub alive: Box<dyn Fn(u32, Option<u64>) -> Option<bool> + 'a>,
+    /// Whether an agent's CLI can be started (handoff checks before quitting).
+    pub installed: Box<dyn Fn(&str) -> bool + 'a>,
 }
 
 fn with_real_ctx<R>(f: impl FnOnce(&Ctx) -> R) -> R {
@@ -108,7 +113,8 @@ fn with_real_ctx<R>(f: impl FnOnce(&Ctx) -> R) -> R {
         core: &core,
         now: Box::new(now_ms),
         sleep: Box::new(|ms: u64| std::thread::sleep(Duration::from_millis(ms))),
-        shell_alive: Box::new(shell_alive),
+        alive: Box::new(process_alive),
+        installed: Box::new(|agent: &str| installed(&crate::steer::config(), &home(), agent)),
     };
     f(&cx)
 }
@@ -178,25 +184,48 @@ fn is_shell_name(name: &str) -> bool {
     SHELLS.contains(&base)
 }
 
-/// Whether the process still runs, and is the same one (same start time) when known.
-fn shell_alive(pid: u32, start: Option<u64>) -> bool {
+/// Whether a process still runs as the same one: Some(false) when no
+/// process has its pid, Some(same start time) when both start times are
+/// known, None otherwise (it runs, but may be a later process with its pid).
+fn process_alive(pid: u32, start: Option<u64>) -> Option<bool> {
     #[cfg(unix)]
     {
         if pid == 0 || pid > i32::MAX as u32 {
-            return false;
+            return Some(false);
         }
         // SAFETY: signal 0 only checks that the process exists.
         let exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        exists && match (start, proc_start(pid)) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
+        if !exists {
+            return Some(false);
         }
+        Some(start? == proc_start(pid)?)
     }
     #[cfg(not(unix))]
     {
         let _ = (pid, start);
-        false
+        None
+    }
+}
+
+/// Whether `agent`'s CLI is there to start: the configured path or the name
+/// on PATH, else what the person's login shell finds. Unknown counts as there.
+fn installed(cfg: &Value, home: &Path, agent: &str) -> bool {
+    if agent == "agy" {
+        return home.join(".local/bin/agy").is_file();
+    }
+    let program = cfg.pointer(&format!("/agents/{agent}/path")).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(agent);
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|d| d.join(program).is_file()) {
+        return true;
+    }
+    let sh = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    match run_with_timeout(Command::new(sh).args(["-lic", &format!("command -v {}", shell_word(program))]), HC_MS) {
+        Some((ok, out)) => ok && String::from_utf8_lossy(&out).lines().any(|l| l.trim() == program || l.trim().ends_with(&format!("/{program}"))),
+        None => true,
     }
 }
 
@@ -323,6 +352,9 @@ pub struct Origin {
     /// Whether that parent is a shell. Not one (a child agent `hc run` started
     /// directly): nothing is ever typed into its terminal.
     pub in_shell: Option<bool>,
+    /// This process, which becomes the agent (exec keeps the pid), and its start time.
+    pub agent_pid: Option<u32>,
+    pub agent_start: Option<u64>,
 }
 
 /// This process's origin in `terminal`.
@@ -343,6 +375,8 @@ pub fn origin(terminal: &str) -> Origin {
         shell_start: shell.and_then(proc_start),
         terminal_created,
         in_shell: shell.and_then(proc_name).map(|n| is_shell_name(&n)),
+        agent_pid: Some(std::process::id()),
+        agent_start: proc_start(std::process::id()),
     }
 }
 
@@ -353,20 +387,29 @@ fn apply_origin(seg: &mut Value, o: &Origin) {
         seg["terminal_created"] = json!(o.terminal_created);
     }
     seg["in_shell"] = json!(o.in_shell);
+    seg["agent_pid"] = json!(o.agent_pid);
+    seg["agent_start"] = json!(o.agent_start);
 }
 
-/// `steer run <agent>` (not `--resume`) where this agent's segment is still
-/// open and the process that ran it is gone, in the same terminal: core is
-/// re-running a lost program's command (a child agent after a core restart).
-/// It goes on with its conversation and sends nothing. An agent that was
-/// quit has its segment ended, so running it again by hand starts afresh.
+/// `steer run <agent>` (not `--resume`) started by core, not a shell, where
+/// this agent's segment, also started that way, is still open and the
+/// process that ran it is gone, in the same terminal: core is re-running a
+/// lost child's command (`hc run` without `--keep`, after a core restart). It
+/// goes on with its conversation and sends nothing. In a shell this never
+/// applies: what a person types runs as typed.
 pub fn rerun_after_loss(terminal: &str, agent: &str, origin: &Origin) -> bool {
-    rerun_after_loss_in(&crate::mods::app_dir(), terminal, agent, origin, &shell_alive)
+    rerun_after_loss_in(&crate::mods::app_dir(), terminal, agent, origin, &process_alive)
 }
 
-fn rerun_after_loss_in(app: &Path, terminal: &str, agent: &str, origin: &Origin, alive: &dyn Fn(u32, Option<u64>) -> bool) -> bool {
+fn rerun_after_loss_in(app: &Path, terminal: &str, agent: &str, origin: &Origin, alive: &dyn Fn(u32, Option<u64>) -> Option<bool>) -> bool {
+    if origin.in_shell != Some(false) {
+        return false;
+    }
     let segs = read_segments(app, terminal);
     let Some(last) = segs.last().filter(|s| is_open(s) && s.get("agent").and_then(Value::as_str) == Some(agent)) else { return false };
+    if last.get("in_shell").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
     let Some(shell) = last.get("shell").and_then(Value::as_u64) else { return false };
     if origin.shell.map(u64::from) == Some(shell) && origin.shell_start == last.get("shell_start").and_then(Value::as_u64) {
         return false; // the same parent again: not a re-run
@@ -377,7 +420,7 @@ fn rerun_after_loss_in(app: &Path, terminal: &str, agent: &str, origin: &Origin,
     {
         return false;
     }
-    !alive(shell as u32, last.get("shell_start").and_then(Value::as_u64))
+    alive(shell as u32, last.get("shell_start").and_then(Value::as_u64)) == Some(false)
 }
 
 /// Revive (a herdr mod) also brings agents back from the shell's rc file. In
@@ -415,7 +458,7 @@ pub fn resume_native(terminal: &str, agent: &str) -> Option<String> {
 fn resume_native_in(app: &Path, home: &Path, terminal: &str, agent: &str, now: u64) -> Option<String> {
     let segs = read_segments(app, terminal);
     let last = segs.last().filter(|s| s.get("agent").and_then(Value::as_str) == Some(agent))?;
-    let (id, _) = find_native(home, last, now)?;
+    let (id, _) = find_native(home, last, now, &claimed_natives(app))?;
     remember_native(app, terminal, last, &id, now);
     Some(id)
 }
@@ -431,6 +474,7 @@ fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin
         Some(last) if last.get("agent").and_then(Value::as_str) == Some(agent) => {
             apply_origin(last, origin);
             last["resumed"] = json!(now);
+            last["resume_tries"] = json!(0);
             last["ended"] = Value::Null;
             (true, true)
         }
@@ -450,6 +494,21 @@ fn end_segment_in(app: &Path, terminal: &str, now: u64) {
     with_segments(app, terminal, now, |segs| match segs.last_mut() {
         Some(last) if is_open(last) => {
             last["ended"] = json!(now);
+            (true, ())
+        }
+        _ => (false, ()),
+    });
+}
+
+/// Ends the last segment only if it is still the one that started at
+/// `started` and still open: someone may have started another meanwhile.
+fn end_segment_if(app: &Path, terminal: &str, started: Option<&Value>, now: u64, unresumable: bool) {
+    with_segments(app, terminal, now, |segs| match segs.last_mut() {
+        Some(last) if is_open(last) && last.get("started") == started => {
+            last["ended"] = json!(now);
+            if unresumable {
+                last["unresumable"] = json!(true);
+            }
             (true, ())
         }
         _ => (false, ()),
@@ -556,7 +615,7 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
     let live: Vec<&str> = ls.get("terminals")?.as_array()?.iter().filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
     let now = (cx.now)();
     if only.is_empty() {
-        end_gone(cx, now);
+        end_finished(cx, now);
     }
     let mut out = Vec::new();
     for addr in live {
@@ -571,65 +630,107 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
         if d.pointer("/labels/revive.auto").and_then(Value::as_str) != Some("off") {
             let _ = cx.core.run(&["label", addr, "revive.auto=off"], HC_MS);
         }
-        if !at_shell(&d) {
-            continue; // the agent (or something else) is running there
-        }
-        if last.get("in_shell").and_then(Value::as_bool) == Some(false) {
-            continue; // no shell of its own (a child agent): core re-runs it, nothing is typed
-        }
-        // Another terminal now has this address: the segment's terminal is gone.
-        if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), d.get("created_ms").and_then(Value::as_u64))
-            && was != is
-        {
-            end_segment_in(&cx.app, addr, now);
-            continue;
-        }
-        // Only sessions that noted their shell: without it a quit can't be told from a loss.
-        let Some(shell) = last.get("shell").and_then(Value::as_u64) else { continue };
-        if (cx.shell_alive)(shell as u32, last.get("shell_start").and_then(Value::as_u64)) {
-            end_segment_in(&cx.app, addr, now); // its shell is still there: the person quit the agent
-            continue;
-        }
-        let recent = |k: &str| last.get(k).and_then(Value::as_u64).is_some_and(|t| now.saturating_sub(t) < RESUME_GAP_MS);
-        if recent("resumed") || recent("resume_sent") {
-            continue; // tried a moment ago; don't loop
-        }
-        let Some(agent) = last.get("agent").and_then(Value::as_str) else { continue };
-        let cwd = last.get("cwd").and_then(Value::as_str).unwrap_or("");
-        // Noted before typing it: the next poll must not type it again.
-        let started = last.get("started").cloned();
-        let marked = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
-            Some(l) if is_open(l) && l.get("started") == started.as_ref() => {
-                l["resume_sent"] = json!(now);
-                (true, true)
-            }
-            _ => (false, false),
-        });
-        if marked && cx.ok(&["send", addr, &resume_line(&cx.shim, agent, cwd)], SEND_MS) {
-            out.push(json!({ "terminal": addr, "agent": agent }));
+        if let Some(r) = decide(cx, addr, last, &d, now) {
+            out.push(r);
         }
     }
     Some(out)
 }
 
-/// Segments still open for terminals core no longer has (finished or removed) end.
-fn end_gone(cx: &Ctx, now: u64) {
+/// The shells a resume line is typed into: POSIX ones and fish (`&&`, `'…'`).
+const TYPE_SHELLS: &[&str] = &["zsh", "bash", "sh", "dash", "ksh", "fish"];
+
+/// What the terminal's own program is (`hc get`: the foreground's name, else argv[0]).
+fn program_name(d: &Value) -> Option<String> {
+    let name = d.pointer("/foreground/name").and_then(Value::as_str)
+        .or_else(|| d.pointer("/argv/0").and_then(Value::as_str))?;
+    Some(name.trim().rsplit('/').next().unwrap_or(name).trim_start_matches('-').to_owned())
+}
+
+/// One terminal whose last segment is open: ended (the person quit the
+/// agent, or the terminal is another one now), left alone, or typed back.
+fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Value> {
+    let started = last.get("started");
+    let end = |unresumable: bool| end_segment_if(&cx.app, addr, started, now, unresumable);
+    // Started by core, not a shell (a child agent): core re-runs it or not; nothing is typed.
+    match last.get("in_shell").and_then(Value::as_bool) {
+        Some(false) => return None,
+        // Noted before Steer knew: a terminal whose program isn't a shell gets nothing typed.
+        None if d.pointer("/argv/0").and_then(Value::as_str).is_some_and(|a| !is_shell_name(a)) => return None,
+        _ => {}
+    }
+    // Another terminal now has this address: the segment's terminal is gone.
+    if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), d.get("created_ms").and_then(Value::as_u64))
+        && was != is
+    {
+        end(false);
+        return None;
+    }
+    // Only sessions that noted their shell: without it a quit can't be told from a loss.
+    let shell = last.get("shell").and_then(Value::as_u64)?;
+    let shell_alive = (cx.alive)(shell as u32, last.get("shell_start").and_then(Value::as_u64));
+    let agent_alive = last.get("agent_pid").and_then(Value::as_u64).and_then(|p| (cx.alive)(p as u32, last.get("agent_start").and_then(Value::as_u64)));
+    if !at_shell(d) {
+        // Something runs there: the agent (or an editor it opened), or what the
+        // person ran in the shell after quitting it (vim, ssh). The agent's own
+        // process gone and its shell still there tells the second.
+        if agent_alive == Some(false) && shell_alive == Some(true) {
+            end(false);
+        }
+        return None;
+    }
+    if agent_alive == Some(true) {
+        return None; // still there (suspended, say): neither quit nor lost
+    }
+    match shell_alive {
+        Some(true) => {
+            end(false); // its shell is still there: the person quit the agent
+            return None;
+        }
+        None => return None, // can't tell yet; the next poll looks again
+        Some(false) => {}
+    }
+    let recent = |k: &str| last.get(k).and_then(Value::as_u64).is_some_and(|t| now.saturating_sub(t) < RESUME_GAP_MS);
+    if recent("resumed") || recent("resume_sent") {
+        return None; // tried a moment ago; don't loop
+    }
+    let agent = last.get("agent").and_then(Value::as_str)?;
+    let cwd = last.get("cwd").and_then(Value::as_str).unwrap_or("");
+    // Typed twice without the agent coming back, or its folder is gone: give up.
+    if last.get("resume_tries").and_then(Value::as_u64).unwrap_or(0) >= RESUME_TRIES || (!cwd.is_empty() && !Path::new(cwd).is_dir()) {
+        end(true);
+        return None;
+    }
+    if program_name(d).is_some_and(|n| !TYPE_SHELLS.contains(&n.as_str())) {
+        return None; // a shell that reads the line differently (nu, elvish…)
+    }
+    // Noted before typing it: the next poll must not type it again.
+    let marked = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+        Some(l) if is_open(l) && l.get("started") == started => {
+            let tries = l.get("resume_tries").and_then(Value::as_u64).unwrap_or(0);
+            l["resume_sent"] = json!(now);
+            l["resume_tries"] = json!(tries + 1);
+            (true, true)
+        }
+        _ => (false, false),
+    });
+    (marked && cx.ok(&["send", addr, &resume_line(&cx.shim, agent, cwd)], SEND_MS)).then(|| json!({ "terminal": addr, "agent": agent }))
+}
+
+/// Segments still open for terminals core lists as finished end. A terminal
+/// missing from the list is left alone: core may not have restored it yet.
+fn end_finished(cx: &Ctx, now: u64) {
     let Some(all) = cx.json(&["ls", "--all", "--json"]) else { return };
     let Some(terms) = all.get("terminals").and_then(Value::as_array) else { return };
-    let kept: Vec<&str> = terms
-        .iter()
-        .filter(|t| t.get("state").and_then(Value::as_str) != Some("finished"))
-        .filter_map(|t| t.get("address").and_then(Value::as_str))
-        .collect();
-    let Ok(rd) = std::fs::read_dir(cx.app.join("sessions")) else { return };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        // Local terminals only (a machine's are `m_t2` here).
-        if name.contains('_') || kept.contains(&name.as_str()) {
+    let live: Vec<&str> = terms.iter().filter(|t| t.get("state").and_then(Value::as_str) != Some("finished")).filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
+    for t in terms {
+        let Some(addr) = t.get("address").and_then(Value::as_str) else { continue };
+        if addr.contains('/') || t.get("state").and_then(Value::as_str) != Some("finished") || live.contains(&addr) {
             continue;
         }
-        if read_segments(&cx.app, &name).last().is_some_and(is_open) {
-            end_segment_in(&cx.app, &name, now);
+        let segs = read_segments(&cx.app, addr);
+        if let Some(last) = segs.last().filter(|s| is_open(s)) {
+            end_segment_if(&cx.app, addr, last.get("started"), now, false);
         }
     }
 }
@@ -928,9 +1029,26 @@ fn stem(p: &Path) -> Option<String> {
     p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
 }
 
-/// The earliest file made inside the window.
-fn earliest_born(files: Vec<PathBuf>, (from, to): (u64, u64)) -> Option<PathBuf> {
-    files.into_iter().filter_map(|p| Some((born_ms(&p)?, p))).filter(|(t, _)| (from..=to).contains(t)).min_by_key(|(t, _)| *t).map(|(_, p)| p)
+/// The earliest file made inside the window whose id no other segment has.
+fn earliest_born(files: Vec<PathBuf>, (from, to): (u64, u64), claimed: &[String]) -> Option<PathBuf> {
+    files
+        .into_iter()
+        .filter(|p| stem(p).is_none_or(|s| !claimed.contains(&s)))
+        .filter_map(|p| Some((born_ms(&p)?, p)))
+        .filter(|(t, _)| (from..=to).contains(t))
+        .min_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
+}
+
+/// The conversations segments already have (every terminal's): a guess never takes one.
+fn claimed_natives(app: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(app.join("sessions")) else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("segments.json")).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .flat_map(|v| v.as_array().cloned().unwrap_or_default())
+        .filter_map(|seg| seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect()
 }
 
 fn sql_str(s: &str) -> String {
@@ -972,7 +1090,7 @@ fn devin_rows(hex: &[String]) -> Vec<String> {
 /// A segment's conversation in its CLI's own records: its id and where it is.
 /// The segment's `native` id when known; else the conversation in its folder
 /// made inside its window, earliest first.
-fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> {
+fn find_native(home: &Path, seg: &Value, now: u64, claimed: &[String]) -> Option<(String, PathBuf)> {
     let agent = seg.get("agent").and_then(Value::as_str)?;
     let cwd = seg.get("cwd").and_then(Value::as_str).unwrap_or("");
     let native = seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -998,6 +1116,8 @@ fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> 
                 .filter_map(|p| {
                     let meta = first_line_json(&p)?;
                     (meta.pointer("/payload/cwd").and_then(Value::as_str) == Some(cwd)).then_some(())?;
+                    let id = meta.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned).or_else(|| stem(&p))?;
+                    (!claimed.iter().any(|c| id.ends_with(c.as_str()))).then_some(())?;
                     let t = meta.pointer("/payload/timestamp").and_then(Value::as_str).and_then(iso_ms).or_else(|| born_ms(&p))?;
                     (from..=to).contains(&t).then_some((t, meta, p))
                 })
@@ -1014,7 +1134,7 @@ fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> 
             }
             let mut files = Vec::new();
             files_under(&dir, 0, "jsonl", &mut files);
-            let path = earliest_born(files, win)?;
+            let path = earliest_born(files, win, claimed)?;
             Some((stem(&path)?, path))
         }
         "devin" => {
@@ -1023,8 +1143,9 @@ fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> 
                 return Some((id.to_owned(), db));
             }
             let (from, to) = win;
+            let taken = if claimed.is_empty() { String::new() } else { format!(" and id not in ({})", claimed.iter().map(|c| sql_str(c)).collect::<Vec<_>>().join(", ")) };
             let sql = format!(
-                "select id from sessions where working_directory = {} and created_at * 1000 >= {from} and created_at * 1000 <= {to} order by created_at asc limit 1",
+                "select id from sessions where working_directory = {} and created_at * 1000 >= {from} and created_at * 1000 <= {to}{taken} order by created_at asc limit 1",
                 sql_str(cwd)
             );
             let id = sqlite(&db, &sql).into_iter().next().filter(|s| !s.trim().is_empty())?;
@@ -1037,7 +1158,7 @@ fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> 
             }
             let mut files = Vec::new();
             files_under(&dir, 0, "db", &mut files);
-            let path = earliest_born(files, win)?;
+            let path = earliest_born(files, win, claimed)?;
             Some((stem(&path)?, path))
         }
         _ => None,
@@ -1046,9 +1167,9 @@ fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> 
 
 /// The turns of one segment from its CLI's own record, where they came from,
 /// and the conversation's id; None if it can't be found.
-fn segment_turns(home: &Path, seg: &Value, now: u64) -> Option<(Vec<Turn>, String, String)> {
+fn segment_turns(home: &Path, seg: &Value, now: u64, claimed: &[String]) -> Option<(Vec<Turn>, String, String)> {
     let agent = seg.get("agent").and_then(Value::as_str)?;
-    let (id, path) = find_native(home, seg, now)?;
+    let (id, path) = find_native(home, seg, now, claimed)?;
     let read = || std::fs::read_to_string(&path).ok();
     let (turns, source) = match agent {
         "claude" => (claude_turns(&read()?), path.display().to_string()),
@@ -1123,7 +1244,7 @@ struct History {
 /// The whole conversation of a terminal, every segment, as Markdown.
 /// `terminal_text`: herdr's history of the terminal, added for what a
 /// segment's record doesn't hold (Antigravity's, a missing record).
-fn history_markdown(home: &Path, terminal: &str, segs: &[Value], terminal_text: Option<&str>, now: u64) -> History {
+fn history_markdown(home: &Path, terminal: &str, segs: &[Value], terminal_text: Option<&str>, now: u64, claimed: &[String]) -> History {
     let mut md = format!("# 会话历史 · {terminal}\n\n由 Steer 从各 CLI 的本地记录导出，按时间顺序。工具输出过长的部分已截断。\n");
     let mut turns_total = 0;
     let mut found = Vec::new();
@@ -1134,7 +1255,7 @@ fn history_markdown(home: &Path, terminal: &str, segs: &[Value], terminal_text: 
         let from = seg.get("started").and_then(Value::as_u64).map(hm).unwrap_or_default();
         let to = seg.get("ended").and_then(Value::as_u64).map(hm).unwrap_or_else(|| "现在".into());
         md.push_str(&format!("\n## 第 {} 段 · {name} · {from} – {to}\n\n", i + 1));
-        match segment_turns(home, seg, now) {
+        match segment_turns(home, seg, now, claimed) {
             Some((turns, source, id)) if !turns.is_empty() => {
                 if seg.get("native").and_then(Value::as_str).is_none_or(str::is_empty) {
                     found.push((seg.clone(), id));
@@ -1174,7 +1295,7 @@ fn terminal_text(cx: &Ctx, terminal: &str) -> Option<String> {
 
 /// The history of a terminal, with the conversations it found kept on their segments.
 fn write_history(cx: &Ctx, terminal: &str, segs: &[Value], now: u64) -> History {
-    let h = history_markdown(&cx.home, terminal, segs, terminal_text(cx, terminal).as_deref(), now);
+    let h = history_markdown(&cx.home, terminal, segs, terminal_text(cx, terminal).as_deref(), now, &claimed_natives(&cx.app));
     for (seg, id) in &h.found {
         remember_native(&cx.app, terminal, seg, id, now);
     }
@@ -1256,13 +1377,19 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
         eprintln!("steer handoff: unknown agent {to:?}: claude, codex, agy, droid or devin");
         return 2;
     }
-    if to == "agy" && !cx.home.join(".local/bin/agy").is_file() {
-        eprintln!("steer handoff: ~/.local/bin/agy is missing: Antigravity only runs through PinGate's script");
+    if !(cx.installed)(to) {
+        let why = if to == "agy" { ": Antigravity only runs through PinGate's script, ~/.local/bin/agy" } else { "" };
+        eprintln!("steer handoff: {to} is not installed{why}");
         return 1;
+    }
+    let segs = read_segments(&cx.app, terminal);
+    // A child agent's terminal has no shell to start the next one in.
+    if segs.last().and_then(|s| s.get("in_shell")).and_then(Value::as_bool) == Some(false) {
+        eprintln!("steer handoff: {terminal} runs a child agent without a shell; hand off its main session instead");
+        return 2;
     }
     let note = args.iter().position(|a| a == "--note").and_then(|i| args.get(i + 1)).map(String::as_str);
     let now = (cx.now)();
-    let segs = read_segments(&cx.app, terminal);
     let from = segs.last().and_then(|s| s.get("agent")).and_then(Value::as_str).map(agent_name).unwrap_or("上一个 Agent");
     let h = write_history(cx, terminal, &segs, now);
     let dir = private_dir(&cx.app, terminal);
@@ -1393,7 +1520,7 @@ mod tests {
 
     #[test]
     fn history_falls_back_to_the_terminal() {
-        let h = history_markdown(Path::new("/nonexistent-steer-home"), "t9", &[], Some("$ ls\nREADME.md"), NOW);
+        let h = history_markdown(Path::new("/nonexistent-steer-home"), "t9", &[], Some("$ ls\nREADME.md"), NOW, &[]);
         assert_eq!(h.turns, 0);
         assert!(h.md.contains("## 终端记录（herdr）") && h.md.contains("README.md"));
     }
@@ -1443,7 +1570,8 @@ mod tests {
             core,
             now: Box::new(|| NOW),
             sleep: Box::new(|_: u64| {}),
-            shell_alive: Box::new(move |_: u32, _: Option<u64>| alive),
+            alive: Box::new(move |_: u32, _: Option<u64>| Some(alive)),
+            installed: Box::new(|_: &str| true),
         }
     }
 
@@ -1485,7 +1613,7 @@ mod tests {
     }
 
     fn open_seg() -> Value {
-        json!({ "agent": "codex", "cwd": "/w x", "started": NOW - 600_000, "ended": null, "shell": 42, "shell_start": 7 })
+        json!({ "agent": "codex", "cwd": "/", "started": NOW - 600_000, "ended": null, "shell": 42, "shell_start": 7, "in_shell": true })
     }
 
     fn at_shell_off() -> Value {
@@ -1501,7 +1629,8 @@ mod tests {
 
         // Its shell is gone (core crash, reboot): typed back, in its folder, through the shim.
         let r = resume_case("t1", open_seg(), at_shell_off(), false, Value::Null, &["--auto"]);
-        assert_eq!(sends(&r.calls), ["cd '/w x' && '/app/bin/steer' run 'codex' --resume"]);
+        assert_eq!(sends(&r.calls), ["cd '/' && '/app/bin/steer' run 'codex' --resume"]);
+        assert_eq!(r.segs[0]["resume_tries"], json!(1));
         assert_eq!(r.segs[0]["resume_sent"], json!(NOW));
         assert!(r.segs[0]["ended"].is_null());
         assert_eq!(r.out.unwrap().len(), 1);
@@ -1555,10 +1684,10 @@ mod tests {
     }
 
     #[test]
-    fn resume_types_once_and_ends_gone_terminals() {
+    fn resume_types_once_and_leaves_unlisted_terminals() {
         let app = temp("resume-once");
         write_segs(&app, "t1", &json!([open_seg()]));
-        write_segs(&app, "t9", &json!([open_seg()])); // core no longer has t9
+        write_segs(&app, "t9", &json!([open_seg()])); // not listed (yet)
         let core = fake(|args, _| match args[0].as_str() {
             "ls" => ok_json(&json!({ "terminals": [{ "address": "t1", "state": "live" }] })),
             "get" => ok_json(&at_shell_off()),
@@ -1568,7 +1697,7 @@ mod tests {
         resume_in(&cx, &[]).unwrap();
         resume_in(&cx, &[]).unwrap();
         assert_eq!(sends(&core.calls.borrow()).len(), 1, "the second poll must not type it again");
-        assert_eq!(read_segments(&app, "t9")[0]["ended"], json!(NOW));
+        assert!(read_segments(&app, "t9")[0]["ended"].is_null(), "missing from the list is not finished");
         assert!(read_segments(&app, "t1")[0]["ended"].is_null());
         let _ = std::fs::remove_dir_all(&app);
     }
@@ -1576,7 +1705,7 @@ mod tests {
     #[test]
     fn segments_start_resume_end_and_note_native() {
         let app = temp("segs");
-        let o = Origin { shell: Some(10), shell_start: Some(99), terminal_created: Some(5), in_shell: Some(true) };
+        let o = Origin { shell: Some(10), shell_start: Some(99), terminal_created: Some(5), in_shell: Some(true), ..Default::default() };
         start_segment_in(&app, "t1", "claude", "/w", Some("c1"), &o, 1000);
         start_segment_in(&app, "t1", "codex", "/w", None, &o, 2000);
         let s = read_segments(&app, "t1");
@@ -1594,7 +1723,7 @@ mod tests {
         assert_eq!(resume_native_in(&app, &app, "t1", "claude", 3000), None);
 
         end_segment_in(&app, "t1", 3000);
-        let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5), in_shell: Some(true) };
+        let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5), in_shell: Some(true), ..Default::default() };
         resumed_segment_in(&app, "t1", "codex", "/w", &o2, 4000);
         let s = read_segments(&app, "t1");
         assert_eq!(s.len(), 2);
@@ -1636,8 +1765,11 @@ mod tests {
         write_segs(&app, "t1", &json!([{ "agent": "codex", "cwd": "/w", "started": started, "ended": started + 60_000, "native": null }]));
         assert_eq!(resume_native_in(&app, &home, "t1", "codex", NOW).as_deref(), Some("bbbb"));
         assert_eq!(read_segments(&app, "t1")[0]["native"], json!("bbbb"), "kept, never guessed again");
+        // Another terminal's segment in the same window doesn't take t1's conversation.
+        write_segs(&app, "t5", &json!([{ "agent": "codex", "cwd": "/w", "started": started + 1000, "ended": null, "native": null }]));
+        assert_eq!(resume_native_in(&app, &home, "t5", "codex", NOW).as_deref(), Some("cccc"));
         let seg = json!({ "agent": "codex", "cwd": "/w", "started": started, "native": "cccc" });
-        assert_eq!(find_native(&home, &seg, NOW), Some(("cccc".to_owned(), c)));
+        assert_eq!(find_native(&home, &seg, NOW, &[]), Some(("cccc".to_owned(), c)));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1701,7 +1833,7 @@ mod tests {
         let app = home.join("app");
         let proj = home.join(".claude/projects").join(folder_key("/w"));
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("s1.jsonl"), r#"{"type":"user","message":{"role":"user","content":"mail a.b@corp.example.com the report"}}"#).unwrap();
+        std::fs::write(proj.join("s1.jsonl"), r#"{"type":"user","message":{"role":"user","content":"mail a.b@corp.example.com the report; push git@github.com:org/repo.git, bump react@18.2.0 and @scope/pkg@1.2.3, add icon@2x.png"}}"#).unwrap();
         // The agy segment has no record here: herdr's terminal text is added, email and all.
         write_segs(&app, "t1", &json!([
             { "agent": "claude", "cwd": "/w", "started": NOW - 9000, "ended": NOW - 5000, "native": "s1" },
@@ -1717,8 +1849,15 @@ mod tests {
         assert!(files.len() >= 3, "{files:?}");
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap();
-            assert!(!text.contains('@'), "{}: {text}", f.display());
+            for email in ["a.b@corp.example.com", "me@mail.example.io", "x@y.io"] {
+                assert!(!text.contains(email), "{}: {text}", f.display());
+            }
             assert!(text.contains('…'), "{}", f.display());
+            if text.contains("the report") {
+                for keep in ["git@github.com:org/repo.git", "react@18.2.0", "@scope/pkg@1.2.3", "icon@2x.png"] {
+                    assert!(text.contains(keep), "{keep} in {}", f.display());
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1736,11 +1875,11 @@ mod tests {
     #[test]
     fn a_lost_child_rerun_by_core_resumes_but_a_quit_one_starts_afresh() {
         let app = temp("rerun");
-        let was = Origin { shell: Some(40), shell_start: Some(1), terminal_created: Some(5), in_shell: Some(false) };
-        let now = Origin { shell: Some(41), shell_start: Some(2), terminal_created: Some(5), in_shell: Some(false) };
+        let was = Origin { shell: Some(40), shell_start: Some(1), terminal_created: Some(5), in_shell: Some(false), ..Default::default() };
+        let now = Origin { shell: Some(41), shell_start: Some(2), terminal_created: Some(5), in_shell: Some(false), ..Default::default() };
         start_segment_in(&app, "t3", "codex", "/w", Some("x1"), &was, 1000);
-        let dead = |_: u32, _: Option<u64>| false;
-        let alive = |_: u32, _: Option<u64>| true;
+        let dead = |_: u32, _: Option<u64>| Some(false);
+        let alive = |_: u32, _: Option<u64>| Some(true);
         assert!(rerun_after_loss_in(&app, "t3", "codex", &now, &dead), "core re-ran the lost child's command");
         assert!(!rerun_after_loss_in(&app, "t3", "codex", &now, &alive), "the agent's parent still runs");
         assert!(!rerun_after_loss_in(&app, "t3", "droid", &now, &dead), "another agent starts afresh");
@@ -1750,6 +1889,12 @@ mod tests {
         end_segment_in(&app, "t3", 2000); // quit: run again by hand
         assert!(!rerun_after_loss_in(&app, "t3", "codex", &now, &dead));
         assert!(!rerun_after_loss_in(&app, "t9", "codex", &now, &dead), "nothing recorded");
+        // In a shell, what a person types runs as typed, even right after a crash.
+        let typed_was = Origin { in_shell: Some(true), ..was.clone() };
+        let typed_now = Origin { in_shell: Some(true), ..now.clone() };
+        start_segment_in(&app, "t4", "claude", "/w", Some("c1"), &typed_was, 1000);
+        assert!(!rerun_after_loss_in(&app, "t4", "claude", &typed_now, &dead), "steer run claude --task typed by hand");
+        assert!(!rerun_after_loss_in(&app, "t4", "claude", &now, &dead), "the old segment was a shell's");
         let _ = std::fs::remove_dir_all(&app);
 
         // resume never types into a terminal with no shell of its own.
@@ -1758,6 +1903,123 @@ mod tests {
         let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
         assert!(sends(&r.calls).is_empty() && r.segs[0]["ended"].is_null());
         assert!(is_shell_name("-zsh") && is_shell_name("/bin/bash\n") && !is_shell_name("herdr-core"));
+    }
+
+
+    #[test]
+    fn resume_gives_up_and_leaves_what_it_cannot_tell() {
+        // Typed twice without the agent coming back: ended, marked.
+        let mut s = open_seg();
+        s["resume_tries"] = json!(2);
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty());
+        assert_eq!((r.segs[0]["ended"].clone(), r.segs[0]["unresumable"].clone()), (json!(NOW), json!(true)));
+        // Its folder is gone.
+        let mut s = open_seg();
+        s["cwd"] = json!("/nonexistent-steer-folder");
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty() && r.segs[0]["unresumable"] == json!(true));
+        // A shell that reads `cd … && …` differently.
+        let r = resume_case("t1", open_seg(), json!({ "foreground": { "name": "nu" }, "labels": { "revive.auto": "off" } }), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty() && r.segs[0]["ended"].is_null());
+        // Noted before in_shell existed: typed only where the terminal runs a shell.
+        let mut s = open_seg();
+        s.as_object_mut().unwrap().remove("in_shell");
+        let child = json!({ "foreground": null, "argv": ["/a/bin/steer", "run", "codex"], "labels": { "revive.auto": "off" } });
+        assert!(sends(&resume_case("t1", s.clone(), child, false, Value::Null, &[]).calls).is_empty());
+        let shell = json!({ "foreground": null, "argv": ["/bin/zsh", "-lic"], "labels": { "revive.auto": "off" } });
+        assert_eq!(sends(&resume_case("t1", s, shell, false, Value::Null, &[]).calls).len(), 1);
+
+        // The shell runs but its start time can't be read: neither ended nor typed.
+        let app = temp("unknown");
+        write_segs(&app, "t1", &json!([open_seg()]));
+        let core = fake(|args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t1" }] })),
+            "get" => ok_json(&at_shell_off()),
+            _ => Some((true, Vec::new())),
+        });
+        let mut cx = ctx(&app, &app, &core, false, Value::Null);
+        cx.alive = Box::new(|_: u32, _: Option<u64>| None);
+        resume_in(&cx, &[]).unwrap();
+        assert!(sends(&core.calls.borrow()).is_empty() && read_segments(&app, "t1")[0]["ended"].is_null());
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn an_agent_quit_before_vim_is_not_brought_back() {
+        for agent_alive in [false, true] {
+            let app = temp("vim");
+            let mut s = open_seg();
+            s["agent_pid"] = json!(77);
+            s["agent_start"] = json!(8);
+            write_segs(&app, "t1", &json!([s]));
+            let core = fake(|args, _| match args[0].as_str() {
+                "ls" => ok_json(&json!({ "terminals": [{ "address": "t1" }] })),
+                "get" => ok_json(&json!({ "foreground": { "name": "vim" }, "labels": { "revive.auto": "off" } })),
+                _ => Some((true, Vec::new())),
+            });
+            let mut cx = ctx(&app, &app, &core, true, Value::Null);
+            cx.alive = Box::new(move |pid: u32, _: Option<u64>| Some(pid == 42 || agent_alive));
+            resume_in(&cx, &[]).unwrap();
+            let ended = !read_segments(&app, "t1")[0]["ended"].is_null();
+            // Agent gone, its shell running vim: quit. Agent alive (its editor in front): still there.
+            assert_eq!(ended, !agent_alive);
+            let _ = std::fs::remove_dir_all(&app);
+        }
+    }
+
+    #[test]
+    fn only_terminals_core_lists_as_finished_are_ended() {
+        for (all, ended) in [(json!([]), false), (json!([{ "address": "t1", "state": "live" }]), false), (json!([{ "address": "t9", "state": "finished" }]), true)] {
+            let app = temp("finished");
+            write_segs(&app, "t9", &json!([open_seg()]));
+            let core = fake(move |args, _| match args.get(1).map(String::as_str) {
+                Some("--all") => ok_json(&json!({ "terminals": all })),
+                _ => ok_json(&json!({ "terminals": [] })),
+            });
+            resume_in(&ctx(&app, &app, &core, false, Value::Null), &[]).unwrap();
+            assert_eq!(!read_segments(&app, "t9")[0]["ended"].is_null(), ended);
+            let _ = std::fs::remove_dir_all(&app);
+        }
+    }
+
+    #[test]
+    fn segments_survive_writers_at_the_same_time() {
+        let app = temp("threads");
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        start_segment_in(&app, "t1", &format!("a{w}-{i}"), "/w", None, &Origin::default(), 1000 + i);
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(read_segments(&app, "t1").len(), 80);
+        let leftovers = std::fs::read_dir(dir_of(&app, "t1")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn handoff_refuses_a_missing_cli_or_a_child_terminal() {
+        let app = temp("handoff-refuse");
+        let core = handoff_core(1);
+        let mut cx = ctx(&app, &app, &core, true, Value::Null);
+        cx.installed = Box::new(|a: &str| a != "devin");
+        assert_eq!(handoff_in(&cx, &["t1".into(), "devin".into()]), 1);
+        let mut s = open_seg();
+        s["in_shell"] = json!(false);
+        write_segs(&app, "t1", &json!([s]));
+        assert_eq!(handoff_in(&cx, &["t1".into(), "codex".into()]), 2);
+        assert!(core.calls.borrow().is_empty());
+        assert!(!installed(&Value::Null, &app, "agy"), "agy only through ~/.local/bin/agy");
+        assert!(!installed(&json!({ "agents": { "codex": { "path": "/nonexistent/codex" } } }), &app, "codex"));
+        let _ = std::fs::remove_dir_all(&app);
     }
 
     #[cfg(unix)]
@@ -1788,8 +2050,9 @@ mod tests {
         let me = std::process::id();
         let start = proc_start(me);
         assert!(start.is_some());
-        assert!(shell_alive(me, start) && shell_alive(me, None));
-        assert!(!shell_alive(me, start.map(|s| s + 1)));
-        assert!(!shell_alive(0, None));
+        assert_eq!(process_alive(me, start), Some(true));
+        assert_eq!(process_alive(me, None), None, "running, but which process can't be told");
+        assert_eq!(process_alive(me, start.map(|s| s + 1)), Some(false));
+        assert_eq!(process_alive(0, None), Some(false));
     }
 }

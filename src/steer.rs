@@ -149,10 +149,29 @@ fn without_email(v: &Value) -> Value {
 }
 
 /// Text with every email address replaced by "…": nothing Steer writes keeps one.
+/// What only looks like one stays: `git@github.com:org/repo` (an scp-style
+/// remote), `react@18.2.0` and `pkg@1.2.3-rc.1` (versions), `icon@2x.png`.
 pub fn scrub_emails(s: &str) -> String {
     static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+").unwrap());
-    re.replace_all(s, "…").into_owned()
+    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+))").unwrap());
+    re.replace_all(s, |c: &regex::Captures| {
+        let all = c.get(0).map_or("", |m| m.as_str());
+        let domain = c.get(1).map_or("", |m| m.as_str());
+        let tld = c.get(2).map_or("", |m| m.as_str());
+        let next = c.get(0).and_then(|m| s[m.end()..].chars().next());
+        let head = &domain[..domain.len().saturating_sub(tld.len() + 1)];
+        let labels: Vec<&str> = domain.split('.').collect();
+        let keep = tld.len() < 2
+            || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
+            // user@host:path and ssh://user@host/path: a remote, not a mailbox
+            || matches!(next, Some(':' | '/'))
+            // name@2x.png, name@1.5x.jpg
+            || (head.len() > 1 && head.ends_with('x') && head[..head.len() - 1].chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
+            // pkg@1.2.3-rc.1: a version
+            || (labels.len() >= 3 && labels[..2].iter().all(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit())));
+        if keep { all.to_owned() } else { "…".to_owned() }
+    })
+    .into_owned()
 }
 
 /// The agent status herdr-core reports for a terminal (working, blocked,
@@ -910,6 +929,9 @@ pub fn run(args: &[String]) -> i32 {
             resume = true;
         }
     }
+    if resume && task.is_some() {
+        eprintln!("steer run: going on with the earlier conversation; the task is not sent again");
+    }
     // Claude Code takes the session id it will use: the archive knows it from the start.
     let session = (agent == "claude" && !resume).then(new_uuid);
     // Going on with a conversation: the archive's, only if it was this agent's.
@@ -1323,6 +1345,11 @@ mod tests {
     fn emails_inside_text_are_scrubbed() {
         assert_eq!(scrub_emails("Signed in as a.b+c@mail.example.co (Pro)"), "Signed in as … (Pro)");
         assert_eq!(scrub_emails("Name <x@y.io>, path /a@b/c"), "Name <…>, path /a@b/c");
+        assert_eq!(scrub_emails("mail me@163.com or wu.x@corp.example.com."), "mail … or ….");
+        // What only looks like an address stays.
+        for keep in ["git@github.com:org/repo.git", "ssh://git@github.com/org/repo", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
+            assert_eq!(scrub_emails(keep), keep);
+        }
     }
 
     fn plain(s: &str) -> String {
