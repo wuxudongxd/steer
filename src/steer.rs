@@ -898,14 +898,20 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let cfg = config();
-    // Claude Code takes the session id it will use: the archive knows it from the start.
-    let session = (agent == "claude" && !resume).then(new_uuid);
     let terminal = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty());
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // The shell (or program) that runs this, which outlives the agent, and the terminal's identity.
+    let origin = terminal.as_deref().map(crate::archive::origin).unwrap_or_default();
     if let Some(t) = &terminal {
         // Steer, not Revive, brings this terminal's agents back.
         crate::archive::label_revive_off(t);
+        // Core re-running a lost child's command: go on with its conversation, send nothing.
+        if !resume && crate::archive::rerun_after_loss(t, agent, &origin) {
+            resume = true;
+        }
     }
+    // Claude Code takes the session id it will use: the archive knows it from the start.
+    let session = (agent == "claude" && !resume).then(new_uuid);
     // Going on with a conversation: the archive's, only if it was this agent's.
     let resume_id = if resume { terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)) } else { None };
     let resume_arg = resume.then_some(resume_id.as_deref());
@@ -916,10 +922,8 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Recorded once the start is known to be possible, with the shell that runs
-    // this (it outlives the agent) and the terminal's identity.
+    // Recorded once the start is known to be possible.
     if let Some(t) = &terminal {
-        let origin = crate::archive::origin(t);
         if resume {
             crate::archive::resumed_segment(t, agent, &cwd, &origin);
         } else {

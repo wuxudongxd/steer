@@ -152,6 +152,32 @@ fn proc_start(pid: u32) -> Option<u64> {
     (!s.is_empty()).then(|| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
 }
 
+/// A process's name (`zsh`), to tell a shell from a program that started Steer.
+#[cfg(target_os = "macos")]
+fn proc_name(pid: u32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer and its size match.
+    let n = unsafe { libc::proc_name(pid as libc::c_int, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn proc_name(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_name(pid: u32) -> Option<String> {
+    let o = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
+    Some(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn is_shell_name(name: &str) -> bool {
+    let name = name.trim();
+    let base = name.rsplit('/').next().unwrap_or(name).trim_start_matches('-');
+    SHELLS.contains(&base)
+}
+
 /// Whether the process still runs, and is the same one (same start time) when known.
 fn shell_alive(pid: u32, start: Option<u64>) -> bool {
     #[cfg(unix)]
@@ -182,7 +208,7 @@ fn lock(path: &Path, wait: bool) -> Option<Lock> {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    let f = private_options().create(true).truncate(false).write(true).open(path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -204,6 +230,42 @@ fn dir_of(app: &Path, terminal: &str) -> PathBuf {
     app.join("sessions").join(terminal.replace('/', "_"))
 }
 
+/// Archives hold whole conversations: only their owner reads them.
+fn private_options() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// A file only its owner reads (0600), also when it was there before.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private_options().create(true).truncate(true).write(true).open(path)?;
+    set_mode(path, 0o600);
+    f.write_all(text.as_bytes())
+}
+
+/// The terminal's archive folder, made (and kept) 0700 with `sessions/` itself.
+fn private_dir(app: &Path, terminal: &str) -> PathBuf {
+    let dir = dir_of(app, terminal);
+    let _ = std::fs::create_dir_all(&dir);
+    set_mode(&app.join("sessions"), 0o700);
+    set_mode(&dir, 0o700);
+    dir
+}
+
 fn is_open(seg: &Value) -> bool {
     seg.get("ended").is_none_or(Value::is_null)
 }
@@ -221,8 +283,7 @@ fn read_segments(app: &Path, terminal: &str) -> Vec<Value> {
 /// whether it changed them. A file that doesn't parse is kept aside
 /// (`segments.json.corrupt-<ms>`), never written over.
 fn with_segments<R>(app: &Path, terminal: &str, now: u64, f: impl FnOnce(&mut Vec<Value>) -> (bool, R)) -> R {
-    let dir = dir_of(app, terminal);
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = private_dir(app, terminal);
     let _guard = lock(&dir.join(".segments.lock"), true);
     let file = dir.join("segments.json");
     let mut writable = true;
@@ -244,7 +305,7 @@ fn with_segments<R>(app: &Path, terminal: &str, now: u64, f: impl FnOnce(&mut Ve
     if changed && writable {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let tmp = dir.join(format!(".segments.{}.{nanos}.tmp", std::process::id()));
-        if std::fs::write(&tmp, serde_json::to_string_pretty(&segs).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+        if write_private(&tmp, &serde_json::to_string_pretty(&segs).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &file).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -259,6 +320,9 @@ pub struct Origin {
     pub shell: Option<u32>,
     pub shell_start: Option<u64>,
     pub terminal_created: Option<u64>,
+    /// Whether that parent is a shell. Not one (a child agent `hc run` started
+    /// directly): nothing is ever typed into its terminal.
+    pub in_shell: Option<bool>,
 }
 
 /// This process's origin in `terminal`.
@@ -274,7 +338,12 @@ pub fn origin(terminal: &str) -> Origin {
         .filter(|(ok, _)| *ok)
         .and_then(|(_, o)| serde_json::from_slice::<Value>(&o).ok())
         .and_then(|d| d.get("created_ms").and_then(Value::as_u64));
-    Origin { shell, shell_start: shell.and_then(proc_start), terminal_created }
+    Origin {
+        shell,
+        shell_start: shell.and_then(proc_start),
+        terminal_created,
+        in_shell: shell.and_then(proc_name).map(|n| is_shell_name(&n)),
+    }
 }
 
 fn apply_origin(seg: &mut Value, o: &Origin) {
@@ -283,6 +352,32 @@ fn apply_origin(seg: &mut Value, o: &Origin) {
     if o.terminal_created.is_some() {
         seg["terminal_created"] = json!(o.terminal_created);
     }
+    seg["in_shell"] = json!(o.in_shell);
+}
+
+/// `steer run <agent>` (not `--resume`) where this agent's segment is still
+/// open and the process that ran it is gone, in the same terminal: core is
+/// re-running a lost program's command (a child agent after a core restart).
+/// It goes on with its conversation and sends nothing. An agent that was
+/// quit has its segment ended, so running it again by hand starts afresh.
+pub fn rerun_after_loss(terminal: &str, agent: &str, origin: &Origin) -> bool {
+    rerun_after_loss_in(&crate::mods::app_dir(), terminal, agent, origin, &shell_alive)
+}
+
+fn rerun_after_loss_in(app: &Path, terminal: &str, agent: &str, origin: &Origin, alive: &dyn Fn(u32, Option<u64>) -> bool) -> bool {
+    let segs = read_segments(app, terminal);
+    let Some(last) = segs.last().filter(|s| is_open(s) && s.get("agent").and_then(Value::as_str) == Some(agent)) else { return false };
+    let Some(shell) = last.get("shell").and_then(Value::as_u64) else { return false };
+    if origin.shell.map(u64::from) == Some(shell) && origin.shell_start == last.get("shell_start").and_then(Value::as_u64) {
+        return false; // the same parent again: not a re-run
+    }
+    // Another terminal with this address: its own fresh start.
+    if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), origin.terminal_created)
+        && was != is
+    {
+        return false;
+    }
+    !alive(shell as u32, last.get("shell_start").and_then(Value::as_u64))
 }
 
 /// Revive (a herdr mod) also brings agents back from the shell's rc file. In
@@ -478,6 +573,9 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
         }
         if !at_shell(&d) {
             continue; // the agent (or something else) is running there
+        }
+        if last.get("in_shell").and_then(Value::as_bool) == Some(false) {
+            continue; // no shell of its own (a child agent): core re-runs it, nothing is typed
         }
         // Another terminal now has this address: the segment's terminal is gone.
         if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), d.get("created_ms").and_then(Value::as_u64))
@@ -1094,13 +1192,13 @@ fn history_in(cx: &Ctx, args: &[String]) -> i32 {
         return 2;
     };
     let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(PathBuf::from)
-        .unwrap_or_else(|| dir_of(&cx.app, terminal).join("history.md"));
+        .unwrap_or_else(|| private_dir(&cx.app, terminal).join("history.md"));
     let segs = read_segments(&cx.app, terminal);
     let h = write_history(cx, terminal, &segs, (cx.now)());
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(e) = std::fs::write(&out, &h.md) {
+    if let Err(e) = write_private(&out, &h.md) {
         eprintln!("steer history: {e}");
         return 1;
     }
@@ -1167,16 +1265,15 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
     let segs = read_segments(&cx.app, terminal);
     let from = segs.last().and_then(|s| s.get("agent")).and_then(Value::as_str).map(agent_name).unwrap_or("上一个 Agent");
     let h = write_history(cx, terminal, &segs, now);
-    let dir = dir_of(&cx.app, terminal);
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = private_dir(&cx.app, terminal);
     let path = dir.join(format!("history-{now}.md"));
-    if let Err(e) = std::fs::write(&path, &h.md) {
+    if let Err(e) = write_private(&path, &h.md) {
         eprintln!("steer handoff: {e}");
         return 1;
     }
     let prompt = handoff_prompt(terminal, from, &path, h.turns, estimate_tokens(&h.md), note, &cx.cfg);
     let task = dir.join("handoff-task.md");
-    if let Err(e) = std::fs::write(&task, crate::steer::scrub_emails(&prompt)) {
+    if let Err(e) = write_private(&task, &crate::steer::scrub_emails(&prompt)) {
         eprintln!("steer handoff: {e}");
         return 1;
     }
@@ -1634,6 +1731,55 @@ mod tests {
         assert_eq!(iso_ms("2000-03-01T00:00:00Z"), Some(951_868_800_000));
         assert_eq!(sqlite_uri(Path::new("/a b/x?y#.db")), "file:/a%20b/x%3Fy%23.db?mode=ro");
         assert_eq!(resume_line("/s/steer", "codex", "/it's"), r#"cd '/it'\''s' && '/s/steer' run 'codex' --resume"#);
+    }
+
+    #[test]
+    fn a_lost_child_rerun_by_core_resumes_but_a_quit_one_starts_afresh() {
+        let app = temp("rerun");
+        let was = Origin { shell: Some(40), shell_start: Some(1), terminal_created: Some(5), in_shell: Some(false) };
+        let now = Origin { shell: Some(41), shell_start: Some(2), terminal_created: Some(5), in_shell: Some(false) };
+        start_segment_in(&app, "t3", "codex", "/w", Some("x1"), &was, 1000);
+        let dead = |_: u32, _: Option<u64>| false;
+        let alive = |_: u32, _: Option<u64>| true;
+        assert!(rerun_after_loss_in(&app, "t3", "codex", &now, &dead), "core re-ran the lost child's command");
+        assert!(!rerun_after_loss_in(&app, "t3", "codex", &now, &alive), "the agent's parent still runs");
+        assert!(!rerun_after_loss_in(&app, "t3", "droid", &now, &dead), "another agent starts afresh");
+        assert!(!rerun_after_loss_in(&app, "t3", "codex", &was, &dead), "the same parent again");
+        let other = Origin { terminal_created: Some(6), ..now.clone() };
+        assert!(!rerun_after_loss_in(&app, "t3", "codex", &other, &dead), "a new terminal with the old address");
+        end_segment_in(&app, "t3", 2000); // quit: run again by hand
+        assert!(!rerun_after_loss_in(&app, "t3", "codex", &now, &dead));
+        assert!(!rerun_after_loss_in(&app, "t9", "codex", &now, &dead), "nothing recorded");
+        let _ = std::fs::remove_dir_all(&app);
+
+        // resume never types into a terminal with no shell of its own.
+        let mut s = open_seg();
+        s["in_shell"] = json!(false);
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty() && r.segs[0]["ended"].is_null());
+        assert!(is_shell_name("-zsh") && is_shell_name("/bin/bash\n") && !is_shell_name("herdr-core"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp("private");
+        let app = home.join("app");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        start_segment_in(&app, "t1", "claude", "/w", Some("s1"), &Origin::default(), 1000);
+        assert_eq!(mode(&dir_of(&app, "t1").join("segments.json")), 0o600);
+        assert_eq!(mode(&dir_of(&app, "t1").join(".segments.lock")), 0o600);
+        assert_eq!((mode(&app.join("sessions")), mode(&dir_of(&app, "t1"))), (0o700, 0o700));
+        // An existing file or folder is made private when touched.
+        std::fs::set_permissions(dir_of(&app, "t1"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let core = handoff_core(1);
+        assert_eq!(handoff_in(&ctx(&app, &home, &core, true, Value::Null), &["t1".into(), "codex".into()]), 0);
+        assert_eq!(mode(&dir_of(&app, "t1")), 0o700);
+        for e in std::fs::read_dir(dir_of(&app, "t1")).unwrap().flatten() {
+            assert_eq!(mode(&e.path()), 0o600, "{}", e.path().display());
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]
