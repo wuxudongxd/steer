@@ -237,6 +237,7 @@ fn main() {
                     }
                 }
                 mods::finish_shared();
+                steer::forget_states();
                 telemetry::quit();
                 let _ = update::apply();
                 async {}

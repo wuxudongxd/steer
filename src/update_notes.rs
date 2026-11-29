@@ -192,6 +192,9 @@ fn fetch_media(notes: &[Note]) {
         if preview_media(url) { continue; }
         let file = media_path(url);
         if file.is_file() { continue; }
+        // Steer: nothing is fetched from Herdr's media server; a Steer build
+        // never sets HERDR_APP_RELEASE, so notes show without their pictures.
+        if option_env!("HERDR_APP_RELEASE").is_none() { continue; }
         // The same URL may be in both the startup and newly fetched feed.
         let temp = file.with_extension(format!("{:?}.new", std::thread::current().id()));
         let result = crate::spawn::command(crate::update::system("curl"))

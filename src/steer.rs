@@ -14,7 +14,7 @@
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn statusline(agent: &str) -> String {
     let mut input = String::new();
@@ -54,7 +54,6 @@ fn record(dir: &Path, terminal: &str, agent: &str, j: &Value, state: Option<&str
         "cwd": text(j, &["workspace", "current_dir"]).or_else(|| text(j, &["cwd"])),
     });
     let info = without_email(&info);
-    let _ = std::fs::create_dir_all(dir);
     let name = file_name(terminal);
     let path = dir.join(format!("{name}.json"));
     let old = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut v| {
@@ -64,16 +63,13 @@ fn record(dir: &Path, terminal: &str, agent: &str, j: &Value, state: Option<&str
         v
     });
     if old.as_ref() != Some(&info) {
+        status_dir(dir);
         let mut info = info;
         info["at"] = crate::archive::now_ms().into();
         write_atomic(&path, info.to_string().as_bytes());
     }
-    // What the CLI gave, for working out its fields; never its account email.
-    let raw = without_email(j).to_string();
-    let raw_path = dir.join(format!("{name}.raw.json"));
-    if std::fs::read_to_string(&raw_path).ok().as_deref() != Some(raw.as_str()) {
-        write_atomic(&raw_path, raw.as_bytes());
-    }
+    // The raw JSON the CLI gave (conversation titles, paths) is not kept.
+    let _ = std::fs::remove_file(dir.join(format!("{name}.raw.json")));
 }
 
 fn file_name(terminal: &str) -> String {
@@ -81,14 +77,51 @@ fn file_name(terminal: &str) -> String {
 }
 
 /// Writes through a temporary file of its own and a rename, so a reader (or
-/// another status line call at the same moment) never sees half a file.
+/// another status line call at the same moment) never sees half a file. Only
+/// the user can read it (0600).
 fn write_atomic(path: &Path, bytes: &[u8]) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = dir.join(format!(".{}.{}.{nanos}.tmp", name.to_string_lossy(), std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    if write_private(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// A file only the user can read (0600 on Unix), written whole.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open.mode(0o600);
+        let mut f = open.open(path)?;
+        // An older file keeps its mode through open: make it the user's alone.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return f.write_all(bytes);
+    }
+    #[cfg(not(unix))]
+    open.open(path)?.write_all(bytes)
+}
+
+/// A folder only the user can enter (0700 on Unix), with its parents.
+fn private_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// `$STEER_HOME/run/status`, and `run` itself, private to the user.
+fn status_dir(dir: &Path) {
+    if let Some(run) = dir.parent().filter(|r| r.ends_with("run")) {
+        private_dir(run);
+    }
+    private_dir(dir);
 }
 
 fn without_email(v: &Value) -> Value {
@@ -107,66 +140,59 @@ pub fn scrub_emails(s: &str) -> String {
     re.replace_all(s, "…").into_owned()
 }
 
-/// How long one answer from herdr-core stands for the status line, which the
-/// CLI asks for every second or so.
-const STATE_TTL: Duration = Duration::from_secs(2);
-
-/// The agent status herdr-core reports for a terminal (working, blocked, done,
-/// idle): `hc get <terminal> --json`, at most once per STATE_TTL (cached in
-/// run/status/<terminal>.state), and never waiting on the core over a second.
+/// The agent status herdr-core reports for a terminal (working, blocked,
+/// done, idle), as the app last saw it: run/status/<terminal>.state, which the
+/// app keeps from the core's events. A status line call starts nothing: with
+/// the app closed there is no file and no state shown.
 fn state_of(dir: &Path, terminal: &str) -> Option<String> {
-    let cache = dir.join(format!("{}.state", file_name(terminal)));
-    let fresh = std::fs::metadata(&cache).and_then(|m| m.modified()).ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < STATE_TTL);
-    if fresh && let Ok(s) = std::fs::read_to_string(&cache) {
-        return Some(s).filter(|s| !s.is_empty());
+    std::fs::read_to_string(dir.join(format!("{}.state", file_name(terminal)))).ok().filter(|s| !s.is_empty())
+}
+
+/// The terminals' states the app has written, so only changes touch the disk.
+static WRITTEN: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Called by the app whenever the core's events change its terminals
+/// (`EventLines::live()`): each terminal's agent state for `steer statusline`.
+pub fn note_states(live: &Value) {
+    if cfg!(test) {
+        return; // the app's own tests leave the real home alone
     }
-    let mut cmd = std::process::Command::new(crate::core_bin::path());
-    cmd.args(["get", terminal, "--json"]);
-    let state = output_within(cmd, Duration::from_secs(1))
-        .and_then(|out| serde_json::from_slice::<Value>(&out).ok())
-        .and_then(|v| status_in(&v, terminal));
-    let _ = std::fs::create_dir_all(dir);
-    write_atomic(&cache, state.as_deref().unwrap_or("").as_bytes());
-    state
+    if let Ok(mut written) = WRITTEN.lock() {
+        note_states_in(&crate::mods::app_dir().join("run/status"), &mut written, live);
+    }
 }
 
-/// The status word in `hc get --json` (the terminal itself) or `hc ls --json`
-/// (every terminal): `"status": "working"` or `"status": {"state": "working"}`.
-fn status_in(v: &Value, terminal: &str) -> Option<String> {
-    let t = match v.get("terminals").and_then(Value::as_array) {
-        Some(all) => all.iter().find(|t| t.get("address").and_then(Value::as_str) == Some(terminal))?,
-        None => v,
-    };
-    let status = t.get("status")?;
-    status.as_str().or_else(|| status.get("state").and_then(Value::as_str)).map(str::to_owned)
+/// When the app quits: no state stays behind that nobody keeps up to date.
+pub fn forget_states() {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(mut written) = WRITTEN.lock() {
+        note_states_in(&crate::mods::app_dir().join("run/status"), &mut written, &Value::Null);
+    }
 }
 
-/// A command's stdout, or None when it can't start or runs past `limit`
-/// (then it is killed).
-fn output_within(mut cmd: std::process::Command, limit: Duration) -> Option<Vec<u8>> {
-    use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+fn note_states_in(dir: &Path, written: &mut std::collections::BTreeMap<String, String>, live: &Value) {
+    let now: std::collections::BTreeMap<String, String> = live["terminals"].as_array().into_iter().flatten()
+        .filter_map(|t| {
+            let state = crate::hc::status_word(&t["status"]).as_str().unwrap_or("");
+            Some((t["address"].as_str()?.to_owned(), state.to_owned()))
+        })
+        .collect();
+    if now == *written {
+        return;
+    }
+    let file = |a: &str| dir.join(format!("{}.state", file_name(a)));
+    status_dir(dir);
+    for (a, s) in &now {
+        if written.get(a) != Some(s) {
+            write_atomic(&file(a), s.as_bytes());
         }
     }
-    reader.join().ok()
+    for a in written.keys().filter(|a| !now.contains_key(*a)) {
+        let _ = std::fs::remove_file(file(a));
+    }
+    *written = now;
 }
 
 const SEP: &str = "\x1b[90m │ \x1b[0m";
@@ -341,6 +367,24 @@ pub fn rules(cfg: &Value, me: Option<&str>) -> String {
     out.join("\n")
 }
 
+/// The few rules a child session works by: herdr's skill, the permission the
+/// collaboration settings give children, and whom to report to.
+pub fn child_rules(cfg: &Value, parent: Option<&str>) -> String {
+    let writable = cfg.pointer("/collab/default_permission").and_then(Value::as_str) == Some("write");
+    let mut out = vec![
+        "先运行 hc --skill 了解 herdr 的用法。".to_owned(),
+        if writable {
+            "你是子 Agent，可以改文件：只在交给你的目录（worktree）里改。".to_owned()
+        } else {
+            "你是只读子 Agent：只分析和汇报，不改文件。".to_owned()
+        },
+    ];
+    if let Some(p) = parent.filter(|p| !p.is_empty()) {
+        out.push(format!("完成或受阻时用 hc send {p} 向主 Agent 汇报（直接写 {p}，不用再查）。"));
+    }
+    out.join("\n")
+}
+
 /// How Steer starts one agent: the program and the flags that give this
 /// session (only this one) Steer's status line and rules.
 pub struct Launch {
@@ -348,39 +392,85 @@ pub struct Launch {
     pub args: Vec<String>,
 }
 
+/// Where a session starts: its own terminal (`me`), the terminal of the main
+/// session that started it (`parent`, for a child), and the user's home
+/// (where PinGate's `~/.local/bin/agy` is).
+pub struct Place<'a> {
+    pub me: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub user_home: &'a Path,
+}
+
 /// `steer run <agent> [--task TEXT] [--child] [-- extra args]`.
 /// `resume`: go on with an earlier conversation, by its id, or the folder's
 /// latest (`Some(None)`); nothing is sent to it. The session's terminal and
-/// the user's home come from the environment.
+/// the user's home come from the environment; a child's parent from
+/// herdr-core, asked once.
 #[allow(clippy::too_many_arguments)]
 pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &Path, session: Option<&str>, resume: Option<Option<&str>>) -> Result<Launch, String> {
     let me = me();
+    let parent = if child { me.as_deref().and_then(parent_of) } else { None };
     let user_home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-    launch_in(agent, task, child, extra, cfg, home, session, resume, me.as_deref(), &user_home)
+    let place = Place { me: me.as_deref(), parent: parent.as_deref(), user_home: &user_home };
+    launch_in(agent, task, child, extra, cfg, home, session, resume, &place)
 }
 
-/// `launch` with the terminal (`me`) and the user's home (`user_home`, where
-/// PinGate's `~/.local/bin/agy` is) given.
+/// The terminal that started this one (`hc get <terminal> --json`'s `parent`),
+/// waiting on the core at most a second.
+fn parent_of(terminal: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new(crate::core_bin::path());
+    cmd.args(["get", terminal, "--json"]);
+    let v: Value = serde_json::from_slice(&output_within(cmd, std::time::Duration::from_secs(1))?).ok()?;
+    v.get("parent").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)
+}
+
+/// A command's stdout, or None when it can't start or runs past `limit`
+/// (then it is killed).
+fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()
+}
+
+/// `launch` with the place given.
 #[allow(clippy::too_many_arguments)]
-fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &Path, session: Option<&str>, resume: Option<Option<&str>>, me: Option<&str>, user_home: &Path) -> Result<Launch, String> {
+fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &Path, session: Option<&str>, resume: Option<Option<&str>>, at: &Place) -> Result<Launch, String> {
     let a = cfg.get("agents").and_then(|v| v.get(agent)).cloned().unwrap_or(Value::Null);
     let model = a.get("model").and_then(Value::as_str).filter(|s| !s.is_empty());
     let effort = a.get("effort").and_then(Value::as_str).filter(|s| !s.is_empty());
     let status = format!("{} statusline {agent}", shell_quote(&shim()));
-    // A main session always gets the rules. A resumed conversation has its
-    // messages already: only a per-run system prompt (Claude Code, droid) is
-    // given again; nothing is sent.
+    let pinned = at.user_home.join(".local/bin/agy");
+    // Every session gets its rules: a main session the collaboration rules, a
+    // child the few it works by. A resumed conversation has its messages
+    // already: only a per-run system prompt (Claude Code, droid) is given
+    // again; nothing is sent.
     let new = resume.is_none();
-    let rules = (!child).then(|| rules(cfg, me));
+    let rules = if child { child_rules(cfg, at.parent) } else { rules(cfg, at.me) };
     let task = if new { task } else { None };
-    // Rules travel in the system prompt where a CLI takes one; else as the first
-    // message, ahead of the task or on their own.
-    let first_message = match (&rules, task) {
-        _ if !new => None,
-        (Some(r), Some(t)) => Some(format!("{r}\n\n---\n\n{t}")),
-        (Some(r), None) => Some(r.clone()),
-        (None, t) => t.map(str::to_owned),
-    };
+    // Rules travel in the system prompt where a CLI takes one; else as the
+    // first message, ahead of the task or on their own.
+    let first_message = new.then(|| match task {
+        Some(t) => format!("{rules}\n\n---\n\n{t}"),
+        None => rules.clone(),
+    });
     let user_args = match a.get("args").and_then(Value::as_str) {
         Some(s) => shlex::split(s).ok_or_else(|| format!("agents.{agent}.args: unbalanced quotes in {s:?}"))?,
         None => Vec::new(),
@@ -390,9 +480,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         "claude" => {
             args.push("--settings".into());
             args.push(serde_json::json!({ "statusLine": { "type": "command", "command": status, "padding": 0 } }).to_string());
-            if let Some(r) = &rules {
-                args.extend(["--append-system-prompt".into(), r.clone()]);
-            }
+            args.extend(["--append-system-prompt".into(), rules.clone()]);
             match resume {
                 Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
                 Some(None) => args.push("--continue".into()),
@@ -406,14 +494,20 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
             program_of(&a, "claude")
         }
         "droid" => {
-            let file = home.join("run/droid-statusline.json");
-            let _ = std::fs::create_dir_all(home.join("run"));
-            let text = serde_json::json!({ "statusLine": { "command": status, "padding": 0 } }).to_string();
-            std::fs::write(&file, text).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-            args.extend(["--settings".into(), file.to_string_lossy().into_owned()]);
-            if let Some(r) = &rules {
-                args.extend(["--append-system-prompt".into(), r.clone()]);
+            // droid takes no model or effort flags: they go in the settings
+            // file it merges for this run only, as its session defaults.
+            let mut settings = serde_json::json!({ "statusLine": { "command": status, "padding": 0 } });
+            let mut defaults = serde_json::Map::new();
+            if let Some(m) = model { defaults.insert("model".into(), m.into()); }
+            if let Some(e) = effort { defaults.insert("reasoningEffort".into(), e.into()); }
+            if !defaults.is_empty() {
+                settings["sessionDefaultSettings"] = defaults.into();
             }
+            let file = home.join("run/droid-statusline.json");
+            private_dir(&home.join("run"));
+            write_private(&file, settings.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            args.extend(["--settings".into(), file.to_string_lossy().into_owned()]);
+            args.extend(["--append-system-prompt".into(), rules.clone()]);
             match resume {
                 Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
                 Some(None) => args.extend(["--resume".into(), "--last".into()]),
@@ -426,7 +520,6 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         }
         "agy" | "antigravity" => {
             // Always PinGate's script: the agy on PATH goes to Google directly.
-            let pinned = user_home.join(".local/bin/agy");
             if !pinned.is_file() {
                 return Err(format!("{} is missing: Antigravity only runs through PinGate's script", pinned.display()));
             }
@@ -439,12 +532,8 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
             match resume {
                 Some(Some(id)) => args.extend(["--conversation".into(), id.into()]),
                 Some(None) => args.push("--continue".into()),
-                // A message that starts with "-" goes in the flag itself, so it isn't read as one.
-                None => match first_message {
-                    Some(m) if m.starts_with('-') => args.push(format!("--prompt-interactive={m}")),
-                    Some(m) => args.extend(["--prompt-interactive".into(), m]),
-                    None => {}
-                },
+                // The rules come first, so the message never starts with "-".
+                None => args.extend(["--prompt-interactive".into(), first_message.unwrap_or_default()]),
             }
             pinned.to_string_lossy().into_owned()
         }
@@ -455,9 +544,10 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
                 None => {}
             }
             args.extend(["-c".into(), "tui.status_line=[\"run-state\",\"model-with-reasoning\",\"context-used\",\"five-hour-limit\",\"weekly-limit\"]".into()]);
-            // Codex's developer instructions, for this session only.
-            if new && let Some(r) = &rules {
-                args.extend(["-c".into(), format!("developer_instructions={}", toml_string(r))]);
+            // Codex's developer instructions, for this session only; a resumed
+            // conversation has them already.
+            if new {
+                args.extend(["-c".into(), format!("developer_instructions={}", toml_string(&rules))]);
             }
             if let Some(m) = model { args.extend(["-m".into(), m.into()]); }
             if let Some(e) = effort { args.extend(["-c".into(), format!("model_reasoning_effort={}", toml_string(e))]); }
@@ -472,6 +562,9 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
                 Some(None) => args.push("--continue".into()),
                 None => {}
             }
+            // Devin has a model flag but no effort one. On a resume the model
+            // flag would switch the conversation's own model: only new ones.
+            if new && let Some(m) = model { args.extend(["--model".into(), m.into()]); }
             args.extend(user_args);
             args.extend(extra.iter().cloned());
             positional(&mut args, first_message.as_deref());
@@ -479,7 +572,28 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         }
         other => return Err(format!("unknown agent {other:?}: claude, codex, agy, droid or devin")),
     };
+    refuse_unpinned_agy(&program, &pinned)?;
     Ok(Launch { program, args })
+}
+
+/// Antigravity only through PinGate's script: a program (an `agents.<x>.path`,
+/// or a name on PATH) that is, or links to, another agy or Antigravity binary
+/// is refused, whatever agent it was set for.
+fn refuse_unpinned_agy(program: &str, pinned: &Path) -> Result<(), String> {
+    let given = Path::new(program);
+    let found = if given.components().count() > 1 {
+        Some(given.to_path_buf())
+    } else {
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(program)).find(|f| f.is_file()))
+    };
+    let real = found.as_deref().and_then(|f| f.canonicalize().ok());
+    let pinned_real = pinned.canonicalize().unwrap_or_else(|_| pinned.to_path_buf());
+    let is_agy = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).is_some_and(|n| n == "agy" || n.contains("antigravity"));
+    let looks = is_agy(given) || found.as_deref().is_some_and(is_agy) || real.as_deref().is_some_and(is_agy);
+    if looks && real.as_deref() != Some(pinned_real.as_path()) {
+        return Err(format!("{program} is Antigravity but not PinGate's script {}: refused", pinned.display()));
+    }
+    Ok(())
 }
 
 /// A random (v4) UUID, from the system's random source.
@@ -652,20 +766,20 @@ mod tests {
         let null = Value::Null;
 
         // Antigravity only through PinGate's script in the user's home.
-        let missing = launch_in("agy", Some("看看"), false, &[], &null, &home, None, None, None, &user).err().unwrap();
+        let missing = launch_in("agy", Some("看看"), false, &[], &null, &home, None, None, &Place { me: None, parent: None, user_home: &user }).err().unwrap();
         assert!(missing.contains(".local/bin/agy"), "{missing}");
         std::fs::create_dir_all(user.join(".local/bin")).unwrap();
         std::fs::write(user.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
-        let a = launch_in("agy", Some("看看"), false, &[], &null, &home, None, None, None, &user).unwrap();
+        let a = launch_in("agy", Some("看看"), false, &[], &null, &home, None, None, &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert_eq!(a.program, user.join(".local/bin/agy").to_string_lossy());
         let i = a.args.iter().position(|x| x == "--prompt-interactive").unwrap();
         assert!(a.args[i + 1].starts_with("先运行 hc --skill") && a.args[i + 1].ends_with("看看"));
         assert!(a.args.iter().any(|x| x.contains("statusline agy")));
-        let r = launch_in("agy", Some("看看"), false, &[], &null, &home, None, Some(Some("c1")), None, &user).unwrap();
+        let r = launch_in("agy", Some("看看"), false, &[], &null, &home, None, Some(Some("c1")), &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert!(has(&r.args, ["--conversation", "c1"]) && !r.args.iter().any(|x| x.starts_with("--prompt-interactive")));
 
         // droid: its status line settings in a file of Steer's home.
-        let d = launch_in("droid", Some("修"), false, &[], &null, &home, None, None, Some("t2"), &user).unwrap();
+        let d = launch_in("droid", Some("修"), false, &[], &null, &home, None, None, &Place { me: Some("t2"), parent: None, user_home: &user }).unwrap();
         let file = home.join("run/droid-statusline.json");
         assert!(std::fs::read_to_string(&file).unwrap().contains("statusline droid"));
         let f = file.to_string_lossy().into_owned();
@@ -673,22 +787,22 @@ mod tests {
         let i = d.args.iter().position(|x| x == "--append-system-prompt").unwrap();
         assert!(d.args[i + 1].contains("hc send t2"));
         assert_eq!(&d.args[d.args.len() - 2..], ["--", "修"]);
-        let last = launch_in("droid", None, false, &[], &null, &home, None, Some(None), None, &user).unwrap();
+        let last = launch_in("droid", None, false, &[], &null, &home, None, Some(None), &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert!(has(&last.args, ["--resume", "--last"]));
 
         // The user's own path and arguments, split like a shell does.
         let cfg = json!({"agents": {"droid": {"path": "/opt/droid", "args": "--model 'a b' --x=\"c d\" plain"}}});
-        let o = launch_in("droid", None, true, &[], &cfg, &home, None, None, None, &user).unwrap();
+        let o = launch_in("droid", None, true, &[], &cfg, &home, None, None, &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert_eq!(o.program, "/opt/droid");
         assert!(has(&o.args, ["--model", "a b"]) && has(&o.args, ["--x=c d", "plain"]), "{:?}", o.args);
         let bad = json!({"agents": {"droid": {"args": "'oops"}}});
-        assert!(launch_in("droid", None, true, &[], &bad, &home, None, None, None, &user).is_err());
+        assert!(launch_in("droid", None, true, &[], &bad, &home, None, None, &Place { me: None, parent: None, user_home: &user }).is_err());
 
         // Claude Code: its own session id on a new session, none on resume.
         let id = "00000000-0000-4000-8000-000000000000";
-        let n = launch_in("claude", Some("t"), false, &[], &null, &home, Some(id), None, None, &user).unwrap();
+        let n = launch_in("claude", Some("t"), false, &[], &null, &home, Some(id), None, &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert!(has(&n.args, ["--session-id", id]));
-        let c = launch_in("claude", Some("t"), false, &[], &null, &home, Some(id), Some(None), None, &user).unwrap();
+        let c = launch_in("claude", Some("t"), false, &[], &null, &home, Some(id), Some(None), &Place { me: None, parent: None, user_home: &user }).unwrap();
         assert!(c.args.iter().any(|x| x == "--continue") && !c.args.iter().any(|x| x == "--session-id" || x == "t"));
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -699,12 +813,17 @@ mod tests {
         let user = home.join("user");
         std::fs::create_dir_all(user.join(".local/bin")).unwrap();
         std::fs::write(user.join(".local/bin/agy"), "").unwrap();
-        for agent in ["claude", "droid", "codex", "devin"] {
-            let l = launch_in(agent, Some("-v 修"), true, &[], &Value::Null, &home, None, None, None, &user).unwrap();
+        for agent in ["claude", "droid", "codex"] {
+            let l = launch_in(agent, Some("-v 修"), true, &[], &Value::Null, &home, None, None, &Place { me: None, parent: None, user_home: &user }).unwrap();
             assert_eq!(&l.args[l.args.len() - 2..], ["--", "-v 修"], "{agent}");
         }
-        let a = launch_in("agy", Some("-v 修"), true, &[], &Value::Null, &home, None, None, None, &user).unwrap();
-        assert!(a.args.iter().any(|x| x == "--prompt-interactive=-v 修"), "{:?}", a.args);
+        // Devin and agy take it after the rules, in one message that starts with them.
+        let v = launch_in("devin", Some("-v 修"), true, &[], &Value::Null, &home, None, None, &Place { me: None, parent: None, user_home: &user }).unwrap();
+        assert_eq!(v.args[v.args.len() - 2], "--");
+        assert!(v.args.last().unwrap().starts_with("先运行") && v.args.last().unwrap().ends_with("---\n\n-v 修"));
+        let a = launch_in("agy", Some("-v 修"), true, &[], &Value::Null, &home, None, None, &Place { me: None, parent: None, user_home: &user }).unwrap();
+        let i = a.args.iter().position(|x| x == "--prompt-interactive").unwrap();
+        assert!(a.args[i + 1].starts_with("先运行") && a.args[i + 1].ends_with("-v 修"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -717,77 +836,76 @@ mod tests {
         let null = Value::Null;
         let r = rules(&null, Some("t9"));
 
-        let x = launch_in("codex", None, false, &[], &null, &home, None, None, Some("t9"), &user).unwrap();
+        let x = launch_in("codex", None, false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         let dev = x.args.iter().find(|a| a.starts_with("developer_instructions=")).expect("codex gets developer instructions");
         assert_eq!(dev, &format!("developer_instructions={}", serde_json::to_string(&r).unwrap()));
         assert!(!dev.contains('\n') && dev.contains("hc send t9"));
         assert!(!x.args.iter().any(|a| a == "--"));
-        let xr = launch_in("codex", None, false, &[], &null, &home, None, Some(None), Some("t9"), &user).unwrap();
+        let xr = launch_in("codex", None, false, &[], &null, &home, None, Some(None), &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert!(!xr.args.iter().any(|a| a.starts_with("developer_instructions=")));
 
-        let a = launch_in("agy", None, false, &[], &null, &home, None, None, Some("t9"), &user).unwrap();
+        let a = launch_in("agy", None, false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert!(has(&a.args, ["--prompt-interactive", r.as_str()]));
 
-        let v = launch_in("devin", None, false, &[], &null, &home, None, None, Some("t9"), &user).unwrap();
+        let v = launch_in("devin", None, false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert_eq!(&v.args[v.args.len() - 2..], ["--", r.as_str()]);
-        let vr = launch_in("devin", None, false, &[], &null, &home, None, Some(None), Some("t9"), &user).unwrap();
+        let vr = launch_in("devin", None, false, &[], &null, &home, None, Some(None), &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert!(!vr.args.iter().any(|a| a == "--" || a == &r));
 
-        // A child gets no rules, and with no task, nothing.
-        let c = launch_in("devin", None, true, &[], &null, &home, None, None, Some("t9"), &user).unwrap();
-        assert!(c.args.is_empty(), "{:?}", c.args);
+        // A child gets its own few rules, task or not.
+        let c = launch_in("devin", None, true, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: Some("t5"), user_home: &user }).unwrap();
+        assert_eq!(c.args, ["--".to_owned(), child_rules(&null, Some("t5"))]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn codex_effort_is_a_toml_string() {
         let cfg = json!({"agents": {"codex": {"effort": "hi\"gh\\"}}});
-        let x = launch_in("codex", None, true, &[], &cfg, Path::new("/tmp"), None, None, None, Path::new("/nonexistent")).unwrap();
+        let x = launch_in("codex", None, true, &[], &cfg, Path::new("/tmp"), None, None, &Place { me: None, parent: None, user_home: Path::new("/nonexistent") }).unwrap();
         assert!(has(&x.args, ["-c", r#"model_reasoning_effort="hi\"gh\\""#]), "{:?}", x.args);
     }
 
     #[test]
-    fn hc_status_reads_from_get_or_ls() {
-        assert_eq!(status_in(&json!({"address": "t1", "status": {"state": "working", "app": "claude"}}), "t1").as_deref(), Some("working"));
-        assert_eq!(status_in(&json!({"status": "blocked"}), "t1").as_deref(), Some("blocked"));
-        let ls = json!({"terminals": [{"address": "t0", "status": "idle"}, {"address": "t1", "status": {"state": "done"}}]});
-        assert_eq!(status_in(&ls, "t1").as_deref(), Some("done"));
-        assert_eq!(status_in(&json!({"status": null}), "t1"), None);
-    }
-
-    #[test]
-    fn a_fresh_cached_state_is_used() {
-        let dir = scratch("state-cache");
-        std::fs::write(dir.join("t1.state"), "working").unwrap();
+    fn the_app_keeps_each_terminals_state_for_the_status_line() {
+        let root = scratch("states");
+        let dir = root.join("run/status");
+        let mut written = Default::default();
+        let live = json!({"terminals": [{"address": "t1", "status": {"state": "working"}}, {"address": "t2", "status": null}]});
+        note_states_in(&dir, &mut written, &live);
         assert_eq!(state_of(&dir, "t1").as_deref(), Some("working"));
-        std::fs::write(dir.join("t1.state"), "").unwrap();
+        assert_eq!(state_of(&dir, "t2"), None);
+        // Nothing changed: nothing written (a stray edit stays).
+        std::fs::write(dir.join("t1.state"), "x").unwrap();
+        note_states_in(&dir, &mut written, &live);
+        assert_eq!(state_of(&dir, "t1").as_deref(), Some("x"));
+        // t1 done, t2 gone.
+        note_states_in(&dir, &mut written, &json!({"terminals": [{"address": "t1", "status": "done"}]}));
+        assert_eq!(state_of(&dir, "t1").as_deref(), Some("done"));
+        assert!(!dir.join("t2.state").exists());
+        // The app quits.
+        note_states_in(&dir, &mut written, &Value::Null);
+        assert!(!dir.join("t1.state").exists());
         assert_eq!(state_of(&dir, "t1"), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_slow_command_is_cut_off() {
-        let mut slow = std::process::Command::new("sleep");
-        slow.arg("5");
-        let t = std::time::Instant::now();
-        assert_eq!(output_within(slow, Duration::from_millis(100)), None);
-        assert!(t.elapsed() < Duration::from_secs(3));
-        let mut quick = std::process::Command::new("echo");
-        quick.arg("hi");
-        assert_eq!(output_within(quick, Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn status_files_are_rewritten_only_on_change() {
-        let dir = scratch("record");
+        let root = scratch("record");
+        let dir = root.join("run/status");
         let j = json!({"model": {"display_name": "Opus 5.5"}, "user": {"email": "a@b.co"}, "cwd": "/home/a@b.co/x"});
         record(&dir, "remote/t1", "claude", &j, Some("idle"));
         let status = dir.join("remote_t1.json");
         let first = std::fs::read_to_string(&status).unwrap();
-        let raw = std::fs::read_to_string(dir.join("remote_t1.raw.json")).unwrap();
-        assert!(!first.contains("a@b.co") && !raw.contains("a@b.co"), "{first} {raw}");
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(!first.contains("a@b.co"), "{first}");
+        assert!(!dir.join("remote_t1.raw.json").exists(), "the raw CLI JSON is not kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&status).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
         record(&dir, "remote/t1", "claude", &j, Some("idle"));
         assert_eq!(std::fs::read_to_string(&status).unwrap(), first, "same content: not rewritten (its time stays)");
         record(&dir, "remote/t1", "claude", &j, Some("working"));
@@ -796,7 +914,69 @@ mod tests {
         assert!(v["at"].as_u64().is_some());
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
         assert!(left.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_child_works_by_a_few_rules_and_reports_to_its_parent() {
+        let r = child_rules(&Value::Null, Some("t5"));
+        assert!(r.starts_with("先运行 hc --skill") && r.contains("只读子 Agent") && r.contains("hc send t5"), "{r}");
+        assert!(!r.contains("hc run --bg"));
+        let w = child_rules(&json!({"collab": {"default_permission": "write"}}), None);
+        assert!(w.contains("可以改文件") && !w.contains("hc send"), "{w}");
+    }
+
+    #[test]
+    fn droid_and_devin_take_the_default_model() {
+        let home = scratch("models");
+        let user = home.join("user");
+        let at = Place { me: None, parent: None, user_home: &user };
+        let cfg = json!({"agents": {"droid": {"model": "claude-opus-5-5", "effort": "high"}, "devin": {"model": "opus", "effort": "high"}}});
+        launch_in("droid", None, false, &[], &cfg, &home, None, None, &at).unwrap();
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run/droid-statusline.json")).unwrap()).unwrap();
+        assert_eq!(s["sessionDefaultSettings"], json!({"model": "claude-opus-5-5", "reasoningEffort": "high"}));
+        assert!(s["statusLine"]["command"].as_str().unwrap().contains("statusline droid"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(home.join("run/droid-statusline.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        launch_in("droid", None, false, &[], &Value::Null, &home, None, None, &at).unwrap();
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run/droid-statusline.json")).unwrap()).unwrap();
+        assert!(s.get("sessionDefaultSettings").is_none());
+        let v = launch_in("devin", Some("x"), false, &[], &cfg, &home, None, None, &at).unwrap();
+        assert!(has(&v.args, ["--model", "opus"]) && !v.args.iter().any(|a| a.contains("effort")));
+        let vr = launch_in("devin", None, false, &[], &cfg, &home, None, Some(Some("s1")), &at).unwrap();
+        assert!(!vr.args.iter().any(|a| a == "--model"), "a resume keeps the conversation's model");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_never_runs_around_pingate() {
+        let home = scratch("pingate");
+        let user = home.join("user");
+        std::fs::create_dir_all(user.join(".local/bin")).unwrap();
+        std::fs::write(user.join(".local/bin/agy"), "").unwrap();
+        let other = home.join("brew/agy");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "").unwrap();
+        let disguised = home.join("claude");
+        std::os::unix::fs::symlink(&other, &disguised).unwrap();
+        let to_pingate = home.join("my-agy");
+        std::os::unix::fs::symlink(user.join(".local/bin/agy"), &to_pingate).unwrap();
+        let at = Place { me: None, parent: None, user_home: &user };
+        for (agent, path) in [("claude", other.to_str().unwrap()), ("codex", "/opt/homebrew/bin/agy"), ("claude", disguised.to_str().unwrap()), ("devin", "/Applications/Antigravity.app/Contents/MacOS/Antigravity")] {
+            let cfg = json!({"agents": {agent: {"path": path}}});
+            let e = launch_in(agent, None, true, &[], &cfg, &home, None, None, &at).err().unwrap_or_default();
+            assert!(e.contains("PinGate"), "{agent} {path}: {e}");
+        }
+        // PinGate's own script, also through a link, and ordinary programs run.
+        let cfg = json!({"agents": {"claude": {"path": to_pingate.to_str().unwrap()}, "droid": {"path": "/opt/droid"}}});
+        assert!(launch_in("claude", None, true, &[], &cfg, &home, None, None, &at).is_ok());
+        assert!(launch_in("droid", None, true, &[], &cfg, &home, None, None, &at).is_ok());
+        assert_eq!(launch_in("agy", None, true, &[], &Value::Null, &home, None, None, &at).unwrap().program, user.join(".local/bin/agy").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -872,7 +1052,8 @@ mod tests {
         let child = launch("codex", Some("补测试"), true, &[], &Value::Null, &home, None, None).unwrap();
         assert!(child.args.iter().any(|a| a.contains("model-with-reasoning")));
         assert_eq!(child.args.last().unwrap(), "补测试");
-        assert!(!child.args.iter().any(|a| a.starts_with("developer_instructions")), "a child gets no orchestration rules");
+        let dev = child.args.iter().find(|a| a.starts_with("developer_instructions=")).unwrap();
+        assert!(dev.contains("只读子 Agent") && !dev.contains("hc run --bg"), "a child gets no orchestration rules: {dev}");
 
         let devin = launch("devin", Some("看日志"), false, &[], &Value::Null, &home, None, None).unwrap();
         let first = devin.args.last().unwrap();
