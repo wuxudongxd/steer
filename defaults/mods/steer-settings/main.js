@@ -431,8 +431,10 @@ export default class Settings extends View {
         .children(groups.map((g, i) => this.group(t, g, i)))
         .when(Boolean(empty), (el) => el.child(empty)));
     // A full-window overlay has no frame of its own: paint the window's background. The corners
-    // stay just inside a framed window's radius, for a host that shows it as a framed window.
-    return h_flex().size_full().bg(t.canvas ?? t.background).rounded(R.lg - 1).track_focus(this.handle)
+    // stay just inside the frame's radius (props().radius when the host gives it), for a host
+    // that shows it as a framed window; the nav has no background of its own.
+    const radius = typeof props()?.radius === "number" ? props().radius : R.lg - 1;
+    return h_flex().size_full().bg(t.canvas ?? t.background).rounded(radius).track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(props().overlay); } })
       .child(nav)
       .child(v_flex().flex_1().min_w(0).h_full().py(Z.window_gap).pr(Z.window_gap).child(body));

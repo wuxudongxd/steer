@@ -2,7 +2,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, theme, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, mono, repoStatus, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
 
 const PAGE = "files";
 const CHEVRON = 12; // the folder chevron's box; a child row indents by it and the gap
@@ -119,18 +119,22 @@ export default class Files extends View {
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        watchRepo(this, PAGE, cwd, context, cx);
+        const root = await repoRoot(cwd, on).catch(() => null);
+        if (!this.current(context)) return;
+        // A repo's folder is watched (noise dropped). Any other folder is not: a home folder
+        // never stops changing (~/Library). It is read again when the panel is shown again,
+        // another session is shown, or a folder is opened.
+        if (root) watchRepo(this, PAGE, cwd, context, cx, root);
+        else context.pollAt = Infinity;
         const dirtyAtListing = context.dirtyAt;
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
           await this.loadFolder(path, context);
         }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
         const marks = {};
         let covered = dirtyAtListing;
-        if (top?.code === 0) {
-          const root = top.stdout.trim();
+        if (root) {
           const scan = await repoStatus(root, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;

@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, terminals, exec, readTextFile, theme, settings } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, repoRoot, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
 
 const PAGE = "changes";
 
@@ -131,10 +131,10 @@ export default class Changes extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        const top = await repoRoot(cwd, on);
         if (!this.current(context)) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.staged = 0; this.setLines([]); this.open = null; this.error = "这里不是 git 仓库"; context.pollAt = Infinity; return; }
-        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        if (!top) { this.root = null; this.files = []; this.staged = 0; this.setLines([]); this.open = null; this.error = "这里不是 git 仓库"; context.pollAt = Infinity; return; }
+        const root = top, git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         watchRepo(this, PAGE, root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);
         if (!scan || !this.current(context)) return;

@@ -59,7 +59,8 @@ export default class Sidebar extends View {
 
   resumeIfChanged(ts, cx) {
     if (checking()) return;
-    const sig = ts.map((x) => x.address).sort().join(" ");
+    // A lost shell comes back under the same address with a new pid (or none): that is a change too.
+    const sig = ts.map((x) => `${x.address}:${x.pid ?? "-"}`).sort().join(" ");
     if (sig === this.resumeSig) return;
     this.resumeSig = sig;
     this.resume(cx);

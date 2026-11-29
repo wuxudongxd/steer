@@ -286,6 +286,12 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host).and_then(|v| v.get(0).cloned()) == Some(json!("history")) => {
                     Some(json!({"code":1,"stdout":"","stderr":"fixture: no history"}))
                 }
+                // Session info makes the folders it watches.
+                "exec" if first == "mkdir" => Some(json!({"code":0,"stdout":"","stderr":""})),
+                // Session info sends the rules on demand (steer rules --send).
+                "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host).and_then(|v| v.get(0).cloned()) == Some(json!("rules")) => {
+                    Some(json!({"code":0,"stdout":"","stderr":""}))
+                }
                 // The sidebar brings back agents lost with their shell.
                 "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host) == Some(json!(["resume", "--auto"])) => {
                     Some(json!({"code":0,"stdout":"{\"resumed\":[]}","stderr":""}))
@@ -1963,4 +1969,203 @@ fn steer_handoff_go_calls_steer_handoff(cx: &mut TestAppContext) {
     assert_eq!(handoffs[0][1], json!(["handoff", "t1", "codex"]));
     assert_eq!(calls_of(&calls, "notify").len(), 1);
     assert_eq!(calls_of(&calls, "closeOverlay").len(), 1);
+}
+
+/// Loads `root` with `policy` into a fresh window; the caller describes and closes it.
+fn load_session(cx: &mut TestAppContext, root: PathBuf, policy: Policy) -> (gpui::WindowHandle<Empty>, DescriptionSession) {
+    let window = cx.add_window(|_, _| Empty);
+    let session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    (window, session)
+}
+
+fn describe_open(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, session: &mut DescriptionSession) -> String {
+    let tree = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    cx.run_until_parked();
+    tree
+}
+
+fn close_session(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, session: DescriptionSession) {
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    drop(session);
+    cx.run_until_parked();
+}
+
+/// Steer's layout with the drawer open on `page`.
+fn drawer_layout(page: &str) -> Value {
+    fn walk(n: &mut Value, page: &str) {
+        if n["id"] == "panel" { n["hidden"] = json!(false); }
+        if n["id"] == "panel-body" { n["active"] = json!(page); }
+        if let Some(children) = n.get_mut("children").and_then(Value::as_array_mut) {
+            for c in children { walk(c, page); }
+        }
+    }
+    let mut layout: Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    walk(&mut layout, page);
+    layout
+}
+
+fn process_calls(calls: &Rc<RefCell<Calls>>) -> usize {
+    calls.borrow().effects.iter().filter(|(n, _)| n == "exec" || n == "hc").count()
+}
+
+#[gpui::test]
+fn steer_sidebar_resumes_when_a_terminal_comes_back_with_a_new_pid(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
+        "exec" if first == "/fixture/app/bin/steer" && args == &json!(["resume", "--auto"]) => ran(0, r#"{"resumed":[]}"#),
+        "exec" => ran(128, ""),
+        _ => None,
+    }));
+    let values = fixture(true, props(), updates("current", "current"));
+    let terms = Rc::new(RefCell::new(values["terminals"].clone()));
+    for t in terms.borrow_mut().as_array_mut().unwrap() { t["pid"] = json!(100); }
+    let live = terms.clone();
+    let herdr = module(values, calls.clone()).function("terminals", move |_| Ok(to_host(&live.borrow())));
+    let (window, mut session) = load_session(cx, staged.0.join("mods/steer-sidebar"), Policy::new().with_host_module(herdr).unwrap());
+    let resumes = || calls_of(&calls, "exec").iter().filter(|a| a[1] == json!(["resume", "--auto"])).count();
+    describe_open(cx, window, &mut session);
+    assert_eq!(resumes(), 1, "once at start");
+    describe_open(cx, window, &mut session);
+    assert_eq!(resumes(), 1, "nothing changed: no resume");
+    // The core came back: the same terminals, the shell of t1 started again.
+    terms.borrow_mut()[0]["pid"] = json!(200);
+    describe_open(cx, window, &mut session);
+    assert_eq!(resumes(), 2, "a new pid under the same address is a change");
+    describe_open(cx, window, &mut session);
+    assert_eq!(resumes(), 2);
+    close_session(cx, window, session);
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
+/// With nothing changing, Steer's panels start no process however long they stay open.
+#[gpui::test]
+fn steer_mods_start_no_process_while_nothing_changes(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (entry, page) in [("mods/steer-changes", "changes"), ("mods/steer-files", "files"), ("mods/steer-info", "info"),
+                          ("mods/steer-crumb", "changes"), ("mods/steer-sidebar", "changes"), ("mods/steer-rail", "changes")] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
+            "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+            "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "--git-common-dir")) => ran(0, "/fixture/project/.git\n/fixture/project/.git\n"),
+            "exec" if first == "sh" => ran(0, "f\u{0}README.md\u{0}"),
+            "exec" | "hc" => ran(0, ""),
+            "readTextFile" => Some(Ok(Value::Null)),
+            _ => None,
+        }));
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("layout".into(), drawer_layout(page));
+        let herdr = module(values, calls.clone());
+        let (window, mut session) = load_session(cx, staged.0.join(entry), Policy::new().with_host_module(herdr).unwrap());
+        describe_open(cx, window, &mut session);
+        describe_open(cx, window, &mut session);
+        let settled = process_calls(&calls);
+        for _ in 0..600 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        describe_open(cx, window, &mut session);
+        assert_eq!(process_calls(&calls), settled, "{entry} ran processes while idle: {:?}", calls.borrow().effects);
+        close_session(cx, window, session);
+        assert!(calls.borrow().unexpected.is_empty(), "{entry}: {:?}", calls.borrow().unexpected);
+    }
+}
+
+/// A watch batch of only git objects, lock files and ignored folders (a build, an install)
+/// starts no git; a batch with a real file does.
+#[gpui::test]
+fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let entry = staged.0.join("mods/steer-changes/main.js");
+    let source = std::fs::read_to_string(&entry).unwrap();
+    // The mod's clock is GPUI's, so the debounce follows advance_clock.
+    std::fs::write(&entry, format!("import {{ now }} from 'test-clock'; Date.now = now;\n{source}")).unwrap();
+    let run = |cx: &mut TestAppContext, batch: Option<Vec<&'static str>>| {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
+            "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+            "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "--ignored")) => ran(0, "node_modules/\u{0}target/\u{0}"),
+            "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "status")) => ran(0, " M src/main.rs\u{0}"),
+            "exec" | "hc" => ran(0, ""),
+            "readTextFile" => Some(Ok(Value::Null)),
+            _ => None,
+        }));
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("layout".into(), drawer_layout("changes"));
+        let delivered = Rc::new(Cell::new(false));
+        let herdr = module(values, calls.clone()).cancellable_async_function("watchFolder", HostValue::Array(vec![]), move |_| {
+            let paths = if delivered.get() { None } else { delivered.set(true); batch.clone() };
+            Ok(async move {
+                match paths {
+                    Some(p) => Ok(to_host(&json!(p))),
+                    None => std::future::pending().await,
+                }
+            })
+        });
+        let executor = cx.executor();
+        let epoch = executor.now();
+        let clock = HostModule::new("test-clock").function("now", move |_| {
+            Ok((1_700_000_000_000.0 + executor.now().duration_since(epoch).as_millis() as f64).into())
+        });
+        let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(clock).unwrap();
+        let (window, mut session) = load_session(cx, staged.0.join("mods/steer-changes"), policy);
+        describe_open(cx, window, &mut session);
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        describe_open(cx, window, &mut session);
+        let n = process_calls(&calls);
+        close_session(cx, window, session);
+        assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+        n
+    };
+    let quiet = run(cx, None);
+    let noise = run(cx, Some(vec![
+        "/fixture/project/node_modules/left-pad/index.js",
+        "/fixture/project/target/debug/build/x.o",
+        "/fixture/project/.git/objects/ab/cdef",
+        "/fixture/project/.git/index.lock",
+    ]));
+    let real = run(cx, Some(vec!["/fixture/project/src/main.rs"]));
+    assert_eq!(noise, quiet, "noise must start no git");
+    assert!(real > quiet, "a real change reloads: {real} vs {quiet}");
+}
+
+#[gpui::test]
+fn steer_info_sends_rules_only_to_an_agent_that_needs_them(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (program, foreground, sends) in [("antigravity", "node", true), ("devin", "zsh", false), ("claude", "node", false)] {
+        let fake = fake(move |name, first, _, _| match name {
+            "hc" if first[0] == "get" => ran(0, &json!({"address":"t1","foreground":{"pid":7,"name":foreground,"argv":[foreground]}}).to_string()),
+            "exec" | "hc" => ran(0, ""),
+            "readTextFile" => Some(Ok(Value::Null)),
+            _ => None,
+        });
+        let mut values = fixture(true, props(), updates("current", "current"));
+        for list in ["panes", "agents", "terminals"] {
+            values.get_mut(list).unwrap()[0]["program"]["key"] = json!(program);
+        }
+        let (tree, calls) = drive(cx, &staged, "mods/steer-info", values, &["rules"], fake);
+        let sent = calls_of(&calls, "exec").iter().filter(|a| a[0] == "/fixture/app/bin/steer" && a[1] == json!(["rules", "--send", "t1"])).count();
+        assert_eq!(sent, usize::from(sends), "{program}/{foreground}: {:?}", calls.borrow().effects);
+        if program == "antigravity" {
+            assert!(tree.contains("已告知"), "{tree}");
+        }
+        if program == "devin" {
+            assert!(tree.contains("这个终端里没有在运行的 Agent") && tree.contains("告知规则"), "a shell in front: refused, still offered: {tree}");
+        }
+        if program == "claude" {
+            assert!(!tree.contains("告知规则") && !tree.contains("已告知"), "{tree}");
+        }
+    }
 }

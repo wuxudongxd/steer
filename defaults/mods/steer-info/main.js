@@ -15,11 +15,15 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { focused, panes, agents, terminals, spaces, shared, exec, hc, run, theme, appHome, readTextFile, openOverlay, checking } from "herdr";
+import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc, run, theme, appHome, readTextFile, openOverlay, checking, nextCommand } from "herdr";
 import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
-  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER } from "./kit.js";
+  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn } from "./kit.js";
 
 const PARTS = ["status", "segs", "git", "rules"];
+// Sessions told the collaboration rules on demand: terminal@segment start -> when.
+const RULES_SENT = "steer.rules.sent";
+// These agents start without Steer's rules (no flag to add them for one session): send them on demand.
+const ASK_RULES = new Set(["devin", "agy"]);
 const hm = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 5) : "");
 const day = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}-${d.getDate()} ${hm(ms)}`; };
 const fileOf = (address) => address.replace("/", "_");
@@ -57,6 +61,15 @@ export default class Info extends View {
     this.inflight = new Set(); this.again = new Set();
     this.watches = [];
     this.handle = cx.focus_handle();
+    this.sendingRules = false; this.rulesNote = null;
+    // steer-info.rules: send the rules to the shown session (keys and `steer do`).
+    if (!checking()) cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "rules") this.sendRules(cx);
+        cx.notify();
+      }
+    });
   }
 
   visible() { return windowActive() && panelShown("info"); }
@@ -115,7 +128,7 @@ export default class Info extends View {
   // Branch from HEAD; base from git's files (cached per branch); ahead is the one git process.
   async gitOf(cwd) {
     const dirs = await gitDirs(cwd);
-    const branch = dirs ? await headBranch(dirs.gitDir) : null;
+    const branch = dirs ? await headBranch(dirs.gitDir, cwd) : null;
     if (!branch) return { branch: null };
     const key = `${cwd}\0${branch}`;
     if (!this.bases.has(key)) this.bases.set(key, await baseOf(dirs, branch));
@@ -125,31 +138,49 @@ export default class Info extends View {
     return { branch, base, ahead };
   }
 
-  // Follows the shown session's files and git folder until another one is shown.
+  // The status lines and session archives of every session: two watches on folders that
+  // always exist (made once), each batch filtered by the session shown now. Armed again
+  // when another session is shown, if a watch ended.
+  watchFiles(cx) {
+    if (checking() || (this.fileWatches && !this.fileWatches.some((w) => w.failed))) return;
+    for (const w of this.fileWatches ?? []) w.stop();
+    this.fileWatches = [];
+    const status = `${appHome()}/run/status`, sessions = `${appHome()}/sessions`;
+    const watches = this.fileWatches;
+    cx.spawn(async (cx) => {
+      await exec("mkdir", ["-p", status, sessions]).catch(() => null);
+      if (this.fileWatches !== watches) return;
+      watches.push(watchLoop(cx, status, (paths, cx) => {
+        const a = this.context().address;
+        if (a && paths.some((p) => p === status || p.endsWith(`/${fileOf(a)}.json`))) this.refresh(cx, ["status"]);
+      }));
+      watches.push(watchLoop(cx, sessions, (paths, cx) => {
+        const a = this.context().address;
+        if (a && paths.some((p) => p === sessions || p.endsWith(`/${fileOf(a)}/segments.json`))) this.refresh(cx, ["segs"]);
+      }));
+    });
+  }
+
+  // Follows the shown session's git folder until another one is shown. The repo's common
+  // folder holds a worktree's own git folder, the refs and packed-refs: one watch for all.
   watchContext(ctx, cx) {
     for (const w of this.watches) w.stop();
     this.watches = [];
-    if (!ctx.address || checking()) return;
-    const key = this.key;
-    const mine = (paths, f) => paths.some(f);
-    const statusFile = `/${fileOf(ctx.address)}.json`;
-    this.watches.push(watchLoop(cx, `${appHome()}/run/status`, (paths, cx) => {
-      if (this.key === key && mine(paths, (p) => p.endsWith(statusFile) || p.endsWith("/run/status"))) this.refresh(cx, ["status"]);
-    }));
-    this.watches.push(watchLoop(cx, `${appHome()}/sessions/${fileOf(ctx.address)}`, (paths, cx) => {
-      if (this.key === key && mine(paths, (p) => p.endsWith("/segments.json") || p.endsWith(`/${fileOf(ctx.address)}`))) this.refresh(cx, ["segs"]);
-    }));
-    if (!ctx.cwd) return;
+    const token = {};
+    this.watchToken = token; // a slower lookup for an earlier session must not attach its watch
+    this.watchFiles(cx);
+    if (!ctx.address || !ctx.cwd || checking()) return;
     cx.spawn(async (cx) => {
       const dirs = await gitDirs(ctx.cwd);
-      if (!dirs || this.key !== key) return;
-      const onGit = (root) => (paths, cx) => {
-        if (this.key !== key || !touchesRefs(paths, root)) return;
+      if (!dirs || this.watchToken !== token) return;
+      const root = dirs.commonDir;
+      this.watches.push(watchLoop(cx, root, (paths, cx) => {
+        if (this.watchToken !== token) return;
+        const refs = paths.filter((p) => !p.includes("/objects/") && !p.endsWith(".lock"));
+        if (!touchesRefs(refs, root)) return;
         for (const k of [...this.bases.keys()]) if (k.startsWith(`${ctx.cwd}\0`)) this.bases.delete(k);
         this.refresh(cx, ["git"]);
-      };
-      this.watches.push(watchLoop(cx, dirs.gitDir, onGit(dirs.gitDir)));
-      if (dirs.commonDir !== dirs.gitDir) this.watches.push(watchLoop(cx, `${dirs.commonDir}/refs`, onGit(`${dirs.commonDir}/refs`)));
+      }));
     });
   }
 
@@ -217,7 +248,31 @@ export default class Info extends View {
     ]);
   }
 
-  summary(t, address, kids) {
+  // Whether the shown session's agent needs the rules sent, and whether this segment has them.
+  asksRules(ctx, agent) { return ASK_RULES.has(agentOf(agent?.program ?? ctx.term?.program, agent?.app)?.key); }
+  rulesKey(ctx) { const segs = this.segs[ctx.address] ?? []; return `${ctx.address}@${segs[segs.length - 1]?.started ?? 0}`; }
+  rulesSent(ctx) { return Boolean((shared(RULES_SENT) ?? {})[this.rulesKey(ctx)]); }
+
+  // `steer rules --send <t>` types the rules into the agent, so only while an agent runs there.
+  sendRules(cx) {
+    const ctx = this.context();
+    const agent = agents().find((a) => a.address === ctx.address) ?? null;
+    if (!ctx.address || ctx.child || this.sendingRules || !this.asksRules(ctx, agent)) return;
+    this.sendingRules = true; this.rulesNote = null;
+    const key = this.rulesKey(ctx), address = ctx.address;
+    cx.spawn(async (cx) => {
+      try {
+        const refused = await noAgentIn(address);
+        if (refused) { this.rulesNote = refused; return; }
+        const r = await exec(`${appHome()}/bin/steer`, ["rules", "--send", address], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+        if (r.code !== 0) { this.rulesNote = (r.stderr || r.stdout || "没有发出去").trim(); return; }
+        setShared(RULES_SENT, { ...(shared(RULES_SENT) ?? {}), [key]: Date.now() });
+      } finally { this.sendingRules = false; cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  summary(t, address, kids, ctx, agent) {
     const n = (s) => kids.filter((k) => k.status === s).length;
     const item = (s, label) => h_flex().gap(S.xs + S.xxs).items_center().text_size(T.md.size).text_color(t.foreground).child(statusMark(t, s)).child(label);
     // Every child this session delegated (the log keeps the ended ones), and
@@ -236,8 +291,14 @@ export default class Info extends View {
         .child(div().text_color(t.muted).child("子 Agent")).child(div().font_family(mono()).text_color(t.muted).child(String(ever.size))),
       h_flex().gap(S.md + S.xxs).pb(S.xs + S.xxs)
         .child(item("working", `运行中 ${n("working")}`)).child(item("blocked", `待确认 ${n("blocked")}`)).child(item("done", `已汇报 ${done}`)),
-      div().pb(S.sm).text_size(T.sm.size).text_color(this.rulesBroken ? t.blocked : t.dim)
-        .child(this.rulesBroken ? `${tilde(steerJson())} 不是有效的 JSON，这里按默认设置` : (this.rules ?? "")),
+      h_flex().pb(S.sm).gap(S.sm).items_start().text_size(T.sm.size)
+        .child(div().flex_1().min_w(0).text_color(this.rulesBroken ? t.blocked : t.dim)
+          .child(this.rulesBroken ? `${tilde(steerJson())} 不是有效的 JSON，这里按默认设置` : (this.rules ?? "")))
+        .when(this.asksRules(ctx, agent), (el) => el.child(this.rulesSent(ctx)
+          ? div().flex_none().text_color(t.dim).child("已告知")
+          : div().id("send-rules").flex_none().text_color(t.link).cursor_pointer().on_click((_e, cx) => this.sendRules(cx))
+            .child(this.sendingRules ? "正在告知…" : "告知规则"))),
+      ...(this.rulesNote ? [div().pb(S.sm).text_size(T.sm.size).text_color(t.blocked).child(this.rulesNote)] : []),
     ]);
   }
 
@@ -318,7 +379,7 @@ export default class Info extends View {
     // Another session shown: follow it and read it now, not at some later tick.
     const key = `${ctx.address}|${ctx.cwd}`;
     if (key !== this.key) {
-      this.key = key; this.menu = false; this.confirmKill = null;
+      this.key = key; this.menu = false; this.confirmKill = null; this.rulesNote = null;
       this.watchContext(ctx, cx);
       for (const p of PARTS) this.stale.add(p);
     }
@@ -371,7 +432,7 @@ export default class Info extends View {
       ]);
     } else {
       const kids = terminals().filter((x) => x.parent === ctx.address).map((x) => ({ ...x, status: x.status === "unknown" ? null : x.status }));
-      body = [this.basic(t, ctx, agent), this.summary(t, ctx.address, kids), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
+      body = [this.basic(t, ctx, agent), this.summary(t, ctx.address, kids, ctx, agent), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
       foot = this.footer(t, [
         iconButton(t, "more", "ellipsis", { size: Z.button, active: this.menu, tooltip: "更多", onClick: (_e, cx) => {
           // The press that closed the menu (outside it) is not a press to reopen it.
@@ -389,6 +450,7 @@ export default class Info extends View {
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .children([
         ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],
+        ...(this.asksRules(ctx, agent) ? [["send-rules", "告知协作规则", (_e, cx) => this.sendRules(cx)]] : []),
         ["rules", "协作规则…", () => run("steer-sidebar.settings:collab")],
         ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", `hc attach ${tid(ctx.address)}`]).catch(() => null); })],
         ["finder", "在 Finder 中显示", (_e, cx) => cx.spawn(async () => { if (ctx.cwd) await exec("open", [ctx.cwd]).catch(() => null); })],

@@ -19,16 +19,17 @@ export default class Crumb extends View {
 
   // Shows a child's branch, and follows it while that child is the one shown.
   follow(child, cx) {
-    if (this.watched?.address === child?.address) return;
+    const key = child ? `${child.address}|${child.cwd}` : null;
+    if ((this.watched?.key ?? null) === key) return;
     this.watched?.handle?.stop();
-    this.watched = child ? { address: child.address, handle: null } : null;
+    this.watched = child ? { key, handle: null } : null;
     if (!child?.cwd) return;
     const mine = this.watched;
     cx.spawn(async (cx) => {
       const dirs = await gitDirs(child.cwd);
       if (this.watched !== mine) return;
       const read = async (cx) => {
-        const b = await headBranch(dirs?.gitDir);
+        const b = await headBranch(dirs?.gitDir, child.cwd);
         if (this.branches[child.address] !== b) { this.branches[child.address] = b; cx.notify(); }
       };
       await read(cx);

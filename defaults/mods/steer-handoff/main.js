@@ -59,7 +59,7 @@ export default class Handoff extends View {
       const cwd = panes().find((p) => p.terminal === this.terminal)?.cwd;
       if (cwd) {
         // git status counts new files too, as the changes panel does.
-        const d = await exec("git", ["status", "--porcelain"], { cwd }).catch(() => null);
+        const d = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], { cwd }).catch(() => null);
         const n = d?.code === 0 ? d.stdout.split("\n").filter(Boolean).length : 0;
         this.diff = n ? `${n} 个文件未提交` : null;
         cx.notify();

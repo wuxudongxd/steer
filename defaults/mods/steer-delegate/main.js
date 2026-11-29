@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { hc, exec, theme, props, closeOverlay, appHome, home, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, tid, mono, excludeWorktrees, readSteerConfig, brokenHint, steerJson } from "./kit.js";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson } from "./kit.js";
 
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
 // A role template is a Markdown file; its body (front matter dropped) leads the task.
@@ -117,8 +117,15 @@ export default class Delegate extends View {
         const lead = role ? body(await readTextFile(`${TEMPLATES()}/${role}.md`).catch(() => null)) : "";
         const full = [lead, this.fullTask(task)].filter(Boolean).join("\n\n");
         const r = await hc(["run", "--bg", "--parent", this.terminal, "--name", name, ...(cwd ? ["--cwd", cwd] : []),
-          "--", `${appHome()}/bin/steer`, "run", agent, "--child", "--task", full]);
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc run 失败");
+          "--", `${appHome()}/bin/steer`, "run", agent, "--child", "--task", full]).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+        if (r.code !== 0) {
+          // Nothing started in the new worktree: take it away again, branch and all.
+          if (worktree) {
+            await exec("git", ["worktree", "remove", "--force", cwd], { cwd: this.cwd }).catch(() => null);
+            await exec("git", ["branch", "-D", `steer/${name}`], { cwd: this.cwd }).catch(() => null);
+          }
+          throw new Error((r.stderr || r.stdout).trim() || "hc run 失败");
+        }
         closeOverlay(props().overlay);
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -136,7 +143,8 @@ export default class Delegate extends View {
     const pick = (id, on, text, onClick, extra = {}) => chip(t, id, on, [div().child(text)], { onClick: (e, cx) => { onClick(e, cx); cx.notify(); }, ...extra });
     const conflict = this.writable && !this.newWorktree;
     const task = this.task.value().trim();
-    const preview = `hc run --bg --parent ${tid(this.terminal)}${this.inWorktree() ? " --cwd .worktrees/…" : ""} -- steer run ${this.agent} --child --task ${task ? "…" : "<子任务>"}`;
+    const where = this.inWorktree() ? ".worktrees/…" : this.cwd ? tilde(this.cwd) : null;
+    const preview = `hc run --bg --parent ${tid(this.terminal)}${where ? ` --cwd ${where}` : ""} -- steer run ${this.agent} --child --task ${task ? "…" : "<子任务>"}`;
     // No background of its own: the dialog frame paints `popover` with its rounded corners.
     return v_flex().w_full()
       .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_start().justify_between()

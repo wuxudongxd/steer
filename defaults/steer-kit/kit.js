@@ -139,16 +139,28 @@ export function brokenHint(t, path) {
 const SHELLS = new Set(["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"]);
 
 /**
+ * Why nothing may be typed into a terminal (null when an agent runs there):
+ * with no foreground program, or a shell, typed text would run as a command.
+ */
+export async function noAgentIn(terminal) {
+  const got = await hc(["get", terminal, "--json"]).catch(() => null);
+  let fg;
+  try { const j = JSON.parse(got?.stdout || "null"); fg = (j?.terminal ?? j)?.foreground ?? null; } catch { fg = null; }
+  const name = String(fg?.name || fg?.argv?.[0] || "").split("/").pop().replace(/^-+/, "");
+  // A remote terminal may not report its foreground program: then nothing says an agent runs there.
+  if (got?.code === 0 && !name && String(terminal).includes("/")) return "无法确认远程终端里有 Agent 在运行";
+  if (got?.code !== 0 || !name || SHELLS.has(name)) return "这个终端里没有在运行的 Agent";
+  return null;
+}
+
+/**
  * Sends text to the agent in a terminal (`hc send`), only while an agent is
  * what runs there: with no foreground program, or a shell, the text would be
  * typed into the shell and run as a command. Resolves { ok, error }.
  */
 export async function sendToAgent(terminal, text) {
-  const got = await hc(["get", terminal, "--json"]).catch(() => null);
-  let fg;
-  try { const j = JSON.parse(got?.stdout || "null"); fg = (j?.terminal ?? j)?.foreground ?? null; } catch { fg = null; }
-  const name = String(fg?.name || fg?.argv?.[0] || "").split("/").pop().replace(/^-+/, "");
-  if (got?.code !== 0 || !name || SHELLS.has(name)) return { ok: false, error: "这个终端里没有在运行的 Agent" };
+  const refused = await noAgentIn(terminal);
+  if (refused) return { ok: false, error: refused };
   const r = await hc(["send", terminal, text]).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
   return r.code === 0 ? { ok: true, error: null } : { ok: false, error: (r.stderr || r.stdout || "hc send 失败").trim() };
 }
@@ -295,7 +307,7 @@ const normalize = (p) => {
   return `/${out.join("/")}`;
 };
 const resolve = (from, p) => normalize(p.startsWith("/") ? p : `${from}/${p}`);
-const gitDirCache = new Map(); // cwd -> { gitDir, commonDir } | null
+const gitDirCache = new Map(); // cwd -> { gitDir, commonDir } (only folders found in a repo)
 
 /**
  * A folder's git directory and the repo's common one (they differ in a
@@ -318,15 +330,21 @@ export async function gitDirs(cwd) {
     const [gitDir, commonDir] = r?.code === 0 ? r.stdout.trim().split("\n") : [];
     found = gitDir ? { gitDir, commonDir: commonDir || gitDir } : null;
   }
-  gitDirCache.set(cwd, found);
+  if (found) gitDirCache.set(cwd, found); // not a repo yet may become one (git init)
   return found;
 }
 
 /** The branch a git directory's HEAD is on, or null when detached or unreadable. No git process. */
-export async function headBranch(gitDir) {
+export async function headBranch(gitDir, cwd = null) {
   const head = gitDir ? await readTextFile(`${gitDir}/HEAD`).catch(() => null) : null;
   const m = head?.match(/^ref: refs\/heads\/(.+)\s*$/m);
-  return m ? m[1].trim() : null;
+  const branch = m ? m[1].trim() : null;
+  // A reftable repo's HEAD names a placeholder: only git knows the branch.
+  if (branch === ".invalid" && cwd) {
+    const r = await exec("git", ["--no-optional-locks", "branch", "--show-current"], { cwd }).catch(() => null);
+    return r?.code === 0 ? r.stdout.trim() || null : null;
+  }
+  return branch;
 }
 
 /** Whether a watch batch touched what a branch and its commits are made of (not the index). */
@@ -338,7 +356,7 @@ export const touchesRefs = (paths, root) =>
  * returned handle is stopped. Never polls: a watch that cannot start just ends.
  */
 export function watchLoop(cx, folder, onChange) {
-  const handle = { stopped: false, pending: null, stop() { this.stopped = true; this.pending?.cancel(); } };
+  const handle = { stopped: false, failed: false, pending: null, stop() { this.stopped = true; this.pending?.cancel(); } };
   cx.spawn(async (cx) => {
     try {
       while (!handle.stopped) {
@@ -347,12 +365,56 @@ export function watchLoop(cx, folder, onChange) {
         if (handle.stopped) break;
         if (paths.length) onChange(paths, cx);
       }
-    } catch { /* not watchable: callers refresh on context changes instead */ }
+    } catch {
+      // Not watchable (gone, or too big): the caller sees `failed` and arms it again later.
+      handle.failed = true;
+    }
   });
   return handle;
 }
 
 // —— the changes and files panels' shared git status ——
+
+const roots = new Map(); // JSON [on, cwd] -> repo top level (only folders found in a repo)
+
+/** The repo a folder is in (`git rev-parse --show-toplevel`, once per folder), or null. */
+export async function repoRoot(cwd, on) {
+  const key = JSON.stringify([on ?? null, cwd]);
+  if (roots.has(key)) return roots.get(key);
+  const r = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+  if (r.code !== 0) return null;
+  const root = r.stdout.trim();
+  roots.set(key, root);
+  return root;
+}
+
+const ignoredCache = new Map(); // JSON [on, root] -> ignored folders, relative, with a trailing /
+
+/** The repo's ignored folders (build output, node_modules), asked once per repo. */
+async function ignoredDirs(root, on) {
+  const key = JSON.stringify([on ?? null, root]);
+  if (ignoredCache.has(key)) return ignoredCache.get(key);
+  const r = await exec("git", ["--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: root, on }).catch(() => null);
+  const dirs = r?.code === 0 ? r.stdout.split("\0").filter((p) => p.endsWith("/")).slice(0, 500) : [];
+  ignoredCache.set(key, dirs);
+  return dirs;
+}
+
+/**
+ * Whether a watch batch is only noise for a repo's status: git's object
+ * store and lock files, and ignored folders (a build writing target/, an
+ * install writing node_modules/). A batch naming the watched folder itself
+ * means "anything may have changed" and is never noise.
+ */
+export function onlyNoise(paths, folder, root, ignored) {
+  return paths.every((p) => {
+    if (p === folder || p === root) return false;
+    const rel = p.startsWith(`${root}/`) ? p.slice(root.length + 1) : null;
+    if (rel === null) return false;
+    if (rel.startsWith(".git/objects/") || (rel.startsWith(".git/") && rel.endsWith(".lock"))) return true;
+    return ignored.some((d) => rel.startsWith(d));
+  });
+}
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -380,7 +442,8 @@ export async function repoStatus(root, on, { after, visiting, urgent, allowInact
           next.error = error;
         } finally {
           const finished = Date.now(), duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          // While changes keep coming, git runs at most once a second, slower for a slow repo.
+          const delay = Math.min(60000, Math.max(1000, 5 * duration));
           next.watchAt = finished + delay;
           next.pollAt = finished + Math.max(10000, delay);
           if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
@@ -425,18 +488,23 @@ export function refreshIfDue(view, page, cx) {
   }
 }
 
-/** Watches a panel's repo root; a change marks the context dirty for refreshIfDue. */
-export function watchRepo(view, page, root, context, cx) {
+/**
+ * Watches a panel's folder inside repo `repo`; a change marks the context
+ * dirty for refreshIfDue. Batches that are only noise (onlyNoise) are dropped.
+ */
+export function watchRepo(view, page, root, context, cx, repo = root) {
   if (context.on || context.watch?.root === root) return;
   context.watch?.pending?.cancel();
   const watch = { root };
   context.watch = watch;
   cx.spawn(async cx => {
     try {
+      const ignored = await ignoredDirs(repo, null);
       while (view.context === context && context.watch === watch) {
         watch.pending = watchFolder(root);
         const paths = await watch.pending;
-        if (paths.length && context.watch === watch && view.current(context)) {
+        if (!paths.length || onlyNoise(paths, root, repo, ignored)) continue;
+        if (context.watch === watch && view.current(context)) {
           context.dirtyAt = Date.now() + 1;
           view.dirty?.(paths);
           refreshIfDue(view, page, cx);
