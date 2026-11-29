@@ -900,33 +900,32 @@ pub fn run(args: &[String]) -> i32 {
     let cfg = config();
     // Claude Code takes the session id it will use: the archive knows it from the start.
     let session = (agent == "claude" && !resume).then(new_uuid);
-    // The shell that runs this (herdr's or the one typed into): it outlives the agent.
-    #[cfg(unix)]
-    let shell = Some(unsafe { libc::getppid() } as u32);
-    #[cfg(not(unix))]
-    let shell = None;
-    let terminal = std::env::var("HC_TERMINAL_ID").ok();
-    let mut resume_id = None;
+    let terminal = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty());
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(t) = &terminal {
-        // Revive, a herdr mod, also brings agents back from the shell's rc file.
-        // In a terminal Steer runs, Steer does it: Revive's own per-terminal
-        // switch keeps it from doing it twice. Resuming by hand in Revive stays.
-        let _ = std::process::Command::new(crate::core_bin::path()).args(["label", t, "revive.auto=off"]).output();
-        if resume {
-            resume_id = crate::archive::resumed_segment(t, shell).as_ref().and_then(crate::archive::native_id);
-        } else {
-            let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), shell);
-        }
+        // Steer, not Revive, brings this terminal's agents back.
+        crate::archive::label_revive_off(t);
     }
-    let resume = resume.then_some(resume_id.as_deref());
-    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume) {
+    // Going on with a conversation: the archive's, only if it was this agent's.
+    let resume_id = if resume { terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)) } else { None };
+    let resume_arg = resume.then_some(resume_id.as_deref());
+    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume_arg) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("steer run: {e}");
             return 1;
         }
     };
+    // Recorded once the start is known to be possible, with the shell that runs
+    // this (it outlives the agent) and the terminal's identity.
+    if let Some(t) = &terminal {
+        let origin = crate::archive::origin(t);
+        if resume {
+            crate::archive::resumed_segment(t, agent, &cwd, &origin);
+        } else {
+            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), &origin);
+        }
+    }
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
     // Only this agent's process (droid's PATH with its two scripts first).
@@ -940,17 +939,28 @@ pub fn run(args: &[String]) -> i32 {
             cmd.env_remove(k.as_ref());
         }
     }
+    // The agent replaces this process; its exit is seen by `steer resume`
+    // (its shell still there: the person quit it).
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let e = cmd.exec();
         eprintln!("steer run: cannot start {}: {e}", launch.program);
+        if let Some(t) = &terminal {
+            crate::archive::end_segment(t);
+        }
         1
     }
     #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(e) => { eprintln!("steer run: cannot start {}: {e}", launch.program); 1 }
+    {
+        let code = match cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => { eprintln!("steer run: cannot start {}: {e}", launch.program); 1 }
+        };
+        if let Some(t) = &terminal {
+            crate::archive::end_segment(t);
+        }
+        code
     }
 }
 

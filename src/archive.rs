@@ -4,8 +4,9 @@
 //! `$STEER_HOME/sessions/<terminal>/segments.json` lists them: which CLI, in
 //! which folder, from when to when, and the CLI's own session id once known
 //! (from `steer run` for Claude Code, from the status line JSON, else found by
-//! folder and time in the CLI's local records). Nothing here asks a service:
-//! it reads the CLIs' local files, read-only, and herdr's terminal history.
+//! folder and time in the CLI's local records, then kept). Nothing here asks a
+//! service: it reads the CLIs' local files, read-only, and herdr's terminal
+//! history.
 //!
 //! `steer history <terminal>` writes the whole conversation, every segment,
 //! as Markdown; `steer handoff <terminal> <agent>` writes it, ends the agent
@@ -14,102 +15,403 @@
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-fn dir_of(terminal: &str) -> PathBuf {
-    crate::mods::app_dir().join("sessions").join(terminal.replace('/', "_"))
 }
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-pub fn segments(terminal: &str) -> Vec<Value> {
-    std::fs::read_to_string(dir_of(terminal).join("segments.json"))
+/// How long one `hc` call may take before it is given up (and killed).
+const HC_MS: u64 = 5_000;
+/// `hc keys` / `hc interrupt` / `hc send` wait for ~3 s of quiet first.
+const KEYS_MS: u64 = 10_000;
+const SEND_MS: u64 = 15_000;
+const READ_MS: u64 = 10_000;
+/// A resume typed less than this ago is not typed again.
+const RESUME_GAP_MS: u64 = 120_000;
+
+/// The agents a handoff may start.
+const AGENTS: &[&str] = &["claude", "codex", "agy", "droid", "devin"];
+
+/// herdr-core's `hc`, behind a seam so resume and handoff can be tested.
+pub trait Core {
+    /// Runs `hc <args>`: whether it succeeded and what it printed; None if it
+    /// could not start or took longer than `timeout_ms` (then it is killed).
+    fn run(&self, args: &[&str], timeout_ms: u64) -> Option<(bool, Vec<u8>)>;
+}
+
+struct HcCore(PathBuf);
+
+impl HcCore {
+    fn new() -> Self {
+        HcCore(crate::core_bin::path())
+    }
+}
+
+impl Core for HcCore {
+    fn run(&self, args: &[&str], timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
+        run_with_timeout(Command::new(&self.0).args(args), timeout_ms)
+    }
+}
+
+/// Runs a command with a deadline; its output is read as it comes, so a big
+/// one never blocks it. Killed when the deadline passes.
+fn run_with_timeout(cmd: &mut Command, timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
+    use std::io::Read;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stdout.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some((status.success(), reader.join().unwrap_or_default()))
+}
+
+/// Everything resume, history and handoff touch outside themselves.
+pub struct Ctx<'a> {
+    pub app: PathBuf,
+    pub home: PathBuf,
+    pub shim: String,
+    pub cfg: Value,
+    pub core: &'a dyn Core,
+    pub now: Box<dyn Fn() -> u64 + 'a>,
+    pub sleep: Box<dyn Fn(u64) + 'a>,
+    /// Whether this process (pid, start time if known) still runs.
+    pub shell_alive: Box<dyn Fn(u32, Option<u64>) -> bool + 'a>,
+}
+
+fn with_real_ctx<R>(f: impl FnOnce(&Ctx) -> R) -> R {
+    let core = HcCore::new();
+    let cx = Ctx {
+        app: crate::mods::app_dir(),
+        home: home(),
+        shim: crate::steer::shim(),
+        cfg: crate::steer::config(),
+        core: &core,
+        now: Box::new(now_ms),
+        sleep: Box::new(|ms: u64| std::thread::sleep(Duration::from_millis(ms))),
+        shell_alive: Box::new(shell_alive),
+    };
+    f(&cx)
+}
+
+impl Ctx<'_> {
+    fn json(&self, args: &[&str]) -> Option<Value> {
+        let (ok, out) = self.core.run(args, HC_MS)?;
+        ok.then(|| serde_json::from_slice(&out).ok()).flatten()
+    }
+
+    fn ok(&self, args: &[&str], timeout_ms: u64) -> bool {
+        self.core.run(args, timeout_ms).is_some_and(|(ok, _)| ok)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processes
+
+/// When a process started, to tell it from a later one with the same pid.
+#[cfg(target_os = "macos")]
+fn proc_start(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a zeroed proc_bsdinfo of the size given.
+    let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), size) };
+    (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// Field 22 of `/proc/<pid>/stat`: the start time in clock ticks since boot.
+#[cfg(target_os = "linux")]
+fn proc_start(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    s.get(s.rfind(')')? + 1..)?.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_start(pid: u32) -> Option<u64> {
+    let o = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+    // FNV-1a of the start time `ps` prints: equal only for the same process.
+    (!s.is_empty()).then(|| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+}
+
+/// Whether the process still runs, and is the same one (same start time) when known.
+fn shell_alive(pid: u32, start: Option<u64>) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        let exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        exists && match (start, proc_start(pid)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, start);
+        false
+    }
+}
+
+/// An exclusive `flock` on a file, held until dropped. `wait`: block for it,
+/// else None when someone else has it.
+struct Lock(#[allow(dead_code)] std::fs::File);
+
+fn lock(path: &Path, wait: bool) -> Option<Lock> {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let op = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+        // SAFETY: a valid open descriptor; released when the file closes.
+        if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = wait;
+    Some(Lock(f))
+}
+
+// ---------------------------------------------------------------------------
+// Segments
+
+fn dir_of(app: &Path, terminal: &str) -> PathBuf {
+    app.join("sessions").join(terminal.replace('/', "_"))
+}
+
+fn is_open(seg: &Value) -> bool {
+    seg.get("ended").is_none_or(Value::is_null)
+}
+
+/// The segments as they are now, for reading only.
+fn read_segments(app: &Path, terminal: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir_of(app, terminal).join("segments.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
 }
 
-fn save(terminal: &str, segs: &[Value]) {
-    let dir = dir_of(terminal);
+/// Read, change and write the segments under the terminal's lock. `f` says
+/// whether it changed them. A file that doesn't parse is kept aside
+/// (`segments.json.corrupt-<ms>`), never written over.
+fn with_segments<R>(app: &Path, terminal: &str, now: u64, f: impl FnOnce(&mut Vec<Value>) -> (bool, R)) -> R {
+    let dir = dir_of(app, terminal);
     let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join(".segments.tmp");
-    if std::fs::write(&tmp, serde_json::to_string_pretty(segs).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join("segments.json"));
+    let _guard = lock(&dir.join(".segments.lock"), true);
+    let file = dir.join("segments.json");
+    let mut writable = true;
+    let mut segs = match std::fs::read_to_string(&file) {
+        Ok(t) => match serde_json::from_str::<Value>(&t) {
+            Ok(Value::Array(a)) => a,
+            _ => {
+                writable = std::fs::rename(&file, dir.join(format!("segments.json.corrupt-{now}"))).is_ok();
+                Vec::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => {
+            writable = false;
+            Vec::new()
+        }
+    };
+    let (changed, out) = f(&mut segs);
+    if changed && writable {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = dir.join(format!(".segments.{}.{nanos}.tmp", std::process::id()));
+        if std::fs::write(&tmp, serde_json::to_string_pretty(&segs).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
+    out
+}
+
+/// Where `steer run` runs: the shell that started it (it outlives the agent),
+/// when that shell started (a later process may get its pid), and the
+/// terminal's own creation time (a later terminal may get its address).
+#[derive(Debug, Clone, Default)]
+pub struct Origin {
+    pub shell: Option<u32>,
+    pub shell_start: Option<u64>,
+    pub terminal_created: Option<u64>,
+}
+
+/// This process's origin in `terminal`.
+pub fn origin(terminal: &str) -> Origin {
+    #[cfg(unix)]
+    // SAFETY: getppid has no preconditions.
+    let shell = Some(unsafe { libc::getppid() } as u32);
+    #[cfg(not(unix))]
+    let shell = None;
+    let core = HcCore::new();
+    let terminal_created = core
+        .run(&["get", terminal, "--json"], HC_MS)
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, o)| serde_json::from_slice::<Value>(&o).ok())
+        .and_then(|d| d.get("created_ms").and_then(Value::as_u64));
+    Origin { shell, shell_start: shell.and_then(proc_start), terminal_created }
+}
+
+fn apply_origin(seg: &mut Value, o: &Origin) {
+    seg["shell"] = json!(o.shell);
+    seg["shell_start"] = json!(o.shell_start);
+    if o.terminal_created.is_some() {
+        seg["terminal_created"] = json!(o.terminal_created);
+    }
+}
+
+/// Revive (a herdr mod) also brings agents back from the shell's rc file. In
+/// a terminal Steer runs, Steer does it: Revive's own per-terminal switch
+/// keeps it from doing it twice. Resuming by hand in Revive stays.
+pub fn label_revive_off(terminal: &str) {
+    let _ = HcCore::new().run(&["label", terminal, "revive.auto=off"], HC_MS);
 }
 
 /// `steer run` starting an agent in a terminal: a new segment, the last one ended.
-/// `shell` is the shell that ran it: still there with no agent means the
-/// person quit the agent; gone (core crash, reboot, logout) means it was lost.
-pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, shell: Option<u32>) {
-    let mut segs = segments(terminal);
-    let now = now_ms();
-    if let Some(last) = segs.last_mut()
-        && last.get("ended").map_or(true, Value::is_null)
-    {
-        last["ended"] = json!(now);
-    }
-    segs.push(json!({ "agent": agent, "cwd": cwd, "started": now, "ended": null, "native": native, "shell": shell }));
-    save(terminal, &segs);
+pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin) {
+    start_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, native, origin, now_ms());
 }
 
-/// `steer run --resume`: the open segment goes on, in a new shell.
-pub fn resumed_segment(terminal: &str, shell: Option<u32>) -> Option<Value> {
-    let mut segs = segments(terminal);
-    let last = segs.last_mut()?;
-    last["shell"] = json!(shell);
-    last["resumed"] = json!(now_ms());
-    last["ended"] = Value::Null;
-    let out = last.clone();
-    save(terminal, &segs);
-    Some(out)
-}
-
-fn end_segment(terminal: &str) {
-    let mut segs = segments(terminal);
-    if let Some(last) = segs.last_mut() {
-        last["ended"] = json!(now_ms());
-        save(terminal, &segs);
-    }
-}
-
-/// The CLI's own id for a segment's conversation, for resuming it: noted from
-/// the status line (Claude Code, droid, Antigravity), else found in the
-/// CLI's own records by folder and start time (Codex, Devin).
-pub fn native_id(seg: &Value) -> Option<String> {
-    if let Some(id) = seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        return Some(id.to_owned());
-    }
-    let agent = seg.get("agent").and_then(Value::as_str)?;
-    let cwd = seg.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let started = seg.get("started").and_then(Value::as_u64).unwrap_or(0);
-    let h = home();
-    match agent {
-        "codex" => {
-            let mut files = Vec::new();
-            files_under(&h.join(".codex/sessions"), 4, "jsonl", &mut files);
-            let path = newest(files.into_iter(), started, |p| {
-                first_line_json(p).and_then(|d| d.pointer("/payload/cwd").and_then(Value::as_str).map(|c| c == cwd)).unwrap_or(false)
-            })?;
-            // rollout-<time>-<uuid>.jsonl, and the meta line names it too.
-            first_line_json(&path).and_then(|d| d.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned))
-                .or_else(|| path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.get(s.len().saturating_sub(36)..)).map(str::to_owned))
+fn start_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin, now: u64) {
+    with_segments(app, terminal, now, |segs| {
+        if let Some(last) = segs.last_mut()
+            && is_open(last)
+        {
+            last["ended"] = json!(now);
         }
-        "devin" => {
-            let db = h.join(".local/share/devin/cli/sessions.db");
-            let q = cwd.replace('\'', "''");
-            sqlite(&db, &format!("select id from sessions where working_directory = '{q}' and created_at * 1000 + 1000 >= {started} order by created_at desc limit 1")).into_iter().next()
+        let mut seg = json!({ "agent": agent, "cwd": cwd, "started": now, "ended": null, "native": native });
+        apply_origin(&mut seg, origin);
+        segs.push(seg);
+        (true, ())
+    });
+}
+
+/// The conversation `steer run <agent> --resume` goes on with: the last
+/// segment's, only when it was this same agent.
+pub fn resume_native(terminal: &str, agent: &str) -> Option<String> {
+    resume_native_in(&crate::mods::app_dir(), &home(), terminal, agent, now_ms())
+}
+
+fn resume_native_in(app: &Path, home: &Path, terminal: &str, agent: &str, now: u64) -> Option<String> {
+    let segs = read_segments(app, terminal);
+    let last = segs.last().filter(|s| s.get("agent").and_then(Value::as_str) == Some(agent))?;
+    let (id, _) = find_native(home, last, now)?;
+    remember_native(app, terminal, last, &id, now);
+    Some(id)
+}
+
+/// `steer run <agent> --resume` started: the open segment goes on in a new
+/// shell, or, when the last one was another agent, a new segment begins.
+pub fn resumed_segment(terminal: &str, agent: &str, cwd: &str, origin: &Origin) {
+    resumed_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, origin, now_ms());
+}
+
+fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin: &Origin, now: u64) {
+    let same = with_segments(app, terminal, now, |segs| match segs.last_mut() {
+        Some(last) if last.get("agent").and_then(Value::as_str) == Some(agent) => {
+            apply_origin(last, origin);
+            last["resumed"] = json!(now);
+            last["ended"] = Value::Null;
+            (true, true)
         }
-        _ => None,
+        _ => (false, false),
+    });
+    if !same {
+        start_segment_in(app, terminal, agent, cwd, None, origin, now);
     }
 }
+
+/// The agent in a terminal is gone: its open segment ends.
+pub fn end_segment(terminal: &str) {
+    end_segment_in(&crate::mods::app_dir(), terminal, now_ms());
+}
+
+fn end_segment_in(app: &Path, terminal: &str, now: u64) {
+    with_segments(app, terminal, now, |segs| match segs.last_mut() {
+        Some(last) if is_open(last) => {
+            last["ended"] = json!(now);
+            (true, ())
+        }
+        _ => (false, ()),
+    });
+}
+
+/// The status line saw the CLI's own session id: remember it on the open segment.
+pub fn note_native(terminal: &str, agent: &str, id: &str, transcript: Option<&str>) {
+    note_native_in(&crate::mods::app_dir(), terminal, agent, id, transcript, now_ms());
+}
+
+fn note_native_in(app: &Path, terminal: &str, agent: &str, id: &str, transcript: Option<&str>, now: u64) {
+    // Read first: the status line runs often, and most times nothing changed.
+    let unchanged = |segs: &[Value]| {
+        segs.last().is_none_or(|last| {
+            last.get("agent").and_then(Value::as_str) != Some(agent)
+                || (last.get("native").and_then(Value::as_str) == Some(id)
+                    && (transcript.is_none() || last.get("transcript").and_then(Value::as_str) == transcript))
+        })
+    };
+    if unchanged(&read_segments(app, terminal)) {
+        return;
+    }
+    with_segments(app, terminal, now, |segs| {
+        if unchanged(segs) {
+            return (false, ());
+        }
+        let last = segs.last_mut().expect("checked above");
+        last["native"] = json!(id);
+        if let Some(t) = transcript {
+            last["transcript"] = json!(t);
+        }
+        (true, ())
+    });
+}
+
+/// A conversation found in the CLI's records is written on its segment, so
+/// it is never guessed again.
+fn remember_native(app: &Path, terminal: &str, seg: &Value, id: &str, now: u64) {
+    if seg.get("native").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return;
+    }
+    let (agent, started) = (seg.get("agent").cloned(), seg.get("started").cloned());
+    with_segments(app, terminal, now, |segs| {
+        let found = segs.iter_mut().find(|s| s.get("agent") == agent.as_ref() && s.get("started") == started.as_ref());
+        match found {
+            Some(s) if s.get("native").and_then(Value::as_str).is_none_or(str::is_empty) => {
+                s["native"] = json!(id);
+                (true, ())
+            }
+            _ => (false, ()),
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Resume
 
 /// Whether a terminal's shell has it back (`hc get --json`): core reports no
 /// foreground then, or the shell itself.
@@ -122,74 +424,116 @@ fn at_shell(d: &Value) -> bool {
 
 const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
 
+/// A word for a POSIX shell line, quoted whatever it holds.
+fn shell_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// What resume types into a terminal: back to the segment's folder, then the agent.
+fn resume_line(shim: &str, agent: &str, cwd: &str) -> String {
+    let run = format!("{} run {} --resume", shell_word(shim), shell_word(agent));
+    if cwd.is_empty() { run } else { format!("cd {} && {run}", shell_word(cwd)) }
+}
+
 /// `steer resume [--auto] [terminal…]`: agents lost with their shell (core
 /// crash, reboot, logout) start again in their terminal, on their own
 /// conversation, with nothing sent to them. An agent the person quit stays
 /// quit. `--auto` follows `archive.auto_resume` (on unless false).
 pub fn resume(args: &[String]) -> i32 {
-    let auto = args.iter().any(|a| a == "--auto");
-    if auto && crate::steer::config().pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
-        return 0;
+    match with_real_ctx(|cx| resume_in(cx, args)) {
+        Some(out) => {
+            println!("{}", json!({ "resumed": out }));
+            0
+        }
+        None => 1,
     }
-    let only: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let hc = crate::core_bin::path();
-    let run = |a: &[&str]| std::process::Command::new(&hc).args(a).output().ok();
-    let Some(ls) = run(&["ls", "--json"]).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { return 1 };
+}
+
+fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
+    let auto = args.iter().any(|a| a == "--auto");
+    if auto && cx.cfg.pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
+        return Some(Vec::new());
+    }
+    // One resume at a time: another one running already does this.
+    let Some(_guard) = lock(&cx.app.join("run/resume.lock"), false) else { return Some(Vec::new()) };
+    let only: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
+    let ls = cx.json(&["ls", "--json"])?;
+    let live: Vec<&str> = ls.get("terminals")?.as_array()?.iter().filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
+    let now = (cx.now)();
+    if only.is_empty() {
+        end_gone(cx, now);
+    }
     let mut out = Vec::new();
-    for t in ls.get("terminals").and_then(Value::as_array).into_iter().flatten() {
-        let Some(addr) = t.get("address").and_then(Value::as_str) else { continue };
-        if addr.contains('/') || (!only.is_empty() && !only.iter().any(|o| o.as_str() == addr)) {
+    for addr in live {
+        if addr.contains('/') || (!only.is_empty() && !only.contains(&addr)) {
             continue;
         }
-        let segs = segments(addr);
-        let Some(last) = segs.last() else { continue };
-        if !last.get("ended").map_or(true, Value::is_null) {
-            continue;
-        }
-        let Some(d) = run(&["get", addr, "--json"]).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { continue };
+        let segs = read_segments(&cx.app, addr);
+        let Some(last) = segs.last().filter(|s| is_open(s)) else { continue };
+        let Some(d) = cx.json(&["get", addr, "--json"]) else { continue };
         // Steer brings its sessions back (agy only through the PinGate shim):
         // Revive's switch for the terminal keeps it from starting them again.
         if d.pointer("/labels/revive.auto").and_then(Value::as_str) != Some("off") {
-            let _ = run(&["label", addr, "revive.auto=off"]);
+            let _ = cx.core.run(&["label", addr, "revive.auto=off"], HC_MS);
         }
         if !at_shell(&d) {
             continue; // the agent (or something else) is running there
         }
-        // Only sessions that noted their shell: without it a quit can't be told from a loss.
-        let Some(shell) = last.get("shell").and_then(Value::as_u64) else { continue };
-        if d.get("pid").and_then(Value::as_u64) == Some(shell) {
-            end_segment(addr); // the same shell: the person quit the agent
+        // Another terminal now has this address: the segment's terminal is gone.
+        if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), d.get("created_ms").and_then(Value::as_u64))
+            && was != is
+        {
+            end_segment_in(&cx.app, addr, now);
             continue;
         }
-        if last.get("resumed").and_then(Value::as_u64).is_some_and(|r| now_ms().saturating_sub(r) < 120_000) {
+        // Only sessions that noted their shell: without it a quit can't be told from a loss.
+        let Some(shell) = last.get("shell").and_then(Value::as_u64) else { continue };
+        if (cx.shell_alive)(shell as u32, last.get("shell_start").and_then(Value::as_u64)) {
+            end_segment_in(&cx.app, addr, now); // its shell is still there: the person quit the agent
+            continue;
+        }
+        let recent = |k: &str| last.get(k).and_then(Value::as_u64).is_some_and(|t| now.saturating_sub(t) < RESUME_GAP_MS);
+        if recent("resumed") || recent("resume_sent") {
             continue; // tried a moment ago; don't loop
         }
         let Some(agent) = last.get("agent").and_then(Value::as_str) else { continue };
-        let line = format!("{} run {agent} --resume", crate::steer::shim());
-        if run(&["send", addr, &line]).is_some_and(|o| o.status.success()) {
+        let cwd = last.get("cwd").and_then(Value::as_str).unwrap_or("");
+        // Noted before typing it: the next poll must not type it again.
+        let started = last.get("started").cloned();
+        let marked = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+            Some(l) if is_open(l) && l.get("started") == started.as_ref() => {
+                l["resume_sent"] = json!(now);
+                (true, true)
+            }
+            _ => (false, false),
+        });
+        if marked && cx.ok(&["send", addr, &resume_line(&cx.shim, agent, cwd)], SEND_MS) {
             out.push(json!({ "terminal": addr, "agent": agent }));
         }
     }
-    println!("{}", json!({ "resumed": out }));
-    0
+    Some(out)
 }
 
-/// The status line saw the CLI's own session id: remember it on the open segment.
-pub fn note_native(terminal: &str, agent: &str, id: &str, transcript: Option<&str>) {
-    let mut segs = segments(terminal);
-    let Some(last) = segs.last_mut() else { return };
-    if last.get("agent").and_then(Value::as_str) != Some(agent) {
-        return;
+/// Segments still open for terminals core no longer has (finished or removed) end.
+fn end_gone(cx: &Ctx, now: u64) {
+    let Some(all) = cx.json(&["ls", "--all", "--json"]) else { return };
+    let Some(terms) = all.get("terminals").and_then(Value::as_array) else { return };
+    let kept: Vec<&str> = terms
+        .iter()
+        .filter(|t| t.get("state").and_then(Value::as_str) != Some("finished"))
+        .filter_map(|t| t.get("address").and_then(Value::as_str))
+        .collect();
+    let Ok(rd) = std::fs::read_dir(cx.app.join("sessions")) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // Local terminals only (a machine's are `m_t2` here).
+        if name.contains('_') || kept.contains(&name.as_str()) {
+            continue;
+        }
+        if read_segments(&cx.app, &name).last().is_some_and(is_open) {
+            end_segment_in(&cx.app, &name, now);
+        }
     }
-    let same = last.get("native").and_then(Value::as_str) == Some(id) && (transcript.is_none() || last.get("transcript").and_then(Value::as_str) == transcript);
-    if same {
-        return;
-    }
-    last["native"] = json!(id);
-    if let Some(t) = transcript {
-        last["transcript"] = json!(t);
-    }
-    save(terminal, &segs);
 }
 
 /// One message of a conversation, whatever CLI it came from.
@@ -431,15 +775,36 @@ pub fn folder_key(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-fn newest(paths: impl Iterator<Item = PathBuf>, after_ms: u64, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    paths
-        .filter_map(|p| {
-            let m = std::fs::metadata(&p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
-            (m + 1000 >= after_ms).then_some((m, p))
-        })
-        .filter(|(_, p)| matches(p))
-        .max_by_key(|(m, _)| *m)
-        .map(|(_, p)| p)
+/// The window a segment's conversation was created in: from a second before
+/// it started until it ended (or now).
+fn window(seg: &Value, now: u64) -> (u64, u64) {
+    let started = seg.get("started").and_then(Value::as_u64).unwrap_or(0);
+    let ended = seg.get("ended").and_then(Value::as_u64).unwrap_or(now);
+    (started.saturating_sub(1000), ended.max(started))
+}
+
+/// When a file was made: birth time where the system keeps one, else last change.
+fn born_ms(p: &Path) -> Option<u64> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.created().or_else(|_| m.modified()).ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+/// `2026-11-29T10:00:05.123Z` → ms since the epoch (UTC).
+fn iso_ms(s: &str) -> Option<u64> {
+    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    let mut ms = 0;
+    if s.as_bytes().get(19) == Some(&b'.') {
+        let frac: String = s[20..].chars().take_while(char::is_ascii_digit).take(3).collect();
+        ms = format!("{frac:0<3}").parse::<i64>().unwrap_or(0);
+    }
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from((days * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms).ok()
 }
 
 fn files_under(dir: &Path, depth: usize, ext: &str, out: &mut Vec<PathBuf>) {
@@ -461,76 +826,153 @@ fn first_line_json(p: &Path) -> Option<Value> {
     serde_json::from_str(&line).ok()
 }
 
+fn stem(p: &Path) -> Option<String> {
+    p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+}
+
+/// The earliest file made inside the window.
+fn earliest_born(files: Vec<PathBuf>, (from, to): (u64, u64)) -> Option<PathBuf> {
+    files.into_iter().filter_map(|p| Some((born_ms(&p)?, p))).filter(|(t, _)| (from..=to).contains(t)).min_by_key(|(t, _)| *t).map(|(_, p)| p)
+}
+
+fn sql_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A read-only SQLite URI for a path (WAL rows included, unlike `immutable`).
+fn sqlite_uri(db: &Path) -> String {
+    let mut s = String::from("file:");
+    for b in db.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s.push_str("?mode=ro");
+    s
+}
+
 fn sqlite(db: &Path, sql: &str) -> Vec<String> {
-    let uri = format!("file:{}?immutable=1", db.display());
-    std::process::Command::new("sqlite3")
-        .args([uri.as_str(), sql])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect())
+    if !db.is_file() {
+        return Vec::new();
+    }
+    run_with_timeout(Command::new("sqlite3").args([sqlite_uri(db).as_str(), sql]), READ_MS)
+        .map(|(_, o)| String::from_utf8_lossy(&o).lines().map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
-/// The turns of one segment, from the CLI's own local record; None if it can't be found.
-pub fn segment_turns(seg: &Value) -> Option<(Vec<Turn>, String)> {
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+}
+
+/// Devin's rows, read as `hex(chat_message)` so a message with line breaks stays whole.
+fn devin_rows(hex: &[String]) -> Vec<String> {
+    hex.iter().map(|h| String::from_utf8_lossy(&unhex(h.trim())).into_owned()).collect()
+}
+
+/// A segment's conversation in its CLI's own records: its id and where it is.
+/// The segment's `native` id when known; else the conversation in its folder
+/// made inside its window, earliest first.
+fn find_native(home: &Path, seg: &Value, now: u64) -> Option<(String, PathBuf)> {
     let agent = seg.get("agent").and_then(Value::as_str)?;
     let cwd = seg.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let started = seg.get("started").and_then(Value::as_u64).unwrap_or(0);
     let native = seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let h = home();
+    let win = window(seg, now);
     match agent {
         "claude" => {
+            let id = native?;
             let path = seg.get("transcript").and_then(Value::as_str).map(PathBuf::from)
-                .or_else(|| native.map(|id| h.join(".claude/projects").join(folder_key(cwd)).join(format!("{id}.jsonl"))))?;
-            let text = std::fs::read_to_string(&path).ok()?;
-            Some((claude_turns(&text), path.display().to_string()))
+                .unwrap_or_else(|| home.join(".claude/projects").join(folder_key(cwd)).join(format!("{id}.jsonl")));
+            Some((id.to_owned(), path))
         }
         "codex" => {
             let mut files = Vec::new();
-            files_under(&h.join(".codex/sessions"), 4, "jsonl", &mut files);
-            let path = newest(files.into_iter(), started, |p| {
-                first_line_json(p).and_then(|d| d.pointer("/payload/cwd").and_then(Value::as_str).map(|c| c == cwd)).unwrap_or(false)
-            })?;
-            Some((codex_turns(&std::fs::read_to_string(&path).ok()?), path.display().to_string()))
+            files_under(&home.join(".codex/sessions"), 4, "jsonl", &mut files);
+            if let Some(id) = native {
+                // The id is enough to resume; the file is for reading it.
+                let path = files.into_iter().find(|p| stem(p).is_some_and(|s| s.ends_with(id))).unwrap_or_default();
+                return Some((id.to_owned(), path));
+            }
+            let (from, to) = win;
+            let (_, meta, path) = files
+                .into_iter()
+                .filter_map(|p| {
+                    let meta = first_line_json(&p)?;
+                    (meta.pointer("/payload/cwd").and_then(Value::as_str) == Some(cwd)).then_some(())?;
+                    let t = meta.pointer("/payload/timestamp").and_then(Value::as_str).and_then(iso_ms).or_else(|| born_ms(&p))?;
+                    (from..=to).contains(&t).then_some((t, meta, p))
+                })
+                .min_by_key(|(t, _, _)| *t)?;
+            // rollout-<time>-<uuid>.jsonl, and the meta line names it too.
+            let id = meta.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned)
+                .or_else(|| stem(&path).and_then(|s| s.get(s.len().saturating_sub(36)..).map(str::to_owned)))?;
+            Some((id, path))
         }
         "droid" => {
+            let dir = home.join(".factory/sessions").join(folder_key(cwd));
+            if let Some(id) = native {
+                return Some((id.to_owned(), dir.join(format!("{id}.jsonl"))));
+            }
             let mut files = Vec::new();
-            files_under(&h.join(".factory/sessions").join(folder_key(cwd)), 0, "jsonl", &mut files);
-            let path = match native {
-                Some(id) => files.into_iter().find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id))?,
-                None => newest(files.into_iter(), started, |_| true)?,
-            };
-            Some((droid_turns(&std::fs::read_to_string(&path).ok()?), path.display().to_string()))
+            files_under(&dir, 0, "jsonl", &mut files);
+            let path = earliest_born(files, win)?;
+            Some((stem(&path)?, path))
         }
         "devin" => {
-            let db = h.join(".local/share/devin/cli/sessions.db");
-            let q = cwd.replace('\'', "''");
-            let id = sqlite(&db, &format!("select id from sessions where working_directory = '{q}' and created_at * 1000 + 1000 >= {started} order by created_at desc limit 1")).into_iter().next()?;
-            let rows = sqlite(&db, &format!("select replace(replace(chat_message, char(10), '\\n'), char(13), '') from message_nodes where session_id = '{}' order by row_id", id.replace('\'', "''")));
-            let rows: Vec<String> = rows.into_iter().map(|r| r.replace("\\n", "\n")).collect();
-            Some((devin_turns(&rows), format!("{} · {id}", db.display())))
+            let db = home.join(".local/share/devin/cli/sessions.db");
+            if let Some(id) = native {
+                return Some((id.to_owned(), db));
+            }
+            let (from, to) = win;
+            let sql = format!(
+                "select id from sessions where working_directory = {} and created_at * 1000 >= {from} and created_at * 1000 <= {to} order by created_at asc limit 1",
+                sql_str(cwd)
+            );
+            let id = sqlite(&db, &sql).into_iter().next().filter(|s| !s.trim().is_empty())?;
+            Some((id.trim().to_owned(), db))
         }
         "agy" | "antigravity" => {
-            let dir = h.join(".gemini/antigravity-cli/conversations");
+            let dir = home.join(".gemini/antigravity-cli/conversations");
+            if let Some(id) = native {
+                return Some((id.to_owned(), dir.join(format!("{id}.db"))));
+            }
             let mut files = Vec::new();
             files_under(&dir, 0, "db", &mut files);
-            let path = match native {
-                Some(id) => dir.join(format!("{id}.db")),
-                None => newest(files.into_iter(), started, |_| true)?,
-            };
-            let hex = sqlite(&path, "select hex(step_payload) from steps order by idx");
+            let path = earliest_born(files, win)?;
+            Some((stem(&path)?, path))
+        }
+        _ => None,
+    }
+}
+
+/// The turns of one segment from its CLI's own record, where they came from,
+/// and the conversation's id; None if it can't be found.
+fn segment_turns(home: &Path, seg: &Value, now: u64) -> Option<(Vec<Turn>, String, String)> {
+    let agent = seg.get("agent").and_then(Value::as_str)?;
+    let (id, path) = find_native(home, seg, now)?;
+    let read = || std::fs::read_to_string(&path).ok();
+    let (turns, source) = match agent {
+        "claude" => (claude_turns(&read()?), path.display().to_string()),
+        "codex" => (codex_turns(&read()?), path.display().to_string()),
+        "droid" => (droid_turns(&read()?), path.display().to_string()),
+        "devin" => {
+            let rows = sqlite(&path, &format!("select hex(chat_message) from message_nodes where session_id = {} order by row_id", sql_str(&id)));
+            (devin_turns(&devin_rows(&rows)), format!("{} · {id}", path.display()))
+        }
+        "agy" | "antigravity" => {
             let mut turns = Vec::new();
-            for h in hex {
-                let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
-                let text = protobuf_strings(&bytes).into_iter().filter(|s| s.chars().count() > 3).collect::<Vec<_>>().join("\n");
+            for h in sqlite(&path, "select hex(step_payload) from steps order by idx") {
+                let text = protobuf_strings(&unhex(h.trim())).into_iter().filter(|s| s.chars().count() > 3).collect::<Vec<_>>().join("\n");
                 if !text.trim().is_empty() {
                     turns.push(Turn { role: "agent", text: clip(&text, 4000) });
                 }
             }
-            Some((turns, path.display().to_string()))
+            (turns, path.display().to_string())
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((turns, source, id))
 }
 
 pub fn agent_name(agent: &str) -> &'static str {
@@ -544,17 +986,49 @@ pub fn agent_name(agent: &str) -> &'static str {
     }
 }
 
+/// `11-29 14:05`, local time.
 fn hm(ms: u64) -> String {
-    let out = std::process::Command::new("date").args(["-r", &(ms / 1000).to_string(), "+%m-%d %H:%M"]).output().ok();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
+    #[cfg(unix)]
+    {
+        let t = (ms / 1000) as libc::time_t;
+        // SAFETY: localtime_r fills the zeroed tm it is given.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return String::new();
+        }
+        format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    }
+    #[cfg(not(unix))]
+    {
+        // UTC: days since the epoch to a civil date.
+        let s = (ms / 1000) as i64;
+        let z = s.div_euclid(86_400) + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        format!("{m:02}-{d:02} {:02}:{:02}", s.rem_euclid(86_400) / 3600, s.rem_euclid(3600) / 60)
+    }
+}
+
+/// A terminal's whole conversation as Markdown, emails taken out.
+struct History {
+    md: String,
+    turns: usize,
+    /// Conversations found by folder and time, to write on their segments.
+    found: Vec<(Value, String)>,
 }
 
 /// The whole conversation of a terminal, every segment, as Markdown.
 /// `terminal_text`: herdr's history of the terminal, added for what a
 /// segment's record doesn't hold (Antigravity's, a missing record).
-pub fn history_markdown(terminal: &str, segs: &[Value], terminal_text: Option<&str>) -> (String, usize) {
+fn history_markdown(home: &Path, terminal: &str, segs: &[Value], terminal_text: Option<&str>, now: u64) -> History {
     let mut md = format!("# 会话历史 · {terminal}\n\n由 Steer 从各 CLI 的本地记录导出，按时间顺序。工具输出过长的部分已截断。\n");
     let mut turns_total = 0;
+    let mut found = Vec::new();
     let mut need_terminal = segs.is_empty();
     for (i, seg) in segs.iter().enumerate() {
         let agent = seg.get("agent").and_then(Value::as_str).unwrap_or("");
@@ -562,11 +1036,13 @@ pub fn history_markdown(terminal: &str, segs: &[Value], terminal_text: Option<&s
         let from = seg.get("started").and_then(Value::as_u64).map(hm).unwrap_or_default();
         let to = seg.get("ended").and_then(Value::as_u64).map(hm).unwrap_or_else(|| "现在".into());
         md.push_str(&format!("\n## 第 {} 段 · {name} · {from} – {to}\n\n", i + 1));
-        match segment_turns(seg) {
-            Some((turns, source)) if !turns.is_empty() => {
+        match segment_turns(home, seg, now) {
+            Some((turns, source, id)) if !turns.is_empty() => {
+                if seg.get("native").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    found.push((seg.clone(), id));
+                }
                 md.push_str(&format!("来源：`{source}`\n\n"));
-                let users = turns.iter().filter(|t| t.role == "user").count();
-                turns_total += users;
+                turns_total += turns.iter().filter(|t| t.role == "user").count();
                 for t in turns {
                     match t.role {
                         "user" => md.push_str(&format!("### 用户\n\n{}\n\n", t.text.trim())),
@@ -590,32 +1066,45 @@ pub fn history_markdown(terminal: &str, segs: &[Value], terminal_text: Option<&s
         md.push_str(text.trim_end());
         md.push_str("\n```\n");
     }
-    (md, turns_total)
+    History { md: crate::steer::scrub_emails(&md), turns: turns_total, found }
 }
 
-fn terminal_text(terminal: &str) -> Option<String> {
-    let out = std::process::Command::new(crate::core_bin::path()).args(["read", terminal, "--lines", "4000"]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+fn terminal_text(cx: &Ctx, terminal: &str) -> Option<String> {
+    let (ok, out) = cx.core.run(&["read", terminal, "--lines", "4000"], READ_MS)?;
+    ok.then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The history of a terminal, with the conversations it found kept on their segments.
+fn write_history(cx: &Ctx, terminal: &str, segs: &[Value], now: u64) -> History {
+    let h = history_markdown(&cx.home, terminal, segs, terminal_text(cx, terminal).as_deref(), now);
+    for (seg, id) in &h.found {
+        remember_native(&cx.app, terminal, seg, id, now);
+    }
+    h
 }
 
 /// `steer history <terminal> [--out FILE]`: writes the history and prints where.
 pub fn history(args: &[String]) -> i32 {
+    with_real_ctx(|cx| history_in(cx, args))
+}
+
+fn history_in(cx: &Ctx, args: &[String]) -> i32 {
     let Some(terminal) = args.first() else {
         eprintln!("usage: steer history <terminal> [--out FILE]");
         return 2;
     };
     let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(PathBuf::from)
-        .unwrap_or_else(|| dir_of(terminal).join("history.md"));
-    let segs = segments(terminal);
-    let (md, turns) = history_markdown(terminal, &segs, terminal_text(terminal).as_deref());
+        .unwrap_or_else(|| dir_of(&cx.app, terminal).join("history.md"));
+    let segs = read_segments(&cx.app, terminal);
+    let h = write_history(cx, terminal, &segs, (cx.now)());
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(e) = std::fs::write(&out, &md) {
+    if let Err(e) = std::fs::write(&out, &h.md) {
         eprintln!("steer history: {e}");
         return 1;
     }
-    println!("{}", json!({ "path": out, "turns": turns, "segments": segs.len(), "tokens": estimate_tokens(&md) }));
+    println!("{}", json!({ "path": out, "turns": h.turns, "segments": segs.len(), "tokens": estimate_tokens(&h.md) }));
     0
 }
 
@@ -656,52 +1145,72 @@ pub fn handoff_prompt(terminal: &str, from: &str, path: &Path, turns: usize, tok
 
 /// `steer handoff <terminal> <agent> [--note TEXT]`: same session, the next agent.
 pub fn handoff(args: &[String]) -> i32 {
+    with_real_ctx(|cx| handoff_in(cx, args))
+}
+
+fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
     let (Some(terminal), Some(to)) = (args.first(), args.get(1)) else {
         eprintln!("usage: steer handoff <terminal> <claude|codex|agy|droid|devin> [--note TEXT]");
         return 2;
     };
+    // The next agent must be able to start before the current one is ended.
+    if !AGENTS.contains(&to.as_str()) {
+        eprintln!("steer handoff: unknown agent {to:?}: claude, codex, agy, droid or devin");
+        return 2;
+    }
+    if to == "agy" && !cx.home.join(".local/bin/agy").is_file() {
+        eprintln!("steer handoff: ~/.local/bin/agy is missing: Antigravity only runs through PinGate's script");
+        return 1;
+    }
     let note = args.iter().position(|a| a == "--note").and_then(|i| args.get(i + 1)).map(String::as_str);
-    let hc = crate::core_bin::path();
-    let segs = segments(terminal);
+    let now = (cx.now)();
+    let segs = read_segments(&cx.app, terminal);
     let from = segs.last().and_then(|s| s.get("agent")).and_then(Value::as_str).map(agent_name).unwrap_or("上一个 Agent");
-    let (md, turns) = history_markdown(terminal, &segs, terminal_text(terminal).as_deref());
-    let dir = dir_of(terminal);
+    let h = write_history(cx, terminal, &segs, now);
+    let dir = dir_of(&cx.app, terminal);
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("history-{}.md", now_ms()));
-    if let Err(e) = std::fs::write(&path, &md) {
+    let path = dir.join(format!("history-{now}.md"));
+    if let Err(e) = std::fs::write(&path, &h.md) {
         eprintln!("steer handoff: {e}");
         return 1;
     }
-    let prompt = handoff_prompt(terminal, from, &path, turns, estimate_tokens(&md), note, &crate::steer::config());
+    let prompt = handoff_prompt(terminal, from, &path, h.turns, estimate_tokens(&h.md), note, &cx.cfg);
     let task = dir.join("handoff-task.md");
-    let _ = std::fs::write(&task, &prompt);
+    if let Err(e) = std::fs::write(&task, crate::steer::scrub_emails(&prompt)) {
+        eprintln!("steer handoff: {e}");
+        return 1;
+    }
 
     // End the agent in that terminal, back to its shell (Steer runs agents in a
     // shell that stays): stop key, then the CLI's quit keys, until the shell has it.
-    let run = |a: &[&str]| std::process::Command::new(&hc).args(a).output().ok();
-    let shell_has_it = || {
-        run(&["get", terminal, "--json"])
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .is_some_and(|d| at_shell(&d))
-    };
+    let shell_has_it = || cx.json(&["get", terminal, "--json"]).is_some_and(|d| at_shell(&d));
     if !shell_has_it() {
-        let _ = run(&["interrupt", terminal]);
+        let _ = cx.core.run(&["interrupt", terminal], KEYS_MS);
     }
-    // CLIs quit on a quick second press (Claude Code's window is under a second).
-    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
-    'quit: for key in ["ctrl+c", "ctrl+d", "ctrl+c"] {
+    // ctrl+c goes twice in quick succession (CLIs quit on a quick second press;
+    // at a shell it is harmless). ctrl+d goes once at a time and never once the
+    // shell has the terminal: a ctrl+d reaching the shell ends the terminal.
+    let mut ctrl_d_unsure = false;
+    'quit: for key in ["ctrl+c", "ctrl+d", "ctrl+d", "ctrl+c"] {
         if shell_has_it() {
             break;
         }
-        let _ = run(&["keys", terminal, key]);
-        ms(250);
-        // A second ctrl+d at the shell would end the terminal itself.
-        if shell_has_it() {
-            break;
+        if key == "ctrl+d" {
+            if ctrl_d_unsure {
+                continue;
+            }
+            // Gave up waiting: it may still be pressed later, so no other ctrl+d.
+            ctrl_d_unsure = cx.core.run(&["keys", terminal, key], KEYS_MS).is_none();
+        } else {
+            let _ = cx.core.run(&["keys", terminal, key], KEYS_MS);
+            (cx.sleep)(250);
+            if shell_has_it() {
+                break;
+            }
+            let _ = cx.core.run(&["keys", terminal, key], KEYS_MS);
         }
-        let _ = run(&["keys", terminal, key]);
         for _ in 0..6 {
-            ms(300);
+            (cx.sleep)(300);
             if shell_has_it() {
                 break 'quit;
             }
@@ -711,25 +1220,19 @@ pub fn handoff(args: &[String]) -> i32 {
         eprintln!("steer handoff: the agent in {terminal} did not exit; the history is at {}", path.display());
         return 1;
     }
-    let line = format!("{} run {} --task-file {}", crate::steer::shim(), to, shell_word(&task.to_string_lossy()));
-    match run(&["send", terminal, &line]) {
-        Some(o) if o.status.success() => {
-            println!("{}", json!({ "terminal": terminal, "to": to, "history": path, "turns": turns }));
-            0
-        }
-        _ => {
-            eprintln!("steer handoff: could not start {to} in {terminal}");
-            1
-        }
+    let line = format!("{} run {} --task-file {}", shell_word(&cx.shim), shell_word(to), shell_word(&task.to_string_lossy()));
+    if cx.ok(&["send", terminal, &line], SEND_MS) {
+        println!("{}", json!({ "terminal": terminal, "to": to, "history": path, "turns": h.turns }));
+        0
+    } else {
+        eprintln!("steer handoff: could not start {to} in {terminal}");
+        1
     }
-}
-
-fn shell_word(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use super::*;
 
     #[test]
@@ -790,10 +1293,357 @@ mod tests {
         assert!(!at_shell(&json!({ "foreground": { "name": "devin", "pid": 9 } })));
     }
 
+
     #[test]
     fn history_falls_back_to_the_terminal() {
-        let (md, turns) = history_markdown("t9", &[], Some("$ ls\nREADME.md"));
-        assert_eq!(turns, 0);
-        assert!(md.contains("## 终端记录（herdr）") && md.contains("README.md"));
+        let h = history_markdown(Path::new("/nonexistent-steer-home"), "t9", &[], Some("$ ls\nREADME.md"), NOW);
+        assert_eq!(h.turns, 0);
+        assert!(h.md.contains("## 终端记录（herdr）") && h.md.contains("README.md"));
+    }
+
+    // ---- seams ----------------------------------------------------------
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    type Answer = Box<dyn Fn(&[String], &[Vec<String>]) -> Option<(bool, Vec<u8>)>>;
+
+    /// A core that answers from a function of the call and the calls before it.
+    struct Fake {
+        calls: RefCell<Vec<Vec<String>>>,
+        answer: Answer,
+    }
+
+    impl Core for Fake {
+        fn run(&self, args: &[&str], _timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let r = (self.answer)(&a, &self.calls.borrow());
+            self.calls.borrow_mut().push(a);
+            r
+        }
+    }
+
+    fn fake(answer: impl Fn(&[String], &[Vec<String>]) -> Option<(bool, Vec<u8>)> + 'static) -> Fake {
+        Fake { calls: RefCell::new(Vec::new()), answer: Box::new(answer) }
+    }
+
+    fn ok_json(v: &Value) -> Option<(bool, Vec<u8>)> {
+        Some((true, v.to_string().into_bytes()))
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("steer-archive-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn ctx<'a>(app: &Path, home: &Path, core: &'a dyn Core, alive: bool, cfg: Value) -> Ctx<'a> {
+        Ctx {
+            app: app.to_path_buf(),
+            home: home.to_path_buf(),
+            shim: "/app/bin/steer".into(),
+            cfg,
+            core,
+            now: Box::new(|| NOW),
+            sleep: Box::new(|_: u64| {}),
+            shell_alive: Box::new(move |_: u32, _: Option<u64>| alive),
+        }
+    }
+
+    fn write_segs(app: &Path, terminal: &str, segs: &Value) {
+        let d = dir_of(app, terminal);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("segments.json"), segs.to_string()).unwrap();
+    }
+
+    fn hexed(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02X}")).collect()
+    }
+
+    struct Resumed {
+        calls: Vec<Vec<String>>,
+        segs: Vec<Value>,
+        out: Option<Vec<Value>>,
+    }
+
+    /// `steer resume` over one terminal `t1` (or `addr`) holding `seg`, core reporting `get`.
+    fn resume_case(addr: &str, seg: Value, get: Value, alive: bool, cfg: Value, args: &[&str]) -> Resumed {
+        let app = temp("resume");
+        write_segs(&app, addr, &json!([seg]));
+        let a = addr.to_owned();
+        let core = fake(move |args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": a, "state": "live" }] })),
+            "get" => ok_json(&get),
+            _ => Some((true, Vec::new())),
+        });
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let out = resume_in(&ctx(&app, &app, &core, alive, cfg), &args);
+        let segs = read_segments(&app, addr);
+        let _ = std::fs::remove_dir_all(&app);
+        Resumed { calls: core.calls.into_inner(), segs, out }
+    }
+
+    fn sends(calls: &[Vec<String>]) -> Vec<String> {
+        calls.iter().filter(|c| c[0] == "send").map(|c| c[2].clone()).collect()
+    }
+
+    fn open_seg() -> Value {
+        json!({ "agent": "codex", "cwd": "/w x", "started": NOW - 600_000, "ended": null, "shell": 42, "shell_start": 7 })
+    }
+
+    fn at_shell_off() -> Value {
+        json!({ "foreground": null, "labels": { "revive.auto": "off" } })
+    }
+
+    #[test]
+    fn resume_decides_quit_vs_lost() {
+        // The shell that ran the agent is still there: the person quit it.
+        let r = resume_case("t1", open_seg(), at_shell_off(), true, Value::Null, &["--auto"]);
+        assert!(sends(&r.calls).is_empty());
+        assert_eq!(r.segs[0]["ended"], json!(NOW));
+
+        // Its shell is gone (core crash, reboot): typed back, in its folder, through the shim.
+        let r = resume_case("t1", open_seg(), at_shell_off(), false, Value::Null, &["--auto"]);
+        assert_eq!(sends(&r.calls), ["cd '/w x' && '/app/bin/steer' run 'codex' --resume"]);
+        assert_eq!(r.segs[0]["resume_sent"], json!(NOW));
+        assert!(r.segs[0]["ended"].is_null());
+        assert_eq!(r.out.unwrap().len(), 1);
+        assert!(!r.calls.iter().any(|c| c[0] == "label"), "already off");
+
+        // No shell noted: a quit can't be told from a loss.
+        let mut s = open_seg();
+        s.as_object_mut().unwrap().remove("shell");
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty() && r.segs[0]["ended"].is_null());
+
+        // Tried a moment ago, by `steer run --resume` or by a resume still on its way.
+        for key in ["resumed", "resume_sent"] {
+            let mut s = open_seg();
+            s[key] = json!(NOW - 1000);
+            let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+            assert!(sends(&r.calls).is_empty(), "{key}");
+        }
+        let mut s = open_seg();
+        s["resume_sent"] = json!(NOW - 200_000);
+        assert_eq!(sends(&resume_case("t1", s, at_shell_off(), false, Value::Null, &[]).calls).len(), 1, "long ago");
+
+        // The agent (or anything) runs there.
+        let r = resume_case("t1", open_seg(), json!({ "foreground": { "name": "codex" }, "labels": { "revive.auto": "off" } }), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty() && r.segs[0]["ended"].is_null());
+
+        // Another machine's terminal: not touched.
+        let r = resume_case("m/t2", open_seg(), at_shell_off(), false, Value::Null, &[]);
+        assert!(!r.calls.iter().any(|c| c[0] != "ls"), "{:?}", r.calls);
+
+        // Ended: nothing to bring back.
+        let mut s = open_seg();
+        s["ended"] = json!(NOW - 1000);
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(!r.calls.iter().any(|c| c[0] == "get" || c[0] == "send"));
+
+        // A terminal without Revive's switch gets it.
+        let r = resume_case("t1", open_seg(), json!({ "foreground": null, "labels": {} }), true, Value::Null, &[]);
+        assert!(r.calls.iter().any(|c| c == &["label", "t1", "revive.auto=off"]));
+
+        // Another terminal now has the address: ended, not resumed.
+        let mut s = open_seg();
+        s["terminal_created"] = json!(5);
+        let r = resume_case("t1", s, json!({ "foreground": null, "created_ms": 6, "labels": { "revive.auto": "off" } }), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty());
+        assert_eq!(r.segs[0]["ended"], json!(NOW));
+
+        // Switched off: `--auto` asks core nothing.
+        let r = resume_case("t1", open_seg(), at_shell_off(), false, json!({ "archive": { "auto_resume": false } }), &["--auto"]);
+        assert!(r.calls.is_empty() && r.segs[0]["ended"].is_null());
+    }
+
+    #[test]
+    fn resume_types_once_and_ends_gone_terminals() {
+        let app = temp("resume-once");
+        write_segs(&app, "t1", &json!([open_seg()]));
+        write_segs(&app, "t9", &json!([open_seg()])); // core no longer has t9
+        let core = fake(|args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t1", "state": "live" }] })),
+            "get" => ok_json(&at_shell_off()),
+            _ => Some((true, Vec::new())),
+        });
+        let cx = ctx(&app, &app, &core, false, Value::Null);
+        resume_in(&cx, &[]).unwrap();
+        resume_in(&cx, &[]).unwrap();
+        assert_eq!(sends(&core.calls.borrow()).len(), 1, "the second poll must not type it again");
+        assert_eq!(read_segments(&app, "t9")[0]["ended"], json!(NOW));
+        assert!(read_segments(&app, "t1")[0]["ended"].is_null());
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn segments_start_resume_end_and_note_native() {
+        let app = temp("segs");
+        let o = Origin { shell: Some(10), shell_start: Some(99), terminal_created: Some(5) };
+        start_segment_in(&app, "t1", "claude", "/w", Some("c1"), &o, 1000);
+        start_segment_in(&app, "t1", "codex", "/w", None, &o, 2000);
+        let s = read_segments(&app, "t1");
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0]["ended"], json!(2000));
+        assert_eq!((s[1]["shell"].clone(), s[1]["shell_start"].clone(), s[1]["terminal_created"].clone()), (json!(10), json!(99), json!(5)));
+
+        note_native_in(&app, "t1", "claude", "zzz", None, 2500); // not the open agent
+        note_native_in(&app, "t1", "codex", "x1", None, 2500);
+        let s = read_segments(&app, "t1");
+        assert_eq!((s[0]["native"].clone(), s[1]["native"].clone()), (json!("c1"), json!("x1")));
+
+        // Only the same agent goes on with the last conversation.
+        assert_eq!(resume_native_in(&app, &app, "t1", "codex", 3000).as_deref(), Some("x1"));
+        assert_eq!(resume_native_in(&app, &app, "t1", "claude", 3000), None);
+
+        end_segment_in(&app, "t1", 3000);
+        let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5) };
+        resumed_segment_in(&app, "t1", "codex", "/w", &o2, 4000);
+        let s = read_segments(&app, "t1");
+        assert_eq!(s.len(), 2);
+        assert!(s[1]["ended"].is_null());
+        assert_eq!((s[1]["resumed"].clone(), s[1]["shell"].clone()), (json!(4000), json!(11)));
+
+        // Another agent resumed here: a segment of its own.
+        resumed_segment_in(&app, "t1", "devin", "/w", &o2, 5000);
+        let s = read_segments(&app, "t1");
+        assert_eq!(s.len(), 3);
+        assert_eq!((s[1]["ended"].clone(), s[2]["agent"].clone(), s[2]["native"].clone()), (json!(5000), json!("devin"), Value::Null));
+
+        // A file that doesn't parse is kept aside, not written over.
+        std::fs::write(dir_of(&app, "t1").join("segments.json"), "{ not json").unwrap();
+        start_segment_in(&app, "t1", "droid", "/w", None, &o, 6000);
+        assert_eq!(read_segments(&app, "t1").len(), 1);
+        assert_eq!(std::fs::read_to_string(dir_of(&app, "t1").join("segments.json.corrupt-6000")).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn codex_native_id_from_matching_rollout() {
+        let home = temp("codex");
+        let app = home.join("app");
+        let day = home.join(".codex/sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = |id: &str, cwd: &str, ts: &str| {
+            let p = day.join(format!("rollout-2026-11-29T10-00-00-{id}.jsonl"));
+            let meta = json!({ "type": "session_meta", "payload": { "id": id, "cwd": cwd, "timestamp": ts } });
+            std::fs::write(&p, format!("{meta}\n")).unwrap();
+            p
+        };
+        rollout("aaaa", "/w", "2026-11-29T09:59:00.000Z"); // before
+        rollout("bbbb", "/w", "2026-11-29T10:00:05.000Z"); // the first inside
+        let c = rollout("cccc", "/w", "2026-11-29T10:00:30.000Z"); // later inside
+        rollout("dddd", "/other", "2026-11-29T10:00:01.000Z"); // another folder
+        rollout("eeee", "/w", "2026-11-29T10:05:00.000Z"); // after it ended
+        let started = iso_ms("2026-11-29T10:00:00Z").unwrap();
+        write_segs(&app, "t1", &json!([{ "agent": "codex", "cwd": "/w", "started": started, "ended": started + 60_000, "native": null }]));
+        assert_eq!(resume_native_in(&app, &home, "t1", "codex", NOW).as_deref(), Some("bbbb"));
+        assert_eq!(read_segments(&app, "t1")[0]["native"], json!("bbbb"), "kept, never guessed again");
+        let seg = json!({ "agent": "codex", "cwd": "/w", "started": started, "native": "cccc" });
+        assert_eq!(find_native(&home, &seg, NOW), Some(("cccc".to_owned(), c)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn devin_messages_with_line_breaks_stay_whole() {
+        let escaped = r#"{"role":"user","content":"第一行\n第二行"}"#;
+        let pretty = serde_json::to_string_pretty(&json!({ "role": "assistant", "content": "好的\n\n继续", "tool_calls": [] })).unwrap();
+        assert!(pretty.contains('\n'));
+        let turns = devin_turns(&devin_rows(&[hexed(escaped), format!("{}\n", hexed(&pretty))]));
+        assert_eq!(turns, [Turn { role: "user", text: "第一行\n第二行".into() }, Turn { role: "agent", text: "好的\n\n继续".into() }]);
+    }
+
+    fn handoff_core(gets_after_ctrl_d: usize) -> Fake {
+        fake(move |args, before| match args[0].as_str() {
+            "get" => {
+                let pressed = before.iter().position(|c| c == &["keys", "t1", "ctrl+d"]);
+                let gets = pressed.map_or(0, |i| before[i..].iter().filter(|c| c[0] == "get").count() + 1);
+                let shell = pressed.is_some() && gets >= gets_after_ctrl_d;
+                ok_json(&if shell { json!({ "foreground": null }) } else { json!({ "foreground": { "name": "claude" } }) })
+            }
+            "read" => Some((true, b"signed in as me@mail.example.io\n".to_vec())),
+            _ => Some((true, Vec::new())),
+        })
+    }
+
+    #[test]
+    fn handoff_quits_without_double_ctrl_d_then_sends_task_file() {
+        for slow in [1, 3] {
+            let app = temp("handoff");
+            write_segs(&app, "t1", &json!([{ "agent": "claude", "cwd": "/w", "started": NOW - 1000, "ended": null }]));
+            let core = handoff_core(slow);
+            let args: Vec<String> = ["t1", "codex"].iter().map(|s| s.to_string()).collect();
+            assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &args), 0);
+            let calls = core.calls.into_inner();
+            let d = calls.iter().position(|c| c == &["keys", "t1", "ctrl+d"]).expect("one ctrl+d");
+            assert_eq!(calls.iter().filter(|c| c[0] == "keys" && c[2] == "ctrl+d").count(), 1, "{calls:?}");
+            assert!(!calls[d + 1..].iter().any(|c| c[0] == "keys"), "nothing pressed once the shell has it");
+            let task = dir_of(&app, "t1").join("handoff-task.md");
+            assert_eq!(sends(&calls), [format!("'/app/bin/steer' run 'codex' --task-file '{}'", task.display())]);
+            assert!(std::fs::read_to_string(&task).unwrap().contains("先完整阅读"));
+            let _ = std::fs::remove_dir_all(&app);
+        }
+    }
+
+    #[test]
+    fn handoff_rejects_unknown_agent_before_quitting() {
+        let app = temp("handoff-reject");
+        let core = handoff_core(1);
+        let args = |to: &str| vec!["t1".to_owned(), to.to_owned()];
+        assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &args("gemini; rm -rf ~")), 2);
+        // Antigravity only through PinGate's script, missing in this home.
+        assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &args("agy")), 1);
+        assert!(core.calls.borrow().is_empty(), "nothing quit, nothing written");
+        assert!(!dir_of(&app, "t1").exists());
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn history_files_have_no_emails() {
+        let home = temp("emails");
+        let app = home.join("app");
+        let proj = home.join(".claude/projects").join(folder_key("/w"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("s1.jsonl"), r#"{"type":"user","message":{"role":"user","content":"mail a.b@corp.example.com the report"}}"#).unwrap();
+        // The agy segment has no record here: herdr's terminal text is added, email and all.
+        write_segs(&app, "t1", &json!([
+            { "agent": "claude", "cwd": "/w", "started": NOW - 9000, "ended": NOW - 5000, "native": "s1" },
+            { "agent": "agy", "cwd": "/w", "started": NOW - 5000, "ended": null }
+        ]));
+        let core = handoff_core(1);
+        let cx = ctx(&app, &home, &core, true, Value::Null);
+        let out = home.join("preview.md");
+        assert_eq!(history_in(&cx, &["t1".into(), "--out".into(), out.to_string_lossy().into_owned()]), 0);
+        assert_eq!(handoff_in(&cx, &["t1".into(), "codex".into(), "--note".into(), "cc x@y.io".into()]), 0);
+        let mut files = vec![out];
+        files.extend(std::fs::read_dir(dir_of(&app, "t1")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")));
+        assert!(files.len() >= 3, "{files:?}");
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(!text.contains('@'), "{}: {text}", f.display());
+            assert!(text.contains('…'), "{}", f.display());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn times_and_uris_need_no_system_tools() {
+        let t = hm(NOW);
+        assert_eq!((t.chars().count(), t.chars().nth(2), t.chars().nth(5), t.chars().nth(8)), (11, Some('-'), Some(' '), Some(':')), "{t}");
+        assert_eq!(iso_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        assert_eq!(iso_ms("2000-03-01T00:00:00Z"), Some(951_868_800_000));
+        assert_eq!(sqlite_uri(Path::new("/a b/x?y#.db")), "file:/a%20b/x%3Fy%23.db?mode=ro");
+        assert_eq!(resume_line("/s/steer", "codex", "/it's"), r#"cd '/it'\''s' && '/s/steer' run 'codex' --resume"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_is_alive_only_as_the_same_process() {
+        let me = std::process::id();
+        let start = proc_start(me);
+        assert!(start.is_some());
+        assert!(shell_alive(me, start) && shell_alive(me, None));
+        assert!(!shell_alive(me, start.map(|s| s + 1)));
+        assert!(!shell_alive(0, None));
     }
 }
