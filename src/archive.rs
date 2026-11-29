@@ -1763,13 +1763,19 @@ pub fn history(args: &[String]) -> i32 {
 
 fn history_in(cx: &Ctx, args: &[String]) -> i32 {
     let Some(terminal) = args.first() else {
-        eprintln!("usage: steer history <terminal> [--out FILE]");
+        eprintln!("usage: steer history <terminal> [--out FILE | --stats]");
         return 2;
     };
-    let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(PathBuf::from)
-        .unwrap_or_else(|| private_dir(&cx.app, terminal).join("history.md"));
+    let stats_only = args.iter().any(|a| a == "--stats");
     let segs = read_segments(&cx.app, terminal);
     let h = write_history(cx, terminal, &segs, (cx.now)());
+    let tokens = estimate_tokens(&h.md);
+    if stats_only {
+        println!("{}", json!({ "turns": h.turns, "segments": segs.len(), "tokens": tokens }));
+        return 0;
+    }
+    let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(PathBuf::from)
+        .unwrap_or_else(|| private_dir(&cx.app, terminal).join("history.md"));
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1777,7 +1783,7 @@ fn history_in(cx: &Ctx, args: &[String]) -> i32 {
         eprintln!("steer history: {e}");
         return 1;
     }
-    println!("{}", json!({ "path": out, "turns": h.turns, "segments": segs.len(), "tokens": estimate_tokens(&h.md) }));
+    println!("{}", json!({ "path": out, "turns": h.turns, "segments": segs.len(), "tokens": tokens }));
     0
 }
 

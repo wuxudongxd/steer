@@ -29,8 +29,8 @@ color:
   accent_foreground:     { $type: color, $value: "#ffffff" }
   destructive:           { $type: color, $value: { dark: "#ff7a7a", light: "#c8353a" } }
   destructive_foreground: { $type: color, $value: "#ffffff" }
-  border:                { $type: color, $value: { dark: "rgba(255,255,255,0.06)", light: "rgba(0,0,0,0.07)" }, $description: 1px 细线 }
-  input:                 { $type: color, $value: { dark: "rgba(255,255,255,0.11)", light: "rgba(0,0,0,0.12)" }, $description: 控件描边、强分割 }
+  border:                { $type: color, $value: { dark: "rgba(255,255,255,0.08)", light: "rgba(0,0,0,0.10)" }, $description: 1px 清晰细线（浅色压住白卡边缘、不靠模糊阴影） }
+  input:                 { $type: color, $value: { dark: "rgba(255,255,255,0.14)", light: "rgba(0,0,0,0.16)" }, $description: 控件描边、强分割 }
   ring:                  { $type: color, $value: { dark: "#8fb8ff", light: "#2160c4" }, $description: 键盘焦点环 }
   selection:             { $type: color, $value: { dark: "rgba(143,184,255,0.25)", light: "rgba(33,96,196,0.18)" } }
 
@@ -85,7 +85,7 @@ size:
   control:      { $type: dimension, $value: 30px, $description: 搜索框、分段控件 }
   button:       { $type: dimension, $value: 28px }
   header:       { $type: dimension, $value: 44px, $description: 顶栏、抽屉标题栏 }
-  sidebar:      { $type: dimension, $value: 248px }
+  sidebar:      { $type: dimension, $value: 232px }
   drawer:       { $type: dimension, $value: 360px }
   rail:         { $type: dimension, $value: 40px }
   rail_button:  { $type: dimension, $value: 30px }
@@ -186,7 +186,7 @@ Steer 是给自己用的 Agent 开发工作台：中间是真终端，里面跑 
 ## 5. 形状与层级
 
 - 圆角三档：`sm` 4（标签、角标）、`md` 8（按钮、输入、行）、`lg` 12（浮起卡片）。嵌套时外圆角 = 内圆角 + 内边距，内圆角不小于 4。
-- 阴影只给浮起卡片（`elevation.card`），一层描边加一层柔和投影；行、按钮、输入框不加阴影。
+- 阴影只给真正浮起的弹窗与菜单（`elevation.card`）；主工作区的平面卡片（终端区、右侧抽屉）靠表面明度差与清晰 1px `border` 分层，不加外扩模糊阴影，避免在 8px 缝隙里发糊叠加；行、按钮、输入框不加阴影。
 - 分割用 1px `border`；强分割（控件描边）用 `input`。
 
 ## 6. 动效

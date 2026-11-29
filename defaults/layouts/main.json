@@ -17,9 +17,9 @@
       "id": "sidebar",
       "type": "column",
       "size": {
-        "px": 248
+        "px": 232
       },
-      "min": 200,
+      "min": 196,
       "max": 420,
       "resizable": false,
       "children": [
@@ -55,7 +55,6 @@
         "width": 1,
         "color": "border"
       },
-      "shadow": "sm",
       "resizable": false,
       "children": [
         {
@@ -107,7 +106,6 @@
         "width": 1,
         "color": "border"
       },
-      "shadow": "sm",
       "children": [
         {
           "id": "panel-body",

@@ -8,8 +8,8 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, panes, terminals, spaces, agents, run } from "herdr";
-import { S, R, T, Z, icon, mono, tid, tidChip, agentOf, gitDirs, headBranch, watchLoop, steerTheme } from "./kit.js";
+import { focused, panes, terminals, spaces, agents, layout, run } from "herdr";
+import { S, R, T, Z, icon, iconButton, findNode, mono, tid, tidChip, agentOf, gitDirs, headBranch, watchLoop, steerTheme } from "./kit.js";
 
 export default class Crumb extends View {
   init(_props, cx) {
@@ -61,7 +61,11 @@ export default class Crumb extends View {
     const address = child ? child.address : pane?.terminal;
     const sep = (s) => div().flex_none().text_color(t.dim).child(s);
 
+    const sidebarHidden = findNode(layout(), "sidebar")?.hidden === true;
     let row = h_flex().size_full().px(S.lg).gap(S.sm).items_center().text_size(T.md.size).min_w(0);
+    if (sidebarHidden) {
+      row = row.child(iconButton(t, "show-sidebar", "panel-right", { size: Z.button, tooltip: "显示侧栏 (⌘B)", onClick: () => run("layout.show", { id: "sidebar" }) }));
+    }
     if (child && pane?.terminal) {
       row = row.child(div().id("crumb-parent").flex_none().font_family(mono()).text_size(T.sm.size).text_color(t.link).cursor_pointer()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())

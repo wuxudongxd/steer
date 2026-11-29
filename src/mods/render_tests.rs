@@ -2014,12 +2014,11 @@ fn process_calls(calls: &Rc<RefCell<Calls>>) -> usize {
 }
 
 #[gpui::test]
-fn steer_sidebar_resumes_when_a_terminal_comes_back_with_a_new_pid(cx: &mut TestAppContext) {
+fn steer_sidebar_spawns_no_resume_process_on_pid_change(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     let calls = Rc::new(RefCell::new(Calls::default()));
-    calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
-        "exec" if first == "/fixture/app/bin/steer" && args == &json!(["resume", "--auto"]) => ran(0, r#"{"resumed":[]}"#),
+    calls.borrow_mut().fake = Some(fake(|name, _, _, _| match name {
         "exec" => ran(128, ""),
         _ => None,
     }));
@@ -2031,15 +2030,9 @@ fn steer_sidebar_resumes_when_a_terminal_comes_back_with_a_new_pid(cx: &mut Test
     let (window, mut session) = load_session(cx, staged.0.join("mods/steer-sidebar"), Policy::new().with_host_module(herdr).unwrap());
     let resumes = || calls_of(&calls, "exec").iter().filter(|a| a[1] == json!(["resume", "--auto"])).count();
     describe_open(cx, window, &mut session);
-    assert_eq!(resumes(), 1, "once at start");
-    describe_open(cx, window, &mut session);
-    assert_eq!(resumes(), 1, "nothing changed: no resume");
-    // The core came back: the same terminals, the shell of t1 started again.
     terms.borrow_mut()[0]["pid"] = json!(200);
     describe_open(cx, window, &mut session);
-    assert_eq!(resumes(), 2, "a new pid under the same address is a change");
-    describe_open(cx, window, &mut session);
-    assert_eq!(resumes(), 2);
+    assert_eq!(resumes(), 0, "crash auto-resume runs in-process in window.rs, never spawning a redundant app process from sidebar");
     close_session(cx, window, session);
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
 }

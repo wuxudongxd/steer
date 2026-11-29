@@ -23,7 +23,7 @@ export const tokens = {
     "control": 30,
     "button": 28,
     "header": 44,
-    "sidebar": 248,
+    "sidebar": 232,
     "drawer": 360,
     "rail": 40,
     "rail_button": 30,

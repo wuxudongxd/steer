@@ -53,11 +53,11 @@ export function icon(name, size, color) {
  * `window`: its context window in tokens, when known.
  */
 export const AGENTS = [
-  { key: "claude", program: "claude", aliases: ["claude-code"], name: "Claude Code", letter: "C", window: 1000000 },
-  { key: "codex", program: "codex", aliases: [], name: "Codex", letter: "X", window: 272000 },
-  { key: "agy", program: "antigravity", aliases: [], name: "Antigravity", letter: "A", window: 1048576 },
-  { key: "droid", program: "droid", aliases: ["factory-droid"], name: "droid", letter: "D", window: null },
-  { key: "devin", program: "devin", aliases: [], name: "Devin", letter: "V", window: null },
+  { key: "claude", program: "claude", aliases: ["claude-code"], name: "Claude Code", letter: "C", tone: "blocked", window: 1000000 },
+  { key: "codex", program: "codex", aliases: [], name: "Codex", letter: "X", tone: "done", window: 272000 },
+  { key: "agy", program: "antigravity", aliases: [], name: "Antigravity", letter: "A", tone: "working", window: 1048576 },
+  { key: "droid", program: "droid", aliases: ["factory-droid"], name: "droid", letter: "D", tone: "accent", window: null },
+  { key: "devin", program: "devin", aliases: [], name: "Devin", letter: "V", tone: "foreground", window: null },
 ];
 
 /** An agent by Steer's key or herdr's program key ("agy" and "antigravity" alike). */
@@ -76,17 +76,18 @@ export function installedIn(known, a) {
   return known ? known.some((k) => k.key === a.program && k.installed) : undefined;
 }
 
-/** The 18px one-letter agent mark (DESIGN 7.2). */
-export function letterTile(t, letter) {
+/** The 18px one-letter agent mark (DESIGN 7.2), with a restrained per-CLI tone. */
+export function letterTile(t, letter, tone = null) {
+  const fg = (tone && t[tone]) || t.muted;
   return div().flex_none().w(18).h(18).rounded(R.sm).border_1().border_color(t.input)
-    .flex().items_center().justify_center()
-    .text_size(T.xs.size).font_semibold().text_color(t.muted).child(letter);
+    .bg(t.hover).flex().items_center().justify_center()
+    .text_size(T.xs.size).font_semibold().text_color(fg).child(letter);
 }
 
 /** The agent mark for a terminal: its agent's letter, `$` for a shell. */
 export function tag(t, program, app) {
   const a = agentOf(program, app);
-  return letterTile(t, a?.letter ?? (program?.shell ? "$" : (program?.name ?? "?").charAt(0).toUpperCase()));
+  return letterTile(t, a?.letter ?? (program?.shell ? "$" : (program?.name ?? "?").charAt(0).toUpperCase()), a?.tone ?? null);
 }
 
 /** A selectable chip (Agent, project, folder pickers). */
@@ -104,7 +105,7 @@ export function chip(t, id, on, children, { disabled = false, onClick = null, to
 
 /** An agent chip: its letter tile and name. */
 export function agentChip(t, id, a, { on = false, disabled = false, onClick = null } = {}) {
-  return chip(t, id, on, [letterTile(t, a.letter), div().child(a.name)], { disabled, onClick, tooltip: disabled ? `没有找到 ${a.name}` : null });
+  return chip(t, id, on, [letterTile(t, a.letter, a.tone), div().child(a.name)], { disabled, onClick, tooltip: disabled ? `没有找到 ${a.name}` : null });
 }
 
 /** The 14px check box mark. */
@@ -259,6 +260,50 @@ export function searchBox(t, id, state, focused, { height = Z.control } = {}) {
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(icon("search", 14, t.dim))
     .child(Input.new(state).flex_1().h_full().text_size(T.md.size).text_color(t.foreground));
+}
+
+/** A standard text field with a visible `t.ring` keyboard focus border (DESIGN 2.1, 7.1). */
+export function inputBox(t, id, state, focused, { height = Z.control + S.xs + S.xxs, textSize = T.md.size } = {}) {
+  return h_flex().id(id).h(height).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
+    .border_1().border_color(focused ? t.ring : t.border)
+    .cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click(() => state.focus())
+    .child(Input.new(state).flex_1().h_full().text_size(textSize).text_color(t.foreground));
+}
+
+/** Shared modal frame for Steer's dialogs (launch / handoff / delegate). */
+export function dialogFrame(t, { title, sub = null, body = [], footer = [], onClose }) {
+  return v_flex().w_full()
+    .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_start().justify_between()
+      .child(v_flex().gap(S.xxs)
+        .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child(title))
+        .when(Boolean(sub), (el) => el.child(sub)))
+      .child(div().id("close").w(Z.button - S.xs).h(Z.button - S.xs).rounded(R.sm).flex().items_center().justify_center()
+        .cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClose).child(icon("x", 14, t.muted))))
+    .child(v_flex().px(S.lg).pb(S.md).gap(S.md).children(body.filter(Boolean)))
+    .child(h_flex().px(S.lg).py(S.sm + S.xxs).gap(S.sm).justify_end().border_t_1().border_color(t.border).children(footer.filter(Boolean)));
+}
+
+/** Whether `cwd` is a Steer-managed worktree under `<repo>/.worktrees/<name>`. */
+export function isSteerWorktree(cwd) {
+  return typeof cwd === "string" && /\/\.worktrees\/[^/]+$/.test(cwd.replace(/\/+$/, ""));
+}
+
+/** Removes a Steer-managed worktree and its `steer/*` branch when clean (`force` drops changes). */
+export async function cleanupWorktree(exec_, cwd, { force = false } = {}) {
+  const dir = cwd.replace(/\/+$/, "");
+  const m = dir.match(/^(.*)\/\.worktrees\/([^/]+)$/);
+  if (!m) return { ok: false, error: "不是 Steer 管理的 worktree" };
+  const [, repo] = m;
+  const br = await exec_("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: dir }).catch(() => null);
+  const branch = br?.code === 0 ? br.stdout.trim() : "";
+  const args = ["worktree", "remove", ...(force ? ["--force"] : []), dir];
+  const rm = await exec_("git", args, { cwd: repo }).catch((e) => ({ code: 1, stderr: String(e) }));
+  if (rm.code !== 0) return { ok: false, error: (rm.stderr || rm.stdout || "移除 worktree 失败").trim() };
+  if (branch.startsWith("steer/")) {
+    await exec_("git", ["branch", force ? "-D" : "-d", branch], { cwd: repo }).catch(() => null);
+  }
+  return { ok: true, error: null };
 }
 
 /**

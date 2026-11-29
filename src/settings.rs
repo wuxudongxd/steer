@@ -188,7 +188,9 @@ fn install_theme(path: &std::path::Path, name: &str, text: &str) {
 const PREVIOUS_STEER_THEMES: &[(&str, &str)] = &[
     ("steer-dark", "8eaf4f54b0dd0e0c"),
     ("steer-dark", "ebee1b942613d7e7"),
+    ("steer-dark", "91d2cec3ee2ff08f"),
     ("steer-light", "288261d6d13485dc"),
+    ("steer-light", "05d49038babb6ac6"),
 ];
 
 fn fingerprint(bytes: &[u8]) -> String {

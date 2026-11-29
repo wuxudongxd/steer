@@ -6,9 +6,9 @@
 // Props: { terminal, cwd }.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import { hc, exec, props, closeOverlay, appHome, home, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
 // A role template is a Markdown file; its body (front matter dropped) leads the task.
@@ -26,13 +26,16 @@ export default class Delegate extends View {
     this.report = true;
     this.roles = [];
     this.role = null;
-    this.machines = [];
     this.known = null;
     this.broken = false;
     this.busy = false; this.error = null;
+    this.taskFocused = false;
+    this.showCmd = false;
     this.task = InputState.new({ placeholder: "子任务，例如：补齐对比度测试" });
     this.task.on("submit", (_e, cx) => this.go(cx));
     this.task.on("change", (_e, cx) => cx.notify());
+    this.task.on("focus", (_e, cx) => { this.taskFocused = true; cx.notify(); });
+    this.task.on("blur", (_e, cx) => { this.taskFocused = false; cx.notify(); });
     if (checking()) return;
     this.task.focus();
     let loaded;
@@ -54,16 +57,11 @@ export default class Delegate extends View {
       this.known = await knownAgents().catch(() => []);
       cx.notify();
     });
-    // Role templates and machines: listed once, when the card opens.
+    // Role templates: listed once, shown only when templates exist.
     cx.spawn(async (cx) => {
       const r = await exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; for f in *.md; do [ -e "$f" ] && printf "%s\\n" "${f%.md}"; done', "templates", TEMPLATES()]).catch(() => null);
       this.roles = (r?.stdout ?? "").split("\n").filter(Boolean);
-      cx.notify();
-    });
-    cx.spawn(async (cx) => {
-      const r = await hc(["machine", "ls", "--json"]).catch(() => null);
-      try { this.machines = (JSON.parse(r?.stdout || "{}").machines ?? []).map((m) => m.name).filter(Boolean); } catch { this.machines = []; }
-      cx.notify();
+      if (this.roles.length) cx.notify();
     });
     // steer-delegate.task:<text> / .agent:<key> / .role:<name> / .writable / .readonly / .worktree:new|current / .report:on|off / .go:
     // the same as the controls, for keys and `steer do`.
@@ -145,26 +143,20 @@ export default class Delegate extends View {
     const task = this.task.value().trim();
     const where = this.inWorktree() ? ".worktrees/…" : this.cwd ? tilde(this.cwd) : null;
     const preview = `hc run --bg --parent ${tid(this.terminal)}${where ? ` --cwd ${where}` : ""} -- steer run ${this.agent} --child --task ${task ? "…" : "<子任务>"}`;
-    // No background of its own: the dialog frame paints `popover` with its rounded corners.
-    return v_flex().w_full()
-      .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_start().justify_between()
-        .child(v_flex()
-          .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("委派子任务"))
-          .child(h_flex().gap(S.xs).text_size(T.sm.size).text_color(t.dim)
-            .child(div().child("由")).child(div().font_family(mono()).child(tid(this.terminal))).child(div().child("调度"))))
-        .child(div().id("close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child(icon("x", 14, t.muted))))
-      .child(v_flex().px(S.lg).pb(S.md).gap(S.md)
-        .when(this.broken, (el) => el.child(brokenHint(t, steerJson())))
-        .child(v_flex().child(label("角色")).child(this.roles.length
-          ? row([pick("role-none", !this.role, "不用模板", () => { this.role = null; }),
-            ...this.roles.map((n) => pick(`role-${n}`, this.role === n, n, () => { this.role = n; }))])
-          : div().text_size(T.sm.size).text_color(t.dim).child("没有角色模板")))
-        .child(v_flex().child(label("Agent")).child(row(AGENTS.filter((a) => this.allowed.includes(a.key)).map((a) =>
+    return dialogFrame(t, {
+      title: "委派子任务",
+      sub: h_flex().gap(S.xs).text_size(T.sm.size).text_color(t.dim)
+        .child(div().child("由")).child(div().font_family(mono()).child(tid(this.terminal))).child(div().child("调度")),
+      onClose: () => closeOverlay(props().overlay),
+      body: [
+        this.broken && brokenHint(t, steerJson()),
+        this.roles.length > 0 && v_flex().child(label("角色")).child(row([pick("role-none", !this.role, "不用模板", () => { this.role = null; }),
+          ...this.roles.map((n) => pick(`role-${n}`, this.role === n, n, () => { this.role = n; }))])),
+        v_flex().child(label("Agent")).child(row(AGENTS.filter((a) => this.allowed.includes(a.key)).map((a) =>
           agentChip(t, `agent-${a.key}`, a, { on: this.agent === a.key, disabled: installedIn(this.known, a) === false,
-            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))))
-        .child(v_flex().child(label("任务")).child(h_flex().id("task").h(Z.control + S.xs + S.xxs).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
-          .child(Input.new(this.task).flex_1().h_full().text_size(T.md.size).text_color(t.foreground))))
-        .child(h_flex().gap(S.xl).items_start()
+            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))),
+        v_flex().child(label("任务")).child(inputBox(t, "task", this.task, this.taskFocused)),
+        h_flex().gap(S.xl).items_start()
           .child(v_flex().child(label("权限")).child(row([
             pick("perm-read", !this.writable, "只读", () => { this.writable = false; }),
             pick("perm-write", this.writable, "可写", () => { this.writable = true; }),
@@ -172,21 +164,23 @@ export default class Delegate extends View {
           .child(v_flex().child(label("目录")).child(row([
             pick("dir-current", !this.inWorktree(), "当前", () => { this.newWorktree = false; }, { disabled: !this.writable }),
             pick("dir-new", this.inWorktree(), "新建 worktree", () => { this.newWorktree = true; }, { disabled: !this.writable }),
-          ])))
-          .child(v_flex().child(label("机器")).child(row([
-            pick("machine-local", true, "本机", () => {}),
-            ...this.machines.map((m) => pick(`machine-${m}`, false, m, () => {}, { disabled: true, tooltip: "Steer 只在本机启动子 Agent" })),
-          ]))))
-        .when(conflict, (el) => el.child(h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
+          ]))),
+        conflict && h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
           .child(icon("triangle-alert", 12, t.blocked))
-          .child(div().child(`可写 + 当前目录：会和 ${tid(this.terminal)} 同时改同一个目录，建议新建 worktree`))))
-        .child(checkbox(t, "report", this.report, `完成或受阻时向 ${tid(this.terminal)} 汇报`, (_e, cx) => { this.report = !this.report; cx.notify(); }))
-        .child(div().p(S.sm + S.xxs).rounded(R.md).bg(t.hover).font_family(mono()).text_size(T.sm.size).text_color(t.muted)
-          .child(preview))
-        .when(Boolean(this.error), (el) => el.child(h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
-          .child(icon("triangle-alert", 12, t.blocked)).child(this.error))))
-      .child(h_flex().px(S.lg).py(S.sm + S.xxs).gap(S.sm).justify_end().border_t_1().border_color(t.border)
-        .child(button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }))
-        .child(button(t, "go", this.busy ? "正在启动…" : "委派", { primary: true, disabled: this.busy, onClick: (_e, cx) => this.go(cx) })));
+          .child(div().child(`可写 + 当前目录：会和 ${tid(this.terminal)} 同时改同一个目录，建议新建 worktree`)),
+        h_flex().items_center().justify_between().gap(S.sm)
+          .child(checkbox(t, "report", this.report, `完成或受阻时向 ${tid(this.terminal)} 汇报`, (_e, cx) => { this.report = !this.report; cx.notify(); }))
+          .child(div().id("toggle-cmd").flex_none().cursor_pointer().text_size(T.sm.size).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+            .on_click((_e, cx) => { this.showCmd = !this.showCmd; cx.notify(); }).child(this.showCmd ? "收起命令" : "查看命令")),
+        this.showCmd && div().p(S.sm + S.xxs).rounded(R.md).bg(t.hover).font_family(mono()).text_size(T.sm.size).text_color(t.muted)
+          .child(preview),
+        this.error && h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
+          .child(icon("triangle-alert", 12, t.blocked)).child(this.error),
+      ],
+      footer: [
+        button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }),
+        button(t, "go", this.busy ? "正在启动…" : "委派", { primary: true, disabled: this.busy, onClick: (_e, cx) => this.go(cx) }),
+      ],
+    });
   }
 }

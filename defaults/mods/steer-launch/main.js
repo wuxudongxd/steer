@@ -4,12 +4,13 @@
 // Steer's status line and collaboration rules.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
+import { v_flex, h_flex, InputState } from "gpui-base";
+import { spaces, panes, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand, shared, setShared } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
 const two = (n) => String(n).padStart(2, "0");
+const RECENT_KEY = "steer.recent_folders";
 /** steer/1129-153012: a new worktree's branch, unique to the second. */
 export function worktreeBranch(d = new Date()) {
   return `steer/${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
@@ -23,13 +24,19 @@ export default class Launch extends View {
     this.error = null;
     this.broken = false;
     this.busy = false;
+    this.taskFocused = false;
     const ps = panes();
     const shown = spaces().find((s) => s.active);
     const place = (s) => ps.find((p) => s.tabs.some((c) => c.id === p.tab) && p.cwd)?.cwd || s.folder;
-    this.folders = [...new Set(spaces().filter((s) => !s.machine).map(place).filter(Boolean))];
-    this.folder = (shown && place(shown)) || this.folders[0] || null;
+    const liveFolders = spaces().filter((s) => !s.machine).map(place).filter(Boolean);
+    const recent = Array.isArray(shared(RECENT_KEY)) ? shared(RECENT_KEY).filter((f) => typeof f === "string" && f) : [];
+    const preset = props()?.folder || null;
+    this.folders = [...new Set([preset, ...liveFolders, ...recent].filter(Boolean))].slice(0, 8);
+    this.folder = preset || (shown && place(shown)) || this.folders[0] || null;
     this.task = InputState.new({ placeholder: "要做什么（可留空）" });
     this.task.on("submit", (_e, cx) => this.start(cx));
+    this.task.on("focus", (_e, cx) => { this.taskFocused = true; cx.notify(); });
+    this.task.on("blur", (_e, cx) => { this.taskFocused = false; cx.notify(); });
     if (checking()) return;
     this.task.focus();
     let loaded;
@@ -59,6 +66,12 @@ export default class Launch extends View {
     });
   }
 
+  rememberFolder(folder) {
+    if (!folder || checking()) return;
+    const prev = Array.isArray(shared(RECENT_KEY)) ? shared(RECENT_KEY).filter((f) => typeof f === "string" && f !== folder) : [];
+    setShared(RECENT_KEY, [folder, ...prev].slice(0, 6));
+  }
+
   // Synchronous on purpose: a click's cx is gone once the handler returns,
   // so the work and its error report run in a task of their own.
   start(cx) {
@@ -86,6 +99,7 @@ export default class Launch extends View {
           if (space) run("tab.new", { space: space.id, folder, argv, ...(name ? { name } : {}) });
           else run("space.new", { folder, argv, ...(name ? { tab: name } : {}) });
         }
+        this.rememberFolder(folder);
         closeOverlay(props().overlay);
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -99,17 +113,15 @@ export default class Launch extends View {
   render(cx) {
     const t = steerTheme();
     const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
-    // No background of its own: the dialog frame paints `popover` with its rounded corners.
-    return v_flex().w_full()
-      .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_center().justify_between()
-        .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("新建会话"))
-        .child(div().id("close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child(icon("x", 14, t.muted))))
-      .child(v_flex().px(S.lg).pb(S.md).gap(S.md)
-        .when(this.broken, (el) => el.child(brokenHint(t, steerJson())))
-        .child(v_flex().child(label("Agent")).child(h_flex().gap(S.xs + S.xxs).flex_wrap().children(AGENTS.map((a) =>
+    return dialogFrame(t, {
+      title: "新建会话",
+      onClose: () => closeOverlay(props().overlay),
+      body: [
+        this.broken && brokenHint(t, steerJson()),
+        v_flex().child(label("Agent")).child(h_flex().gap(S.xs + S.xxs).flex_wrap().children(AGENTS.map((a) =>
           agentChip(t, `agent-${a.key}`, a, { on: this.agent === a.key, disabled: installedIn(this.known, a) === false,
-            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))))
-        .child(v_flex().child(label("项目")).child(h_flex().gap(S.xs + S.xxs).flex_wrap()
+            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))),
+        v_flex().child(label("项目")).child(h_flex().gap(S.xs + S.xxs).flex_wrap()
           .children(this.folders.map((f, i) => chip(t, `folder-${i}`, this.folder === f, [icon("folder", 12, t.muted), div().child(base(f))],
             { tooltip: f, onClick: (_e, cx) => { this.folder = f; cx.notify(); } })))
           .child(chip(t, "folder-pick", false, [icon("folder-open", 12, t.muted), div().child("选择文件夹…")], { onClick: (_e, cx) => {
@@ -117,14 +129,16 @@ export default class Launch extends View {
               const f = await pickFolder({ prompt: "选择项目文件夹" });
               if (f) { if (!this.folders.includes(f)) this.folders.push(f); this.folder = f; cx.notify(); }
             });
-          } }))))
-        .child(v_flex().child(label("任务")).child(h_flex().id("task").h(Z.control + S.xs + S.xxs).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
-          .child(Input.new(this.task).flex_1().h_full().text_size(T.md.size).text_color(t.foreground))))
-        .child(checkbox(t, "worktree", this.worktree, "新建独立 worktree 隔离运行", (_e, cx) => { this.worktree = !this.worktree; cx.notify(); }))
-        .when(Boolean(this.error), (el) => el.child(h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
-          .child(icon("triangle-alert", 12, t.blocked)).child(this.error))))
-      .child(h_flex().px(S.lg).py(S.sm + S.xxs).gap(S.sm).justify_end().border_t_1().border_color(t.border)
-        .child(button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }))
-        .child(button(t, "start", this.busy ? "正在启动…" : "开始", { primary: true, disabled: this.busy || !this.folder, onClick: (_e, cx) => this.start(cx) })));
+          } }))),
+        v_flex().child(label("任务")).child(inputBox(t, "task", this.task, this.taskFocused)),
+        checkbox(t, "worktree", this.worktree, "新建独立 worktree 隔离运行", (_e, cx) => { this.worktree = !this.worktree; cx.notify(); }),
+        this.error && h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
+          .child(icon("triangle-alert", 12, t.blocked)).child(this.error),
+      ],
+      footer: [
+        button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }),
+        button(t, "start", this.busy ? "正在启动…" : "开始", { primary: true, disabled: this.busy || !this.folder, onClick: (_e, cx) => this.start(cx) }),
+      ],
+    });
   }
 }

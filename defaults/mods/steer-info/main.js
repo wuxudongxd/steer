@@ -15,9 +15,9 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc, run, appHome, readTextFile, openOverlay, checking, nextCommand } from "herdr";
+import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc, run, appHome, readTextFile, openOverlay, notify, checking, nextCommand } from "herdr";
 import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
-  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn, steerTheme } from "./kit.js";
+  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn, isSteerWorktree, cleanupWorktree, steerTheme } from "./kit.js";
 
 const PARTS = ["status", "segs", "git", "rules"];
 // Sessions told the collaboration rules on demand: terminal@segment start -> when.
@@ -481,6 +481,10 @@ export default class Info extends View {
         ["rules", "协作规则…", () => run("steer-sidebar.settings:collab")],
         ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", `hc attach ${tid(ctx.address)}`]).catch(() => null); })],
         ["finder", "在 Finder 中显示", (_e, cx) => cx.spawn(async () => { if (ctx.cwd) await exec("open", [ctx.cwd]).catch(() => null); })],
+        ...(isSteerWorktree(ctx.cwd) ? [["clean-wt", "清理此 worktree", (_e, cx) => cx.spawn(async () => {
+          const r = await cleanupWorktree(exec, ctx.cwd);
+          notify(r.ok ? { title: "已清理 worktree", body: tilde(ctx.cwd), level: "info" } : { title: "无法清理 worktree", body: r.error || "可能有未提交的改动", level: "warning" });
+        })]] : []),
       ].map(([id, label, act]) => h_flex().id(`menu-${id}`).h(Z.control).px(S.sm + S.xxs).rounded(R.md - S.xxs).items_center().text_size(T.md.size).text_color(t.foreground)
         .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((e, cx) => { this.menu = false; act(e, cx); cx.notify(); }).child(label))) : null;
     return v_flex().id("info").size_full().relative().track_focus(this.handle)

@@ -9,7 +9,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, panes, terminals, focused, exec, run, shared, setShared, openOverlay, setBadge, checking, props, nextCommand, appHome } from "herdr";
+import { spaces, agents, panes, terminals, terminalRows, focused, exec, run, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
 import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox, steerTheme } from "./kit.js";
 
 const WEEK = 7 * 86400000;
@@ -34,59 +34,30 @@ export default class Sidebar extends View {
     this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
     this.search.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
     // Nothing here runs on a timer. Repo names are looked up once per folder;
-    // `steer resume --auto` runs at start and when the set of terminals changes.
-    this.resumeSig = null; this.resuming = false; this.resumeAgain = false;
-    this.resumeRetryTimer = null; this.resumeRetries = 0;
+    // crash auto-resume runs in-process in the app's background event loop.
     if (checking()) return;
     // steer-sidebar.<command>: Steer's dialogs for the palette, keys and `steer do`.
     cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); this.command(c); cx.notify(); } });
   }
 
-  // Agents lost with their shell (reboot, core crash) come back on their own
-  // conversation: at start, and when the terminals change (a core restarting).
-  // One at a time; a change while one runs asks for one more afterwards.
-  // If core is mid-restart (`retry: true`), backs off briefly (1s/2s/4s/8s)
-  // and stops as soon as all recoverable sessions succeed — zero idle timers.
-  resume(cx, isRetry = false) {
-    if (!isRetry) {
-      this.resumeRetryTimer?.cancel();
-      this.resumeRetryTimer = null;
-      this.resumeRetries = 0;
-    }
-    if (this.resuming) { this.resumeAgain = true; return; }
-    this.resuming = true;
-    cx.spawn(async (cx) => {
-      let needRetry = false;
-      try {
-        do {
-          this.resumeAgain = false;
-          const r = await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null);
-          needRetry = false;
-          if (!r || r.code !== 0) {
-            needRetry = true;
-          } else if (r.stdout) {
-            try { needRetry = Boolean(JSON.parse(r.stdout).retry); } catch { needRetry = false; }
-          }
-        } while (this.resumeAgain);
-      } finally { this.resuming = false; }
-      if (needRetry && this.resumeRetries < 4 && !this.resumeRetryTimer) {
-        const delay = 1000 * (1 << this.resumeRetries);
-        this.resumeRetries += 1;
-        this.resumeRetryTimer = cx.timer.after(delay, (cx) => {
-          this.resumeRetryTimer = null;
-          this.resume(cx, true);
-        });
+  /** Last meaningful prompt/question line from a blocked terminal (0 processes, in-memory). */
+  blockedHint(address) {
+    if (!address || checking()) return null;
+    try {
+      const probe = terminalRows(address, 0, 1);
+      if (!probe || !probe.total) return null;
+      const from = Math.max(0, probe.total - 14);
+      const snap = terminalRows(address, from, probe.total - from);
+      const lines = (snap?.rows ?? []).map((r) => (r.cells ?? []).map((c) => c.text || " ").join("").trim()).filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const s = lines[i];
+        if (/^[─━═╭╮╰╯│┃┌┐└┘├┤┬┴┼\s]+$/.test(s)) continue;
+        if (/(○ 空闲|● 运行中|✓ 已完成|◆ 待确认|Context \d+%|GHOSTTY|Press ESC|查看帮助)/i.test(s)) continue;
+        if (s.length < 3) continue;
+        return s.length > 56 ? `${s.slice(0, 56)}…` : s;
       }
-    });
-  }
-
-  resumeIfChanged(ts, cx) {
-    if (checking()) return;
-    // A lost shell comes back under the same address with a new state/pid (or none): that is a change too.
-    const sig = ts.map((x) => `${x.address}:${x.state ?? ""}:${x.pid ?? "-"}`).sort().join(" ");
-    if (sig === this.resumeSig) return;
-    this.resumeSig = sig;
-    this.resume(cx);
+    } catch { return null; }
+    return null;
   }
 
   command(c) {
@@ -138,7 +109,8 @@ export default class Sidebar extends View {
       const place = this.place(s, ps);
       const project = (place && this.repos[place]) || s.name;
       const key = JSON.stringify([s.machine ?? null, project]);
-      if (!groups.has(key)) groups.set(key, { key, name: project, machine: s.machine, rows: [] });
+      if (!groups.has(key)) groups.set(key, { key, name: project, folder: !s.machine ? place : null, machine: s.machine, rows: [] });
+      else if (!groups.get(key).folder && !s.machine && place) groups.get(key).folder = place;
       for (const tab of s.tabs) {
         const agent = as.find((a) => a.tab === tab.id) ?? null;
         const pane = ps.find((p) => p.tab === tab.id && p.terminal === (agent?.address ?? p.terminal)) ?? null;
@@ -211,15 +183,33 @@ export default class Sidebar extends View {
     return div().flex_none().text_size(T.sm.size).text_color(t.dim).child(ago(row.changed));
   }
 
-  row(t, id, row, depth, onClick) {
-    return h_flex().id(id).h(Z.row).pl(S.sm + depth * S.lg).pr(S.sm).gap(S.sm).rounded(R.md).items_center()
-      .cursor_pointer().when(row.selected, (el) => el.bg(t.selected)).hover((s) => s.bg(row.selected ? t.selected : t.hover))
-      .on_click((_e, cx) => onClick(cx))
+  row(t, id, row, depth, onClick, { inbox = false } = {}) {
+    const hint = inbox && row.status === "blocked" ? this.blockedHint(row.address) : null;
+    const canClose = row.selected || (depth > 0 && row.status === "done");
+    const closeAct = depth > 0
+      ? () => row.address && run("terminal.kill", { terminal: row.address })
+      : () => row.tab?.id && run("tab.close", { tab: row.tab.id });
+    const main = h_flex().w_full().gap(S.sm).items_center()
       .when(depth > 0, (el) => el.child(div().flex_none().w(1).h(Z.row).bg(t.border).ml(-(S.sm + S.xxs)).mr(1)))
       .child(statusMark(t, row.status ?? "idle"))
       .child(tag(t, row.program, row.app))
       .child(h_flex().flex_1().min_w(0).text_size(T.md.size).text_color(t.foreground).child(highlight(t, row.title, this.query)))
-      .child(this.meta(t, row));
+      .child(this.meta(t, row))
+      .when(canClose, (el) => el.child(div().id(`close-${id}`).flex_none().w(18).h(18).rounded(R.sm).flex().items_center().justify_center()
+        .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(depth > 0 ? "关闭子会话" : "关闭会话")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); closeAct(); })
+        .child(icon("x", 11, t.dim))));
+    if (!hint) {
+      return h_flex().id(id).h(Z.row).pl(S.sm + depth * S.lg).pr(S.sm).rounded(R.md).items_center()
+        .cursor_pointer().when(row.selected, (el) => el.bg(t.selected)).hover((s) => s.bg(row.selected ? t.selected : t.hover))
+        .on_click((_e, cx) => onClick(cx)).child(main);
+    }
+    return v_flex().id(id).pl(S.sm + depth * S.lg).pr(S.sm).py(S.xs + S.xxs).gap(S.xxs).rounded(R.md)
+      .cursor_pointer().when(row.selected, (el) => el.bg(t.selected)).hover((s) => s.bg(row.selected ? t.selected : t.hover))
+      .on_click((_e, cx) => onClick(cx))
+      .child(main)
+      .child(div().pl(28).truncate().text_size(T.sm.size).text_color(t.blocked).child(hint));
   }
 
   tree(t, groups) {
@@ -232,14 +222,19 @@ export default class Sidebar extends View {
         childRows(c.children, depth + 1, `${prefix}-${c.address}`);
       }
     };
-    for (const g of groups) {
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
       const rows = g.rows.filter((r) => this.matches(r));
       if (!rows.length) continue;
       out.push(h_flex().h(Z.button).px(S.sm).mt(S.sm).items_center().gap(S.xs + S.xxs).text_size(T.sm.size).text_color(t.dim)
         .child(div().truncate().child(g.name))
         .when(Boolean(g.machine), (el) => el.child(icon("server", 12, t.dim)).child(div().child(g.machine)))
         .child(div().flex_1())
-        .child(div().font_family(mono()).child(String(rows.length))));
+        .child(div().font_family(mono()).child(String(rows.length)))
+        .when(Boolean(g.folder && !g.machine), (el) => el.child(div().id(`new-group-${gi}`).flex_none().w(20).h(20).rounded(R.sm)
+          .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`在 ${g.name} 新建会话`)
+          .on_click(() => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520, props: { folder: g.folder } }))
+          .child(icon("plus", 12, t.dim)))));
       for (const r of rows) {
         out.push(this.row(t, `row-${r.tab.id}`, r, 0, () => this.open(r)));
         childRows(r.children, 1, `row-${r.tab.id}`);
@@ -257,7 +252,7 @@ export default class Sidebar extends View {
     };
     for (const r of all) walk(r, r);
     return need.filter(({ r }) => this.matches(r)).map(({ r, owner }, i) =>
-      this.row(t, `inbox-${i}-${r.address ?? r.tab?.id}`, r, 0, () => (r === owner ? this.open(r) : this.openChild(r, all))));
+      this.row(t, `inbox-${i}-${r.address ?? r.tab?.id}`, r, 0, () => (r === owner ? this.open(r) : this.openChild(r, all)), { inbox: true }));
   }
 
   segment(t, count) {
@@ -336,7 +331,6 @@ export default class Sidebar extends View {
     }
     const ts = terminals();
     this.record(ts);
-    this.resumeIfChanged(ts, cx);
     if (!checking()) this.lookupRepos(cx);
     const groups = this.sessions();
     const all = groups.flatMap((g) => g.rows);

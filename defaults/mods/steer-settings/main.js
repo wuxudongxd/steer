@@ -11,14 +11,16 @@ import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, 
 import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV, watchLoop, steerTheme } from "./kit.js";
 
 const PAGES = [
-  { id: "general", name: "通用", icon: "settings", sub: "外观与提示音" },
+  { id: "general", name: "常规与终端", icon: "settings", sub: "外观、提示音、终端与外部编辑器" },
   { id: "agent", name: "Agent", icon: "bot", sub: "已发现的 CLI 与各自的默认值" },
   { id: "collab", name: "协作规则", icon: "users", sub: "主 Agent 调用子 Agent 时遵守的规则，按会话注入" },
-  { id: "handoff", name: "交接", icon: "arrow-right-left", sub: "同一会话换一个 Agent 接着做" },
-  { id: "projects", name: "项目与 worktree", icon: "folder-git-2", sub: "项目、worktree 与外部编辑器" },
-  { id: "terminal", name: "终端", icon: "square-terminal", sub: "字体与终端行为" },
-  { id: "archive", name: "会话存档", icon: "archive", sub: "Steer 自己保存的会话副本" },
+  { id: "handoff", name: "交接与存档", icon: "arrow-right-left", sub: "跨 Agent 交接策略、崩溃自动恢复与会话存档" },
 ];
+const PAGE_ALIAS = { terminal: "general", projects: "general", archive: "handoff" };
+const resolvePage = (p) => {
+  const id = PAGE_ALIAS[p] ?? p;
+  return PAGES.some((x) => x.id === id) ? id : "general";
+};
 
 // How each agent's status line is wired in (DESIGN 7.7).
 const LINE = { claude: "状态栏：命令", codex: "状态栏：内置条目", agy: "经 PinGate 代理 · 状态栏：命令", droid: "状态栏：命令", devin: "状态栏：原生" };
@@ -51,7 +53,7 @@ function set(o, path, value) {
 
 export default class Settings extends View {
   init(_props, cx) {
-    this.page = PAGES.some((p) => p.id === props()?.page) ? props().page : "general";
+    this.page = resolvePage(props()?.page);
     this.files = { steer: { path: `${appHome()}/steer.json`, obj: {}, text: null }, prefs: { path: `${appHome()}/settings.json`, obj: {}, text: null } };
     this.loaded = false;
     this.error = null;
@@ -100,7 +102,7 @@ export default class Settings extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c.startsWith("page:") && PAGES.some((p) => p.id === c.slice(5))) { this.page = c.slice(5); cx.notify(); }
+        if (c.startsWith("page:")) { this.page = resolvePage(c.slice(5)); cx.notify(); }
         // set:<steer|prefs>:<key.path>=<json>: what the controls do, for keys and `steer do`.
         const m = c.match(/^set:(steer|prefs):([\w.]+)=(.*)$/s);
         if (m) {
@@ -263,7 +265,7 @@ export default class Settings extends View {
   seg(t, id, options, value, onPick) {
     return h_flex().flex_none().p(S.xxs).gap(S.xxs).rounded(R.md).bg(t.hover).children(options.map(([v, label]) =>
       div().id(`${id}-${v}`).h(Z.button - S.xs).px(S.sm + S.xxs).rounded(R.md - S.xxs).flex().items_center().text_size(T.sm.size).cursor_pointer()
-        .when(v === value, (el) => el.bg(t.popover).text_color(t.foreground).shadow_sm())
+        .when(v === value, (el) => el.bg(t.popover).border_1().border_color(t.border).text_color(t.foreground))
         .when(v !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
         .on_click((_e, cx) => onPick(v, cx)).child(label)));
   }
@@ -287,11 +289,11 @@ export default class Settings extends View {
   }
 
   input(t, key, width = 220) {
-    return h_flex().flex_none().w(width).h(Z.control).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
+    return h_flex().flex_none().w(width).h(Z.control).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).border_1().border_color(t.border).items_center()
       .child(Input.new(this.inputs[key]).flex_1().h_full().text_size(T.sm.size).text_color(t.foreground));
   }
 
-  letter(t, l) { return letterTile(t, l); }
+  letter(t, l, tone = null) { return letterTile(t, l, tone); }
 
   value(t, text) {
     return div().flex_none().font_family(mono()).text_size(T.sm.size).text_color(t.muted).child(text);
@@ -301,14 +303,29 @@ export default class Settings extends View {
   groups(t, page) {
     const st = this.files.steer.obj, pr = this.files.prefs.obj;
     const ch = (file, path) => (v, cx) => this.change(file, path, v, cx);
-    if (page === "general") return [
-      { title: "外观", rows: [
-        { title: "主题", desc: "跟随系统时随 macOS 的浅色 / 深色自动切换", control: this.seg(t, "appearance", [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]], pr.appearance ?? "system", (v, cx) => this.change("prefs", "appearance", v === "system" ? null : v, cx)) },
-      ] },
-      { title: "提示", rows: [
-        { title: "提示音", desc: "Agent 待确认、或在你没看着时完成，播放提示音；侧栏和收件箱的角标始终显示", control: this.toggle(t, "sounds", pr.sounds?.enabled !== false, (v, cx) => this.change("prefs", "sounds.enabled", v, cx)) },
-      ] },
-    ];
+    if (page === "general") {
+      const s = settings();
+      const oa = pr.option_as_alt ?? "auto";
+      return [
+        { title: "外观与提示", rows: [
+          { title: "主题", desc: "跟随系统时随 macOS 的浅色 / 深色自动切换", control: this.seg(t, "appearance", [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]], pr.appearance ?? "system", (v, cx) => this.change("prefs", "appearance", v === "system" ? null : v, cx)) },
+          { title: "提示音", desc: "Agent 待确认、或在你没看着时完成，播放提示音", control: this.toggle(t, "sounds", pr.sounds?.enabled !== false, (v, cx) => this.change("prefs", "sounds.enabled", v, cx)) },
+        ] },
+        { title: "终端", rows: [
+          { title: "字体", desc: "终端和面板里的等宽字", control: this.input(t, "font") },
+          { title: "字号", control: this.stepper(t, "size", pr.font_size ?? s.font_size ?? 13, { min: 9, max: 24 }, ch("prefs", "font_size")) },
+          { title: "行高", control: this.stepper(t, "lh", pr.terminal_line_height ?? 1, { min: 0.8, max: 2, step: 0.1, digits: 1 }, ch("prefs", "terminal_line_height")) },
+          { title: "连字", desc: "编程字体的合字", control: this.toggle(t, "lig", pr.font_ligatures === true, ch("prefs", "font_ligatures")) },
+          { title: "选中文字即复制", control: this.toggle(t, "copy", pr.copy_on_select !== false, (v, cx) => this.change("prefs", "copy_on_select", v ? null : false, cx)) },
+          { title: "Option 键作为 Meta 键", desc: "部分 CLI 的快捷键需要", control: this.seg(t, "alt", [["auto", "自动"], ["on", "开"], ["left", "左"], ["right", "右"], ["off", "关"]], oa, (v, cx) => this.change("prefs", "option_as_alt", v === "auto" ? null : v, cx)) },
+        ] },
+        { title: "外部工具", rows: [
+          { title: "编辑器", desc: "文件面板的「在编辑器中打开」", control: this.editors.length
+            ? this.seg(t, "editor", this.editors.map((e) => [e, e.replace("Visual Studio Code", "VS Code")]), st.projects?.editor ?? (this.editors.includes("Visual Studio Code") ? "Visual Studio Code" : this.editors[0]), ch("steer", "projects.editor"))
+            : this.value(t, "没有找到编辑器") },
+        ] },
+      ];
+    }
     if (page === "agent") {
       const a = AGENTS.find((x) => x.key === this.agentKey);
       const cfg = st.agents?.[a.key] ?? {};
@@ -319,15 +336,14 @@ export default class Settings extends View {
         ] },
         { title: `已发现 ${count} 个`, rows: AGENTS.map((x) => {
           const f = this.found[x.key];
-          return { title: x.name, lead: this.letter(t, x.letter), desc: f ? (f.installed ? `${tilde(f.path) ?? ""}${f.version ? ` · ${f.version}` : ""}` : "未安装") : "正在查找…", monoDesc: Boolean(f?.installed),
+          return { title: x.name, lead: this.letter(t, x.letter, x.tone), desc: f ? (f.installed ? `${tilde(f.path) ?? ""}${f.version ? ` · ${f.version}` : ""}` : "未安装") : "正在查找…", monoDesc: Boolean(f?.installed),
             control: f?.installed ? div().flex_none().text_size(T.sm.size).text_color(t.muted).child(x.line) : div() };
         }) },
         { title: a.name, head: this.seg(t, "which", AGENTS.map((x) => [x.key, x.name]), a.key, (v, cx) => { this.agentKey = v; cx.notify(); }), rows: [
-          ...(a.key === "agy" ? [{ title: "启动路径", desc: "固定使用 PinGate 的启动脚本，代理 127.0.0.1:17899；系统里的 agy 会直连，不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
+          ...(a.key === "agy" ? [{ title: "启动路径", desc: "固定走 PinGate 脚本（127.0.0.1:17899），系统直连 agy 不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
           { title: "默认模型", desc: "留空用 CLI 自己的默认", control: this.input(t, `model.${a.key}`) },
           ...(a.key === "devin" ? [] : [{ title: "默认努力程度", control: this.seg(t, `effort-${a.key}`, [["", "默认"], ["low", "low"], ["medium", "medium"], ["high", "high"]], cfg.effort ?? "", (v, cx) => this.change("steer", `agents.${a.key}.effort`, v, cx)) }]),
           { title: "额外启动参数", desc: "每次启动都附加", control: this.input(t, `args.${a.key}`) },
-          { title: "状态栏", desc: "每个会话单独注入，只用 CLI 自带的数据；不改 CLI 的全局配置", control: this.value(t, a.line.replace("经 PinGate 代理 · ", "")) },
         ] },
       ];
     }
@@ -354,67 +370,20 @@ export default class Settings extends View {
     if (page === "handoff") {
       const h = st.handoff ?? {};
       return [
-        { title: "接手前", rows: [
-          { title: "先读完整历史", desc: "从会话存档导出全部对话、当前改动和子 Agent，不只给摘要", control: this.value(t, "始终") },
+        { title: "交接策略", rows: [
           { title: "历史超出接手方的上下文窗口时", control: this.seg(t, "overflow", [["chunks", "分段读完并记笔记"], ["recent", "只读最近的部分"]], h.overflow ?? "chunks", ch("steer", "handoff.overflow")) },
-        ] },
-        { title: "读完之后", rows: [
           { title: "先复述，等你确认再继续", desc: "复述目标、已定决定、你的纠正和未完成事项", control: this.toggle(t, "restate", h.restate !== false, ch("steer", "handoff.restate")) },
-        ] },
-        { title: "默认", rows: [
           { title: "默认接手 Agent", desc: "交接卡片打开时预先选中", control: this.seg(t, "to", [["", "每次选择"], ...AGENTS.map((x) => [x.key, x.name])], h.default_to ?? "", ch("steer", "handoff.default_to")) },
         ], foot: "原 Agent 的会话总是保留，额度恢复后可以交回" },
+        { title: "恢复与存档", rows: [
+          { title: "重启或崩溃后自动恢复 Agent", desc: "原终端与委派子 Agent 接着原对话恢复，不代发消息；你主动退出的不恢复", control: this.toggle(t, "auto-resume", st.archive?.auto_resume !== false, (v, cx) => this.change("steer", "archive.auto_resume", v ? null : false, cx)) },
+          { title: "存档位置", desc: "每个终端一份分段记录与导出历史", control: h_flex().flex_none().gap(S.sm).items_center().child(this.value(t, tilde(`${appHome()}/sessions`)))
+            .child(button(t, "open-archive", "打开", { onClick: (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `mkdir -p "$1" && open "$1"`, "sh", `${appHome()}/sessions`]).catch(() => null); }) })) },
+        ] },
+        { title: "CLI 本地记录", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter, agentByKey(s.key)?.tone), desc: s.shown, monoDesc: true, note: s.note,
+          control: this.sources[s.key] === undefined ? this.value(t, "…") : div().flex_none().text_size(T.sm.size).text_color(this.sources[s.key] ? t.done : t.dim).child(this.sources[s.key] ? "可读" : "没有记录") })) },
       ];
     }
-    if (page === "projects") {
-      const ps = panes();
-      const place = (s) => ps.find((p) => s.tabs.some((c) => c.id === p.tab) && p.cwd)?.cwd || s.folder;
-      const projects = [...new Map(spaces().map((s) => [place(s), s.machine]).filter(([f]) => f)).entries()];
-      return [
-        { title: "项目", rows: projects.length ? projects.map(([f, m]) => ({ title: f.split("/").pop(), lead: icon("folder", 14, t.muted), desc: tilde(f), monoDesc: true, control: this.value(t, m ?? "本机") }))
-          : [{ title: "还没有项目", desc: "用侧栏的 + 新建会话时选择文件夹", control: div() }] },
-        { title: "worktree", rows: [
-          { title: "存放位置", desc: "相对于项目根目录；新建会话和委派可写子 Agent 时使用", control: this.value(t, ".worktrees/") },
-          { title: "新建 worktree 基于", control: this.value(t, "当前分支") },
-        ] },
-        { title: "外部工具", rows: [
-          { title: "编辑器", desc: "文件面板的「在编辑器中打开」", control: this.editors.length
-            ? this.seg(t, "editor", this.editors.map((e) => [e, e.replace("Visual Studio Code", "VS Code")]), st.projects?.editor ?? (this.editors.includes("Visual Studio Code") ? "Visual Studio Code" : this.editors[0]), ch("steer", "projects.editor"))
-            : this.value(t, "没有找到编辑器") },
-        ] },
-      ];
-    }
-    if (page === "terminal") {
-      const s = settings();
-      const oa = pr.option_as_alt ?? "auto";
-      return [
-        { title: "文字", rows: [
-          { title: "字体", desc: "终端和面板里的等宽字", control: this.input(t, "font") },
-          { title: "字号", control: this.stepper(t, "size", pr.font_size ?? s.font_size ?? 13, { min: 9, max: 24 }, ch("prefs", "font_size")) },
-          { title: "行高", control: this.stepper(t, "lh", pr.terminal_line_height ?? 1, { min: 0.8, max: 2, step: 0.1, digits: 1 }, ch("prefs", "terminal_line_height")) },
-          { title: "连字", desc: "编程字体的合字", control: this.toggle(t, "lig", pr.font_ligatures === true, ch("prefs", "font_ligatures")) },
-        ] },
-        { title: "行为", rows: [
-          { title: "选中文字即复制", control: this.toggle(t, "copy", pr.copy_on_select !== false, (v, cx) => this.change("prefs", "copy_on_select", v ? null : false, cx)) },
-          { title: "Option 键作为 Meta 键", desc: "部分 CLI 的快捷键需要", control: this.seg(t, "alt", [["auto", "自动"], ["on", "开"], ["left", "左"], ["right", "右"], ["off", "关"]], oa, (v, cx) => this.change("prefs", "option_as_alt", v === "auto" ? null : v, cx)) },
-        ] },
-      ];
-    }
-    if (page === "archive") return [
-      { title: "存放", rows: [
-        { title: "位置", desc: "每个终端一份：分段记录和交接时导出的完整历史", control: h_flex().flex_none().gap(S.sm).items_center().child(this.value(t, tilde(`${appHome()}/sessions`)))
-          .child(button(t, "open-archive", "打开", { onClick: (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `mkdir -p "$1" && open "$1"`, "sh", `${appHome()}/sessions`]).catch(() => null); }) })) },
-        { title: "原始记录", desc: "各 CLI 自己的会话记录，Steer 只读取不改动", control: this.value(t, "只读") },
-      ] },
-      { title: "恢复", rows: [
-        { title: "重启后自动恢复 Agent", desc: "电脑重启或 core 崩溃后，原终端里的 Agent 接着原来的对话启动（子 Agent 也一样），不替你发任何消息；你自己退出的不恢复", control: this.toggle(t, "auto-resume", st.archive?.auto_resume !== false, (v, cx) => this.change("steer", "archive.auto_resume", v ? null : false, cx)) },
-      ] },
-      { title: "导入来源", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter), desc: s.shown, monoDesc: true, note: s.note,
-        control: this.sources[s.key] === undefined ? this.value(t, "…") : div().flex_none().text_size(T.sm.size).text_color(this.sources[s.key] ? t.done : t.dim).child(this.sources[s.key] ? "可读" : "没有记录") })) },
-      { title: "记忆系统", rows: [
-        { title: "接入外部记忆系统", desc: "例如 Nowledge Mem：后台整理历史会话，新会话启动时注入。以后的版本提供", control: div().flex_none().px(S.sm).h(Z.button - S.xs - S.xxs).rounded(R.md).border_1().border_color(t.input).flex().items_center().text_size(T.sm.size).text_color(t.dim).child("未开放") },
-      ] },
-    ];
     return [];
   }
 
@@ -435,7 +404,7 @@ export default class Settings extends View {
     return v_flex().gap(S.sm)
       .child(h_flex().h(S.xl).px(S.xs).items_center().justify_between()
         .child(div().text_size(T.sm.size).font_semibold().text_color(t.muted).child(g.title)).when(Boolean(g.head), (el) => el.child(g.head)))
-      .child(v_flex().rounded(R.lg).border_1().border_color(t.input).bg(t.background).children(g.rows.map((r, j) => this.row(t, r, j === g.rows.length - 1))))
+      .child(v_flex().rounded(R.lg).border_1().border_color(t.border).bg(t.background).children(g.rows.map((r, j) => this.row(t, r, j === g.rows.length - 1))))
       .when(Boolean(g.foot), (el) => el.child(div().px(S.xs).text_size(T.sm.size).text_color(t.dim).child(g.foot)));
   }
 
