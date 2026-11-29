@@ -396,8 +396,8 @@ pub struct AppWindow {
     agent: Option<String>,
     /// The agent view that has the keyboard, so it's only taken on change.
     agent_focused: Option<String>,
-    /// The system notification click handler is registered.
-    notifications_heard: bool,
+    /// Agents with a 待确认 system notification up (taken back when stale).
+    notified: HashSet<String>,
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
@@ -538,7 +538,7 @@ impl AppWindow {
             layout_name: "main".into(),
             agent: None,
             agent_focused: None,
-            notifications_heard: false,
+            notified: HashSet::new(),
             swapped: HashMap::new(),
             float_drag: None,
             pane_drag: None,
@@ -629,6 +629,7 @@ impl AppWindow {
                 this.place_write = Some(t);
             }
         }));
+        w.listen_to_notifications(window, cx);
         // A hidden window draws no frames, so publish here rather than in render:
         // a mod's timer can see it and stop work nobody can see.
         w._visibility = Some(cx.observe_window_visibility(window, |this, _, window, cx| {
@@ -2368,6 +2369,7 @@ impl AppWindow {
                 self.alert(&addr, alert, looking, window, cx);
             }
         }
+        self.retract_notifications(&visible, cx);
         self.track_folders(cx);
         for t in self.terms.values() {
             if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
@@ -2398,7 +2400,8 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
-        if looking || alert != model::Alert::Blocked {
+        let route = alert_route(alert, looking, cfg!(target_os = "macos").then(|| cx.system_notifications_available()).flatten());
+        if route == AlertRoute::None {
             return;
         }
         let rec = self.live.get(addr);
@@ -2414,14 +2417,14 @@ impl AppWindow {
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
         let title = blocked_title(&name);
-        if cfg!(target_os = "macos") {
-            self.listen_to_notifications(window, cx);
+        if route == AlertRoute::System {
             cx.show_system_notification(gpui::SystemNotification {
-                tag: format!("{NOTIFY_TAG}{addr}").into(),
+                tag: notify_tag(addr).into(),
                 title: title.into(),
                 body: place.unwrap_or_default().into(),
                 actions: Vec::new(),
             });
+            self.notified.insert(addr.to_owned());
             return;
         }
         let notification = json!({
@@ -2431,22 +2434,40 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
 
-    /// A click on a 待确认 notification brings the app forward at that agent.
-    /// Registered on first use (registering touches the notification center).
+    /// At start (macOS): asks for permission to notify, so the prompt comes
+    /// now and not when an agent first waits, and listens for clicks, so a
+    /// notification from before a restart still goes to its agent.
     fn listen_to_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notifications_heard {
+        if !cfg!(target_os = "macos") {
             return;
         }
-        self.notifications_heard = true;
+        cx.request_system_notification_permission();
         let (handle, this) = (window.window_handle(), cx.weak_entity());
         cx.on_system_notification_response(move |response, cx| {
             let Some(addr) = response.tag.strip_prefix(NOTIFY_TAG).map(str::to_owned) else { return };
             cx.activate(true);
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
-                let _ = this.update(cx, |this, cx| this.run("agent.focus", json!({ "terminal": addr }), window, cx));
+                // A terminal that's gone: just the app, no error.
+                let _ = this.update(cx, |this, cx| {
+                    if this.live.contains_key(&addr) {
+                        this.run("agent.focus", json!({ "terminal": addr }), window, cx);
+                    }
+                });
             });
         });
+    }
+
+    /// Takes back 待确认 notifications that aren't true any more: the agent
+    /// stopped waiting, is being looked at, or its terminal is gone.
+    fn retract_notifications(&mut self, visible: &HashSet<String>, cx: &mut Context<Self>) {
+        if self.notified.is_empty() {
+            return;
+        }
+        for addr in stale_notifications(&self.notified, &self.live, visible, self.window_active) {
+            cx.dismiss_system_notification(&notify_tag(&addr));
+            self.notified.remove(&addr);
+        }
     }
 
     /// Keeps the model true to core, on every listing: drops panes whose terminal
@@ -4065,6 +4086,11 @@ impl AppWindow {
             props = json!({});
         }
         props["overlay"] = json!(id);
+        // A framed overlay's inner corner radius, for a mod root that paints
+        // its own background (clipping is rectangular, so it must round itself).
+        let fill = kind == OverlayKind::Window && spec.get("size").and_then(Value::as_str) == Some("fill");
+        let bare = spec.get("frame").and_then(Value::as_str) == Some("none");
+        props["radius"] = json!(if bare || fill { 0.0 } else { OVERLAY_RADIUS - 1.0 });
         let num = |k: &str, d: f32| spec.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
         let bundled_toast = kind == OverlayKind::Toast && name == "toast";
         let fit_toast = bundled_toast && spec.get("height").and_then(Value::as_f64).is_none();
@@ -4083,7 +4109,6 @@ impl AppWindow {
             _ => self.pointer,
         };
         let top = (spec.get("at").and_then(Value::as_str) == Some("top")).then(|| num("offset", 0.0));
-        let fill = kind == OverlayKind::Window && spec.get("size").and_then(Value::as_str) == Some("fill");
         let fit = !fill && (fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none()))));
         if kind == OverlayKind::Window && place.is_none() && spec.get("at").is_some_and(|v| v.get("x").is_some()) {
             place = Some(at);
@@ -4122,7 +4147,7 @@ impl AppWindow {
             top,
             fit,
             modal: spec.get("modal").and_then(Value::as_bool).unwrap_or(false),
-            bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
+            bare,
             place,
             fill,
             key: key.clone(),
@@ -4684,6 +4709,8 @@ impl AppWindow {
         if outer != own {
             el = round_corners(el, outer);
         }
+        // Corners are circles: with uneven padding the smaller side keeps the
+        // larger radius, which stays inside the arc (the safe side).
         let (pad_y, pad_x) = pane_size::padding(n);
         let border = pane_size::node_border(n, on).map_or(0.0, |l| l.width);
         let inner = inner_corners(outer, settings::z(border), settings::z(pad_y.min(pad_x)));
@@ -5022,8 +5049,8 @@ impl AppWindow {
             let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, viewport.height));
             let sized = |v: f32| !o.fill && (v > 0.0 || o.kind != OverlayKind::Window);
             let framed = !o.bare && !o.fill;
-            // Inside the frame's 1px border.
-            let corners = if framed { Corners::all(settings::z(OVERLAY_RADIUS - 1.0)) } else { Corners::default() };
+            // Inside the frame's border (1px at any zoom).
+            let corners = if framed { Corners::all(overlay_inner_radius()) } else { Corners::default() };
             let content = match &o.layout {
                 Some(l) => self.render_node(l, &HashSet::new(), None, corners, rendered_dividers, cx),
                 None => self.render_slot(&o.slot, cx),
@@ -5064,8 +5091,17 @@ impl AppWindow {
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
                 .child(content);
             match o.kind {
-                // Covers the app, so nothing of the main window shows half-hidden.
-                OverlayKind::Window if o.fill => windows.push(div().absolute().inset_0().bg(c("canvas")).occlude().flex().child(body).into_any_element()),
+                // Covers the app, so nothing of the main window shows half-hidden;
+                // comes to the front when pressed, like any window. Its top
+                // strip stays the window's title bar (drag, double-click zoom).
+                OverlayKind::Window if o.fill => {
+                    let raise = o.id.clone();
+                    let title = self.window_drag(div().absolute().top_0().left_0().right_0().h(settings::z(FILL_TITLE_BAR)), cx)
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| this.drag_window(ev, window)));
+                    windows.push(div().absolute().inset_0().bg(c("canvas")).occlude().flex()
+                        .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.raise_window(&raise, cx)))
+                        .child(body).child(title).into_any_element())
+                }
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
                     div()
@@ -5148,8 +5184,17 @@ impl AppWindow {
 
 const TOAST_STACK_ID: &str = "toast-stack";
 
+/// A `size: "fill"` window's top strip that stays the app's title bar.
+const FILL_TITLE_BAR: f32 = 36.0;
+
 /// DESIGN radius.lg: floating cards (dialogs, windows, menus, toasts).
 const OVERLAY_RADIUS: f32 = 12.0;
+
+/// What's inside an overlay's frame keeps clear of its arc: radius.lg less
+/// the 1px border. Mods get it unzoomed as `props().radius`.
+fn overlay_inner_radius() -> Pixels {
+    settings::z(OVERLAY_RADIUS) - px(1.0)
+}
 
 /// DESIGN elevation.card's soft drop (its 1px ring is the card's border).
 fn card_shadow() -> Vec<BoxShadow> {
@@ -5159,6 +5204,38 @@ fn card_shadow() -> Vec<BoxShadow> {
 
 /// System notifications for 待确认 carry the agent's terminal after this.
 const NOTIFY_TAG: &str = "steer-blocked:";
+
+fn notify_tag(addr: &str) -> String {
+    format!("{NOTIFY_TAG}{addr}")
+}
+
+/// Where an alert goes beyond the sound (decision R4: only 待确认, and not
+/// while the person looks at it).
+#[derive(Debug, PartialEq)]
+enum AlertRoute {
+    None,
+    /// A system notification: the platform said it shows them.
+    System,
+    /// An in-app toast: no system notifications here, or not (yet) allowed.
+    Toast,
+}
+
+fn alert_route(alert: model::Alert, looking: bool, system: Option<bool>) -> AlertRoute {
+    match (alert, looking, system) {
+        (model::Alert::Done, _, _) | (_, true, _) => AlertRoute::None,
+        (_, _, Some(true)) => AlertRoute::System,
+        _ => AlertRoute::Toast,
+    }
+}
+
+/// The notified agents whose 待确认 isn't true now: not blocked (or gone), or
+/// shown in the window the person is in.
+fn stale_notifications(notified: &HashSet<String>, live: &HashMap<String, Value>, visible: &HashSet<String>, active: bool) -> Vec<String> {
+    notified.iter().filter(|addr| {
+        let blocked = live.get(*addr).and_then(|r| r.get("status")).and_then(Value::as_str).is_some_and(|w| matches!(w, "blocked" | "error"));
+        !blocked || (active && visible.contains(*addr))
+    }).cloned().collect()
+}
 
 /// The 待确认 notification's headline.
 fn blocked_title(name: &str) -> String {
@@ -5334,9 +5411,9 @@ pub(crate) fn cached<V: Render>(view: &Entity<V>) -> AnyElement {
 /// `corners`: the rounded container's inner corners the terminal reaches.
 pub(crate) fn shown_terminal(view: &Entity<TerminalView>, corners: Corners<Pixels>, cx: &mut App) -> AnyElement {
     let v = view.read(cx);
-    v.mark_shown();
-    // A cached view repaints only when told.
-    if v.set_corners(corners) {
+    // Shown twice in a frame, the first place's corners stand (no flip-flop
+    // that would repaint it every frame). A cached view repaints only when told.
+    if v.mark_shown() && v.set_corners(corners) {
         cx.notify(view.entity_id());
     }
     cached(view)
@@ -8043,6 +8120,116 @@ export default class Probe extends View {
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one
     /// that hands notifications to the system does). Unknown: the shipped toast.
+    /// Clipping is rectangular: a node filling a rounded card and a mod root
+    /// filling a framed overlay must round themselves, or their squares show
+    /// past the arcs. Real pixels (Linux CI renders with Vulkan in software).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_fills_a_rounded_card_or_overlay_keeps_inside_its_arc() {
+        in_own_process("corner_pixels");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn corner_pixels() {
+        use gpui::{AppContext as _, HeadlessAppContext};
+        use serde_json::json;
+        use std::sync::Arc;
+        if !running_alone("corner_pixels") {
+            return;
+        }
+        let fill = r#"import { View, div } from "gpui-kit";
+import { props } from "herdr";
+export default class Fill extends View {
+  render() {
+    const p = props();
+    return div().id("fill").size_full().flex_1().rounded(p.radius ?? 0).bg(p.overlay ? "#ffff00" : "#00000000");
+  }
+}
+"#;
+        let layout = json!({ "id": "root", "type": "row", "background": "#0000ff", "padding": 20, "children": [
+            { "id": "card", "type": "column", "radius": 12, "background": "#ff0000", "border": { "width": 1, "color": "#ff0000" }, "children": [
+                { "id": "inner", "type": "block", "background": "#00ff00", "content": { "mod": "corner-fill" } },
+            ] },
+        ] });
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        let folder = home.join("mods/corner-fill");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+        std::fs::write(folder.join("main.js"), fill).unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
+
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(400.), px(300.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                assert_eq!(this.layout_name, "test");
+                this.open_overlay("corner".into(), json!({ "kind": "dialog", "mod": "corner-fill", "width": 200, "height": 100 }), window, cx);
+            });
+        }).unwrap();
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        }
+        cx.update_window(window.into(), |_, window, _| {
+            let image = window.render_to_image().unwrap();
+            let scale = window.scale_factor();
+            let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+            let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
+            let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
+            // The card: 20 px in, 1 px border; the green node fills inside it.
+            assert!(green(at(60., 60.)), "the node fills the card: {:?}", at(60., 60.));
+            for (x, y) in [(21.5, 21.5), (378.5, 21.5), (21.5, 278.5), (378.5, 278.5)] {
+                assert!(!green(at(x, y)), "the node's square shows past the card's arc at ({x}, {y}): {:?}", at(x, y));
+            }
+            // The dialog: 200×100 centered, 1 px frame; the mod's root fills it.
+            assert!(yellow(at(200., 150.)), "the mod fills the overlay: {:?}", at(200., 150.));
+            for (x, y) in [(101.5, 101.5), (298.5, 101.5), (101.5, 198.5), (298.5, 198.5)] {
+                assert!(!yellow(at(x, y)), "the mod's square shows past the overlay's arc at ({x}, {y}): {:?}", at(x, y));
+            }
+        }).unwrap();
+    }
+
+    #[test]
+    fn only_a_waiting_agent_nobody_looks_at_notifies_and_it_is_taken_back_when_stale() {
+        use super::{AlertRoute, alert_route, model::Alert, stale_notifications};
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+        assert_eq!(alert_route(Alert::Done, false, Some(true)), AlertRoute::None, "a finished agent only shows in the lists");
+        assert_eq!(alert_route(Alert::Blocked, true, Some(true)), AlertRoute::None, "looked at already");
+        assert_eq!(alert_route(Alert::Blocked, false, Some(true)), AlertRoute::System);
+        assert_eq!(alert_route(Alert::Blocked, false, Some(false)), AlertRoute::Toast, "no bundle or permission denied: in the app");
+        assert_eq!(alert_route(Alert::Blocked, false, None), AlertRoute::Toast, "not known yet: in the app");
+
+        let notified: HashSet<String> = ["t1", "t2", "t3", "t4"].map(String::from).into();
+        let live: HashMap<String, serde_json::Value> = [
+            ("t1", json!({ "status": "blocked" })),
+            ("t2", json!({ "status": "working" })),
+            ("t4", json!({ "status": "blocked" })),
+        ].into_iter().map(|(a, r)| (a.to_owned(), r)).collect();
+        let visible: HashSet<String> = ["t4"].map(String::from).into();
+        let mut stale = stale_notifications(&notified, &live, &visible, true);
+        stale.sort();
+        assert_eq!(stale, ["t2", "t3", "t4"], "stopped waiting, gone, looked at");
+        let mut stale = stale_notifications(&notified, &live, &visible, false);
+        stale.sort();
+        assert_eq!(stale, ["t2", "t3"], "shown in a window the person isn't in: still news");
+    }
+
     #[test]
     fn a_layout_s_toast_mod_gets_every_notification() {
         in_own_process("toast_window");

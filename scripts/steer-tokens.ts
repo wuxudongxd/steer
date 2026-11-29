@@ -63,7 +63,7 @@ const MAP: [string, string][] = [
   // Floating cards sit one level up (DESIGN 2.1: background → surface → secondary),
   // so a dialog or window reads apart from the terminal card under it.
   ["popover", "color.secondary"],
-  ["raised", "color.secondary"],
+  ["raised", "color.raised"],
   ["hover", "color.hover"],
   ["selected", "color.active"],
   ["border", "color.border"],

@@ -497,6 +497,17 @@ pub trait Platform: 'static {
         _ = tag;
     }
 
+    /// HERDR: whether a posted notification would be shown: `Some(false)`
+    /// when it can't be (no app bundle, permission denied), `Some(true)` once
+    /// permitted, `None` while unknown (not asked yet, or no answer yet).
+    fn system_notifications_available(&self) -> Option<bool> {
+        None
+    }
+
+    /// HERDR: asks for permission to show notifications now, so the system's
+    /// prompt (shown once per app) comes at a moment the app chooses.
+    fn request_system_notification_permission(&self) {}
+
     /// Registers the callback invoked when the user activates a system
     /// notification, either by clicking its body or one of its action
     /// buttons.

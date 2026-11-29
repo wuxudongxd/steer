@@ -730,16 +730,24 @@ pub fn load_person() -> Result<Person, String> {
     if !p.exists() {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
-    let mut text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-    if let Some(migrated) = migrate(&text) {
-        let _ = crate::persist::write_atomic(&p, &migrated);
-        text = migrated;
-    }
+    let text = read_migrated(&p)?;
     let person: Person = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if !(ZOOM_MIN..=ZOOM_MAX).contains(&person.zoom) {
         return Err(format!("zoom {} is outside {ZOOM_MIN}..{ZOOM_MAX}", person.zoom));
     }
     Ok(person)
+}
+
+/// settings.json's text, with the fixes it hadn't had written back (`migrate`).
+fn read_migrated(p: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    Ok(match migrate(&text) {
+        Some(migrated) => {
+            let _ = crate::persist::write_atomic(p, &migrated);
+            migrated
+        }
+        None => text,
+    })
 }
 
 /// Steer's one-time settings.json fixes already done, by name (kept beside
@@ -995,6 +1003,26 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_str(&person_text(&Person::default(), "{}").unwrap()).unwrap();
         assert!(saved.get("minimum_contrast").is_none());
         assert_eq!(migrate("[]"), None);
+    }
+
+    #[test]
+    fn the_contrast_migration_is_written_back_once() {
+        let dir = crate::test_tmp().join(format!("herdr-settings-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"zoom":1,"minimum_contrast":1}"#).unwrap();
+        let text = read_migrated(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "written back");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("minimum_contrast").is_none());
+        // The person picks 1 afterwards: the next start keeps it.
+        let mut v = v;
+        v["minimum_contrast"] = serde_json::json!(1);
+        let chosen = serde_json::to_string(&v).unwrap();
+        std::fs::write(&file, &chosen).unwrap();
+        assert_eq!(read_migrated(&file).unwrap(), chosen);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), chosen, "not rewritten");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

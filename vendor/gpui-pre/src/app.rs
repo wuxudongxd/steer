@@ -1739,6 +1739,16 @@ impl App {
         self.platform.dismiss_system_notification(tag);
     }
 
+    /// HERDR: whether a posted notification would be shown (`None`: not known yet).
+    pub fn system_notifications_available(&self) -> Option<bool> {
+        self.platform.system_notifications_available()
+    }
+
+    /// HERDR: asks for permission to show notifications now.
+    pub fn request_system_notification_permission(&self) {
+        self.platform.request_system_notification_permission();
+    }
+
     /// Registers the handler invoked when the user activates a system
     /// notification, either by clicking its body or one of its action
     /// buttons. Subsequent registrations replace the handler.

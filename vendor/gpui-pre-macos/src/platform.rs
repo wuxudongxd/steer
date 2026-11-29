@@ -1129,6 +1129,16 @@ impl Platform for MacPlatform {
         state.system_notifications.dismiss(&executor, tag);
     }
 
+    fn system_notifications_available(&self) -> Option<bool> {
+        self.0.lock().system_notifications.available()
+    }
+
+    fn request_system_notification_permission(&self) {
+        let mut state = self.0.lock();
+        let executor = state.foreground_executor.clone();
+        state.system_notifications.request_permission(&executor);
+    }
+
     fn on_system_notification_response(
         &self,
         callback: Box<dyn FnMut(gpui::SystemNotificationResponse)>,

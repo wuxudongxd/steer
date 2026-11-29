@@ -36,6 +36,7 @@ color:
 
   # —— Steer 扩展 ——
   secondary_text:        { $type: color, $value: { dark: "#9c9ca3", light: "#5a5a63" }, $description: 第二级文字（三级文字角色：foreground / secondary_text / muted_foreground） }
+  raised:                { $type: color, $value: { dark: "#202127", light: "#f2f2f4" }, $description: 浮层（secondary 底）里的按钮、代码块底；比浮层高一级，深色里不与浮层同色 }
   hover:                 { $type: color, $value: { dark: "rgba(255,255,255,0.05)", light: "rgba(0,0,0,0.04)" } }
   active:                { $type: color, $value: { dark: "rgba(255,255,255,0.08)", light: "rgba(0,0,0,0.065)" }, $description: 选中行、选中的图标按钮 }
   link:                  { $type: color, $value: { dark: "#8fb8ff", light: "#2160c4" }, $description: 终端与界面里的路径、链接；不用强调色 }
@@ -127,7 +128,7 @@ Steer 是给自己用的 Agent 开发工作台：中间是真终端，里面跑 
 - **三级文字**：`foreground`（主要）、`secondary_text`（第二级）、`muted_foreground`（时间、分组名、提示）。不要再造第四种灰。
 - **一种强调色**：`accent` 珊瑚红只用于角标、少量选中指示。不用于路径、链接、正文、大面积背景。路径和链接用 `link`。
 - **主按钮**：`primary` 是「黑底白字（亮色）/ 白底黑字（深色）」，不是强调色。每个视图最多一个主按钮。
-- **表面层级**：`background`（窗口）→ `surface`（浮起卡片）→ `secondary`（卡片内的卡片）。深色靠表面明度和描边分层，不靠加重阴影。
+- **表面层级**：`background`（窗口）→ `surface`（浮起卡片）→ `secondary`（卡片内的卡片；对话框、窗口、菜单这些浮层也用它）→ `raised`（浮层里的按钮、代码块）。深色靠表面明度和描边分层，不靠加重阴影。
 
 ### 2.2 状态色
 

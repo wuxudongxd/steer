@@ -24,6 +24,8 @@ export default class Toast extends View {
       .px(18)
       .gap(12)
       .items_center()
+      // The frame's inner corners (`props().radius`): clipping is rectangular.
+      .rounded(p.radius ?? 0)
       .bg(t.popover)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))

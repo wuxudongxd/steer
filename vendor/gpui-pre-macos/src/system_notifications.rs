@@ -8,6 +8,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use block2::RcBlock;
 use futures::StreamExt as _;
@@ -30,8 +32,16 @@ use objc2_user_notifications::{
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
+/// HERDR: what the system said about showing notifications.
+const UNKNOWN: u8 = 0;
+const ALLOWED: u8 = 1;
+const UNAVAILABLE: u8 = 2;
+
 pub(crate) struct SystemNotificationState {
     initialized: bool,
+    /// HERDR: `UNKNOWN`, `ALLOWED` or `UNAVAILABLE`; set from the
+    /// authorization callback, on whatever thread it runs.
+    available: Arc<AtomicU8>,
     center: Option<NotificationCenter>,
     callback: ResponseCallback,
     _response_task: Option<Task<()>>,
@@ -41,6 +51,7 @@ impl SystemNotificationState {
     pub(crate) fn new() -> Self {
         Self {
             initialized: false,
+            available: Arc::new(AtomicU8::new(UNKNOWN)),
             center: None,
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
@@ -51,6 +62,23 @@ impl SystemNotificationState {
         self.initialize(executor);
         if let Some(center) = &self.center {
             center.show(notification);
+        }
+    }
+
+    /// HERDR: whether notifications would show; None until known.
+    pub(crate) fn available(&self) -> Option<bool> {
+        match self.available.load(Ordering::Relaxed) {
+            ALLOWED => Some(true),
+            UNAVAILABLE => Some(false),
+            _ => None,
+        }
+    }
+
+    /// HERDR: asks for permission now (the system prompts once per app).
+    pub(crate) fn request_permission(&mut self, executor: &ForegroundExecutor) {
+        self.initialize(executor);
+        if let Some(center) = &self.center {
+            center.request_authorization();
         }
     }
 
@@ -77,8 +105,9 @@ impl SystemNotificationState {
         self.initialized = true;
 
         let (sender, mut receiver) = mpsc::unbounded();
-        self.center = NotificationCenter::new(sender);
+        self.center = NotificationCenter::new(sender, self.available.clone());
         if self.center.is_none() {
+            self.available.store(UNAVAILABLE, Ordering::Relaxed);
             return;
         }
 
@@ -112,10 +141,12 @@ struct NotificationCenter {
         HashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
     >,
     authorization_requested: Cell<bool>,
+    /// HERDR: the state's `available`, set by the authorization answer.
+    available: Arc<AtomicU8>,
 }
 
 impl NotificationCenter {
-    fn new(sender: mpsc::UnboundedSender<SystemNotificationResponse>) -> Option<Self> {
+    fn new(sender: mpsc::UnboundedSender<SystemNotificationResponse>, available: Arc<AtomicU8>) -> Option<Self> {
         // `UNUserNotificationCenter` raises `NSInternalInconsistencyException`
         // ("bundleProxyForCurrentProcess is nil"), aborting the process, when
         // the binary isn't part of an app bundle — which is how dev builds run
@@ -135,6 +166,7 @@ impl NotificationCenter {
             _delegate: delegate,
             categories: RefCell::new(HashMap::new()),
             authorization_requested: Cell::new(false),
+            available,
         })
     }
 
@@ -142,7 +174,9 @@ impl NotificationCenter {
         if self.authorization_requested.replace(true) {
             return;
         }
-        let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
+        let available = self.available.clone();
+        let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            available.store(if granted.as_bool() { ALLOWED } else { UNAVAILABLE }, Ordering::Relaxed);
             // SAFETY: when non-null, `error` is a valid `NSError` for the
             // duration of the callback.
             if let Some(error) = unsafe { error.as_ref() } {

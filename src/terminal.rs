@@ -149,6 +149,8 @@ struct Grid {
     /// background reaches (`set_corners`): clipping is rectangular, so the
     /// background is drawn rounded there instead of covering the card's arc.
     corners: Corners<Pixels>,
+    /// The pointer is over the pane (the scroll thumb shows then).
+    pointer_in: bool,
 }
 
 pub struct TerminalView {
@@ -348,6 +350,7 @@ impl TerminalView {
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false),
                 corners: Corners::default(),
+                pointer_in: false,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -677,8 +680,10 @@ impl TerminalView {
     }
 
     /// The window puts this terminal on screen in the frame it's building.
-    pub fn mark_shown(&self) {
-        self.shown_in.set(FRAME.load(Ordering::Relaxed));
+    /// False when it was already put on screen in this frame (shown twice).
+    pub fn mark_shown(&self) -> bool {
+        let frame = FRAME.load(Ordering::Relaxed);
+        self.shown_in.replace(frame) != frame
     }
 
     /// A hidden pane cannot render its focus loss.
@@ -2477,7 +2482,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             // pane or the view is scrolled back, faint (the shell is quiet,
             // DESIGN 1). It spans the text rows, which stay clear of the card's
             // rounded corners (the padding is at least the corner radius).
-            if g.hover.is_some() || sb.offset + sb.len < sb.total {
+            if g.pointer_in || sb.offset + sb.len < sb.total {
                 let color = crate::settings::color("muted").opacity(0.4);
                 let thumb = Bounds::new(point(x, origin.y + px(top)), size(w, px(len)));
                 window.paint_quad(fill(snap_box(thumb), color).corner_radii(w / 2.0));
@@ -2642,13 +2647,20 @@ impl Render for TerminalView {
             .on_scroll_wheel(cx.listener(Self::scroll))
             .when(self.link.is_some(), |d| d.cursor_pointer())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                // The scroll thumb shows while the pointer is over the pane:
+                // repaint for it only when there is one.
+                let thumb = {
+                    let mut g = this.grid.borrow_mut();
+                    g.pointer_in = *hovered;
+                    let sb = g.vt.scrollbar();
+                    crate::settings::get().pane_scrollbars && !g.vt.alt_screen() && sb.total > sb.len
+                };
                 if !hovered {
                     this.grid.borrow_mut().hover = None;
-                    if this.link.is_some() || crate::settings::get().pane_scrollbars {
+                    if this.link.is_some() || thumb {
                         cx.notify();
                     }
-                } else if crate::settings::get().pane_scrollbars {
-                    // The scroll thumb shows while the pointer is over the pane.
+                } else if thumb {
                     cx.notify();
                 }
             }))
@@ -4206,6 +4218,35 @@ mod tests {
             assert_eq!(image.get_pixel(w - 1, 0).0, terminal);
             assert_eq!(image.get_pixel(w / 2, h - 1).0, terminal, "the bottom edge between the corners is the terminal's");
         }).unwrap();
+
+        // The whole view as the window shows it (`shown_terminal`): the
+        // view's own background must be rounded too, not only the grid's.
+        struct Shown(Entity<TerminalView>, Corners<Pixels>);
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                next_frame();
+                div().size_full().bg(rgb(0x00ff00)).child(crate::window::shown_terminal(&self.0, self.1, cx))
+            }
+        }
+        let r = px(11.);
+        let window = cx.open_window(size(px(160.), px(100.)), |_, cx| {
+            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t2".into(), (6, 3), cx));
+            cx.new(|_| Shown(view, Corners { bottom_left: r, bottom_right: r, ..Default::default() }))
+        }).unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        }
+        cx.update_window(window.into(), |_, window, _| {
+            let image = window.render_to_image().unwrap();
+            let (w, h) = (image.width(), image.height());
+            let green = [0, 255, 0, 255];
+            let terminal = image.get_pixel(w / 2, 1).0;
+            assert_ne!(terminal, green, "the view fills its place");
+            assert_eq!(image.get_pixel(0, h - 1).0, green, "the view's bottom-left corner outside the arc");
+            assert_eq!(image.get_pixel(w - 1, h - 1).0, green, "the view's bottom-right corner outside the arc");
+            assert_eq!(image.get_pixel(0, 0).0, terminal);
+        }).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -5448,7 +5489,7 @@ mod tests {
         notifies.set(0);
 
         terminal.update(cx, |terminal, cx| {
-            terminal.mark_shown();
+            let _ = terminal.mark_shown();
             assert!(terminal.ingest([crate::hc::Stream::Data(b"hello output\r\n".to_vec())], cx));
         });
         assert_eq!(notifies.get(), 0, "output clock batches notifications until 33ms elapses");

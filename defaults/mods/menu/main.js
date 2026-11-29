@@ -126,6 +126,8 @@ export default class Menu extends View {
       .w_full()
       .min_h(0)
       .p(5)
+      // The frame's inner corners (`props().radius`): clipping is rectangular.
+      .rounded(props().radius ?? 0)
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {
