@@ -61,9 +61,16 @@ fn without_email(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| !k.to_lowercase().contains("email")).map(|(k, v)| (k.clone(), without_email(v))).collect()),
         Value::Array(a) => Value::Array(a.iter().map(without_email).collect()),
-        Value::String(s) if s.contains('@') && s.contains('.') && !s.contains(' ') && !s.contains('/') => Value::String("…".into()),
+        Value::String(s) => Value::String(scrub_emails(s)),
         other => other.clone(),
     }
+}
+
+/// Text with every email address replaced by "…": nothing Steer writes keeps one.
+pub fn scrub_emails(s: &str) -> String {
+    static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+").unwrap());
+    re.replace_all(s, "…").into_owned()
 }
 
 /// The agent status herdr-core reports for a terminal (working, blocked, done, idle).
@@ -496,6 +503,12 @@ mod tests {
         let j = serde_json::json!({ "user": { "email": "a@b.co", "id": "x" }, "account": "a@b.co", "model": "m" });
         let out = without_email(&j).to_string();
         assert!(!out.contains("a@b.co") && out.contains("\"model\":\"m\""));
+    }
+
+    #[test]
+    fn emails_inside_text_are_scrubbed() {
+        assert_eq!(scrub_emails("Signed in as a.b+c@mail.example.co (Pro)"), "Signed in as … (Pro)");
+        assert_eq!(scrub_emails("Name <x@y.io>, path /a@b/c"), "Name <…>, path /a@b/c");
     }
     use serde_json::json;
 
