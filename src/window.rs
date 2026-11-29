@@ -8143,7 +8143,8 @@ import { props } from "herdr";
 export default class Fill extends View {
   render() {
     const p = props();
-    return div().id("fill").size_full().flex_1().rounded(p.radius ?? 0).bg(p.overlay ? "#ffff00" : "#00000000");
+    if (!p.overlay) return div().id("fill").size_full();
+    return div().id("fill").size_full().flex_1().rounded(p.radius ?? 0).bg("#ffff00");
   }
 }
 "##;
