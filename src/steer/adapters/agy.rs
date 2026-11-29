@@ -39,6 +39,18 @@ impl AgentAdapter for Adapter {
         if !pinned.is_file() {
             return Err(format!("{} is missing: Antigravity only runs through PinGate's script", pinned.display()));
         }
+        // agy >= 1.5.17 bills custom `--agent` sessions at 4x quota (issue #1890);
+        // refuse by default unless explicitly opted in via `agents.agy.allow_custom_agent: true`.
+        let allow_custom = ctx.agent_cfg.get("allow_custom_agent").and_then(Value::as_bool) == Some(true);
+        if !allow_custom
+            && ctx
+                .user_args
+                .iter()
+                .chain(ctx.extra.iter())
+                .any(|a| a == "--agent" || a.starts_with("--agent="))
+        {
+            return Err("agy --agent is blocked by Steer (custom agents consume 4x quota on agy >= 1.5.17; set agents.agy.allow_custom_agent: true in steer.json to override)".into());
+        }
         let mut args = Vec::new();
         args.push("--settings".into());
         args.push(json!({ "statusLine": { "type": "command", "command": ctx.status_command } }).to_string());

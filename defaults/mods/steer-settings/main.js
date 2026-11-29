@@ -349,10 +349,11 @@ export default class Settings extends View {
       const allowed = c.allowed?.length ? c.allowed : ["claude", "codex"];
       return [
         { title: "子 Agent", rows: [
-          { title: "允许调用的子 Agent", control: h_flex().flex_none().flex_wrap().justify_end().gap(S.xs + S.xxs).children(AGENTS.map((x) => {
-            const on = allowed.includes(x.key);
-            return agentChip(t, `allow-${x.key}`, x, { on, onClick: (_e, cx) => { const next = on ? allowed.filter((k) => k !== x.key) : [...allowed, x.key]; if (next.length) this.change("steer", "collab.allowed", next, cx); } });
-          })) },
+          { title: "允许调用的子 Agent", note: allowed.includes("agy") ? "提示：Antigravity 并发易触发上游 429/503 后台复审额外耗额，建议主会话使用" : null,
+            control: h_flex().flex_none().flex_wrap().justify_end().gap(S.xs + S.xxs).children(AGENTS.map((x) => {
+              const on = allowed.includes(x.key);
+              return agentChip(t, `allow-${x.key}`, x, { on, onClick: (_e, cx) => { const next = on ? allowed.filter((k) => k !== x.key) : [...allowed, x.key]; if (next.length) this.change("steer", "collab.allowed", next, cx); } });
+            })) },
           { title: "同时运行上限", desc: "每个主会话最多同时运行的子 Agent 数", control: this.stepper(t, "max", c.max ?? 3, { min: 1, max: 8 }, ch("steer", "collab.max")) },
           { title: "子 Agent 默认权限", control: this.seg(t, "perm", [["read", "只读"], ["write", "可写"]], c.default_permission ?? "read", ch("steer", "collab.default_permission")) },
           { title: "可写的子 Agent 须新建 worktree", desc: "避免多个 Agent 同时改同一个目录", control: this.toggle(t, "worktree", c.new_worktree !== false, ch("steer", "collab.new_worktree")) },

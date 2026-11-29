@@ -59,6 +59,12 @@ export function installedIn(known, a) {
   return known ? known.some((k) => k.key === a.program && k.installed) : undefined;
 }
 
+/** How many non-finished terminals currently run agent `key` (pure in-memory count). */
+export function activeAgentCount(list, key) {
+  if (!Array.isArray(list) || !key) return 0;
+  return list.filter((t) => t?.state !== "finished" && agentOf(t.program, t.app)?.key === key).length;
+}
+
 // —— files ——
 
 /** A path under the home folder as ~/… */

@@ -995,6 +995,32 @@ mod tests {
     }
 
     #[test]
+    fn agy_blocks_custom_agent_flag_unless_opted_in() {
+        let home = scratch("agy-custom-agent");
+        let user = home.join("user");
+        std::fs::create_dir_all(user.join(".local/bin")).unwrap();
+        std::fs::write(user.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
+        let at = Place { me: None, parent: None, user_home: &user };
+
+        for (cfg, extra) in [
+            (json!({"agents": {"agy": {"args": "--agent reviewer"}}}), vec![]),
+            (json!({"agents": {"agy": {"args": "--agent=reviewer"}}}), vec![]),
+            (Value::Null, vec!["--agent".into(), "reviewer".into()]),
+            (Value::Null, vec!["--agent=reviewer".into()]),
+        ] {
+            let err = launch_in("agy", None, false, &extra, &cfg, &home, None, None, &at).err().unwrap_or_default();
+            assert!(err.contains("4x quota") && err.contains("allow_custom_agent"), "{err}");
+        }
+
+        // Normal args pass; explicit opt-in allows `--agent`.
+        assert!(launch_in("agy", None, false, &["--verbose".into()], &Value::Null, &home, None, None, &at).is_ok());
+        let opt_in = json!({"agents": {"agy": {"args": "--agent reviewer", "allow_custom_agent": true}}});
+        let ok = launch_in("agy", None, false, &[], &opt_in, &home, None, None, &at).unwrap();
+        assert!(has(&ok.args, ["--agent", "reviewer"]));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn droid_context_reads() {
         let j = serde_json::json!({ "model": { "display_name": "Opus 5.5", "reasoning_effort": "medium" }, "context": { "percentage": 2, "token_limit": 400000 } });
         assert_eq!(context_used(&j), Some(2));

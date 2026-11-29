@@ -5,8 +5,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { spaces, panes, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand, shared, setShared } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
+import { spaces, panes, terminals, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand, shared, setShared } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, activeAgentCount, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
 const two = (n) => String(n).padStart(2, "0");
@@ -113,6 +113,7 @@ export default class Launch extends View {
   render(cx) {
     const t = steerTheme();
     const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
+    const liveAgy = this.agent === "agy" ? activeAgentCount(terminals(), "agy") : 0;
     return dialogFrame(t, {
       title: "新建会话",
       onClose: () => closeOverlay(props().overlay),
@@ -120,7 +121,10 @@ export default class Launch extends View {
         this.broken && brokenHint(t, steerJson()),
         v_flex().child(label("Agent")).child(h_flex().gap(S.xs + S.xxs).flex_wrap().children(AGENTS.map((a) =>
           agentChip(t, `agent-${a.key}`, a, { on: this.agent === a.key, disabled: installedIn(this.known, a) === false,
-            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))),
+            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } }))))
+          .when(liveAgy > 0, (el) => el.child(h_flex().mt(S.xs + S.xxs).gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
+            .child(icon("triangle-alert", 12, t.blocked))
+            .child(div().child(`当前已有 ${liveAgy} 个 Antigravity 会话在运行，高并发可能触发后台安全复审额外耗额`)))),
         v_flex().child(label("项目")).child(h_flex().gap(S.xs + S.xxs).flex_wrap()
           .children(this.folders.map((f, i) => chip(t, `folder-${i}`, this.folder === f, [icon("folder", 12, t.muted), div().child(base(f))],
             { tooltip: f, onClick: (_e, cx) => { this.folder = f; cx.notify(); } })))

@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { hc, exec, props, closeOverlay, appHome, home, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, inputBox, dialogFrame, installedIn, activeAgentCount, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
 // A role template is a Markdown file; its body (front matter dropped) leads the task.
@@ -140,6 +140,7 @@ export default class Delegate extends View {
     const row = (children) => h_flex().gap(S.xs + S.xxs).flex_wrap().children(children);
     const pick = (id, on, text, onClick, extra = {}) => chip(t, id, on, [div().child(text)], { onClick: (e, cx) => { onClick(e, cx); cx.notify(); }, ...extra });
     const conflict = this.writable && !this.newWorktree;
+    const liveAgy = this.agent === "agy" ? activeAgentCount(terminals(), "agy") : 0;
     const task = this.task.value().trim();
     const where = this.inWorktree() ? ".worktrees/…" : this.cwd ? tilde(this.cwd) : null;
     const preview = `hc run --bg --parent ${tid(this.terminal)}${where ? ` --cwd ${where}` : ""} -- steer run ${this.agent} --child --task ${task ? "…" : "<子任务>"}`;
@@ -154,7 +155,12 @@ export default class Delegate extends View {
           ...this.roles.map((n) => pick(`role-${n}`, this.role === n, n, () => { this.role = n; }))])),
         v_flex().child(label("Agent")).child(row(AGENTS.filter((a) => this.allowed.includes(a.key)).map((a) =>
           agentChip(t, `agent-${a.key}`, a, { on: this.agent === a.key, disabled: installedIn(this.known, a) === false,
-            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))),
+            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } }))))
+          .when(this.agent === "agy", (el) => el.child(h_flex().mt(S.xs + S.xxs).gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
+            .child(icon("triangle-alert", 12, t.blocked))
+            .child(div().child(liveAgy > 0
+              ? `当前已有 ${liveAgy} 个 Antigravity 会话在运行，并行委派可能触发后台复审额外耗额`
+              : "Antigravity 并发易撞上游 429/503 触发后台复审额外耗额，并行子任务建议优先交给其他 CLI")))),
         v_flex().child(label("任务")).child(inputBox(t, "task", this.task, this.taskFocused)),
         h_flex().gap(S.xl).items_start()
           .child(v_flex().child(label("权限")).child(row([
