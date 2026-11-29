@@ -173,14 +173,66 @@ pub fn install_themes() {
 }
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
+    if name.starts_with("steer-") {
+        install_steer_theme(path, name, text);
+        return;
+    }
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-    let current = std::fs::read_to_string(path).ok();
-    // Steer's own themes are generated from DESIGN.md (scripts/steer-tokens.ts)
-    // and follow it: rewritten whenever they differ, so a token change reaches
-    // every install. A personal theme is a copy under another name.
-    let steer = name.starts_with("steer-") && current.as_deref() != Some(text);
-    if steer || current.is_none() || current.as_deref().is_some_and(|s| Some(s) == previous) {
+    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
+    }
+}
+
+/// Fingerprints of every `steer-*.json` Steer shipped before this one (FNV-1a,
+/// as mods' installed.json): such a file is untouched and is upgraded.
+const PREVIOUS_STEER_THEMES: &[(&str, &str)] = &[
+    ("steer-dark", "8eaf4f54b0dd0e0c"),
+    ("steer-dark", "ebee1b942613d7e7"),
+    ("steer-light", "288261d6d13485dc"),
+];
+
+fn fingerprint(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    format!("{h:016x}")
+}
+
+static THEME_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Themes whose personal edits were moved aside on install (`<name>-edited`).
+pub fn take_theme_notes() -> Vec<String> {
+    std::mem::take(&mut *THEME_NOTES.lock().unwrap())
+}
+
+/// Steer's generated themes follow DESIGN.md: a file as Steer installed it
+/// (the fingerprint beside it, or a known older one) is replaced; one the
+/// person edited is kept as `<name>-edited.json` first, and they're told.
+fn install_steer_theme(path: &std::path::Path, name: &str, text: &str) {
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let marks_path = dir.join(".steer-installed.json");
+    let mut marks: BTreeMap<String, String> = std::fs::read_to_string(&marks_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now = fingerprint(text.as_bytes());
+    match std::fs::read(path) {
+        Ok(current) if current == text.as_bytes() => {}
+        Ok(current) => {
+            let seen = fingerprint(&current);
+            let ours = marks.get(name) == Some(&seen) || PREVIOUS_STEER_THEMES.iter().any(|(n, f)| *n == name && *f == seen);
+            if !ours {
+                let edited = (1..).map(|i| if i == 1 { format!("{name}-edited") } else { format!("{name}-edited-{i}") })
+                    .find(|n| !dir.join(format!("{n}.json")).exists()).unwrap();
+                if std::fs::rename(path, dir.join(format!("{edited}.json"))).is_err() {
+                    return;
+                }
+                THEME_NOTES.lock().unwrap().push(edited);
+            }
+            let _ = crate::persist::write_atomic(path, text.as_bytes());
+        }
+        Err(_) => {
+            let _ = crate::persist::write_atomic(path, text.as_bytes());
+        }
+    }
+    if marks.get(name) != Some(&now) {
+        marks.insert(name.to_owned(), now);
+        let _ = crate::persist::write_atomic(&marks_path, serde_json::to_string_pretty(&marks).unwrap_or_default() + "\n");
     }
 }
 
@@ -248,14 +300,30 @@ fn shipped_theme_upgrades_preserve_personal_edits() {
 }
 
 #[test]
-fn steers_own_themes_follow_the_design_tokens() {
+fn steer_themes_upgrade_untouched_and_keep_edits_aside() {
     let root = std::env::temp_dir().join(format!("herdr-steer-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("steer-dark.json");
     let current = THEMES.iter().find(|(n, _)| *n == "steer-dark").unwrap().1;
-    std::fs::write(&path, current.replace("\"popover\"", "\"popover_old\"")).unwrap();
+    let older = current.replace("\"popover\"", "\"popover_old\"");
+    // As installed by this build: an older build's file it recorded is upgraded.
+    std::fs::write(&path, &older).unwrap();
+    std::fs::write(root.join(".steer-installed.json"), format!(r#"{{"steer-dark":"{}"}}"#, fingerprint(older.as_bytes()))).unwrap();
     install_theme(&path, "steer-dark", current);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "an older generated file is replaced");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "untouched: upgraded");
+    assert!(!root.join("steer-dark-edited.json").exists());
+    assert!(take_theme_notes().is_empty());
+    // The person edits it: the next install keeps the edit aside and says so.
+    let mine = current.replace("#ededef", "#abcdef");
+    std::fs::write(&path, &mine).unwrap();
+    install_theme(&path, "steer-dark", current);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+    assert_eq!(std::fs::read_to_string(root.join("steer-dark-edited.json")).unwrap(), mine, "edits survive as -edited");
+    assert_eq!(take_theme_notes(), ["steer-dark-edited"]);
+    // Unchanged since: nothing moves.
+    install_theme(&path, "steer-dark", current);
+    assert!(!root.join("steer-dark-edited-2.json").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

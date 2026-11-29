@@ -398,6 +398,8 @@ pub struct AppWindow {
     agent_focused: Option<String>,
     /// Agents with a 待确认 system notification up (taken back when stale).
     notified: HashSet<String>,
+    /// The first terminal list has settled notifications left from before a restart.
+    notifications_seeded: bool,
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
@@ -539,6 +541,7 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             notified: HashSet::new(),
+            notifications_seeded: false,
             swapped: HashMap::new(),
             float_drag: None,
             pane_drag: None,
@@ -1233,8 +1236,8 @@ impl AppWindow {
 
     /// What installing layouts kept of the person's own, as toasts.
     fn show_layout_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for clone in mods::take_sync_notes() {
-            let n = json!({ "title": format!("Your edits are in {clone}"), "body": "Herdr's own layouts and mods can't be changed: clone one to make it yours.", "level": "info", "timeout": 12000 });
+        for clone in mods::take_sync_notes().into_iter().chain(settings::take_theme_notes()) {
+            let n = json!({ "title": format!("你的修改已另存为 {clone}"), "body": "Steer 自带的布局、mod 和主题会随版本更新，要改请复制一份再改。", "level": "info", "timeout": 12000 });
             self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": n }), window, cx);
         }
     }
@@ -2367,6 +2370,18 @@ impl AppWindow {
         if self.listed_once {
             for (addr, alert, looking) in alerts {
                 self.alert(&addr, alert, looking, window, cx);
+            }
+        }
+        if !self.notifications_seeded && listed && cfg!(target_os = "macos") {
+            self.notifications_seeded = true;
+            // Notifications from before a restart: the waiting ones are
+            // watched from here, the others aren't true any more.
+            for (addr, rec) in &self.live {
+                if rec.get("status").and_then(Value::as_str).is_some_and(|w| matches!(w, "blocked" | "error")) {
+                    self.notified.insert(addr.clone());
+                } else {
+                    cx.dismiss_system_notification(&notify_tag(addr));
+                }
             }
         }
         self.retract_notifications(&visible, cx);
@@ -4403,6 +4418,11 @@ impl AppWindow {
             self.window_active = active;
             if active {
                 self.sync(window, cx);
+                // Back from System Settings, perhaps: ask again whether
+                // notifications show (the answer comes later).
+                if cfg!(target_os = "macos") {
+                    let _ = cx.system_notifications_available();
+                }
             } else {
                 self.looked.clear();
             }

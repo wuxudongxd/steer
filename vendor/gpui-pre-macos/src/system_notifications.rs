@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,6 +24,7 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString};
 use objc2_user_notifications::{
+    UNAlertStyle, UNAuthorizationStatus, UNNotificationSettings,
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
     UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
     UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
@@ -65,8 +67,13 @@ impl SystemNotificationState {
         }
     }
 
-    /// HERDR: whether notifications would show; None until known.
+    /// HERDR: whether notifications would show; None until known. Also asks
+    /// the system again (the answer comes later), since the person may turn
+    /// notifications off, or their alert style to None, at any time.
     pub(crate) fn available(&self) -> Option<bool> {
+        if let Some(center) = &self.center {
+            center.refresh_availability();
+        }
         match self.available.load(Ordering::Relaxed) {
             ALLOWED => Some(true),
             UNAVAILABLE => Some(false),
@@ -193,6 +200,22 @@ impl NotificationCenter {
                 UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
                 &completion,
             );
+    }
+
+    /// HERDR: the current permission and alert style into `available`.
+    fn refresh_availability(&self) {
+        let available = self.available.clone();
+        let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+            // SAFETY: the settings object is valid for the callback.
+            let settings = unsafe { settings.as_ref() };
+            let status = settings.authorizationStatus();
+            if status == UNAuthorizationStatus::NotDetermined {
+                return;
+            }
+            let shown = status != UNAuthorizationStatus::Denied && settings.alertStyle() != UNAlertStyle::None;
+            available.store(if shown { ALLOWED } else { UNAVAILABLE }, Ordering::Relaxed);
+        });
+        self.center.getNotificationSettingsWithCompletionHandler(&completion);
     }
 
     fn show(&self, notification: SystemNotification) {
