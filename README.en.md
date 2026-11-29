@@ -37,13 +37,13 @@ Steer is an ADE (Agent Development Environment). The middle of the window is a r
 ## Features
 
 - **Inbox and session tree.** The sidebar groups sessions by project, with child agents under their parent. The inbox holds only sessions that need you (blocked) or have finished, with a badge. Sessions are searchable.
-- **Unified status line.** Every CLI shows the same shape, `● state │ model · effort │ Context N% │ 5h N% · 7d N%`, built only from the JSON the CLI hands its own status line. Fields a CLI doesn't report are not shown.
+- **Unified status line.** Claude Code, Antigravity and droid show the same shape (Codex uses its built-in items, Devin keeps its native look), `● state │ model · effort │ Context N% │ 5h N% · 7d N%`, built only from the JSON the CLI hands its own status line. Fields a CLI doesn't report are not shown.
 - **Delegate to child agents.** A main session starts with collaboration rules injected for that session only; the main agent starts children itself with `hc run --bg`, and they report back with `hc send` when done or blocked. Manual delegation (read-only or writable, writable in a new worktree) is in the "…" menu.
 - **Handoff.** The same session continues with another agent: terminal, branch, folder and children stay. The new agent first reads the full history (not a summary), restates goals, decisions, your corrections and open items, and waits for your confirmation. The previous agent's conversation is kept, so you can hand back later.
 - **Session archive.** For each terminal Steer records which CLI ran each segment, in which folder, when, and the CLI's own session id; the full conversation is exported read-only from each CLI's local records when needed.
 - **Auto-resume after a restart.** After a reboot or a core crash, agents come back in their terminals on their own conversation, using each CLI's resume flag, with nothing sent to them. Agents you quit yourself stay quit. Can be turned off in settings.
 - **Review drawer** with three panels:
-  - **Changes**, scoped by branch (the session's branch and each writable child's worktree), "send back" a selected line as a note to the session, stage and commit;
+  - **Changes**, scoped by branch (the session's branch and each writable child's worktree), "send back" a file with a note to the session, stage and commit;
   - **Files**, search names or contents, tree, preview, open in an external editor;
   - **Session info**, agent and model, context, quota, child summary, collaboration log, handoff history, branch and folder.
 - **New session card**: pick the agent, project and task, optionally in a new isolated worktree.
@@ -99,10 +99,10 @@ Screenshots come from an isolated test setup (`/var/tmp/steer-dev`); projects an
 | Agent | Status line source | Rules injected via | Resume |
 |---|---|---|---|
 | Claude Code | status line command (`steer statusline`) passed with `--settings`; reads `effort.level`, `rate_limits.five_hour / seven_day` | `--append-system-prompt` | `--resume <id>` (new sessions get their id up front with `--session-id`) |
-| Codex | built-in `tui.status_line` items passed with `-c`: run state, model with reasoning, context, 5-hour and weekly limits | sent with the first task | `codex resume <id>` |
-| Antigravity | status line command passed with `--settings`; reads `model.effort` and quota | sent with the first task (`--prompt-interactive`) | `--conversation <id>` |
+| Codex | built-in `tui.status_line` items passed with `-c`: run state, model with reasoning, context, 5-hour and weekly limits | passed per session with `-c developer_instructions` | `codex resume <id>` |
+| Antigravity | status line command passed with `--settings`; reads `model.effort` and quota | with the first task when there is one (`--prompt-interactive`); a blank session gets nothing until you press 「告知规则」 | `--conversation <id>` |
 | Factory droid | `--settings` pointing at a file Steer writes; reads `reasoning_effort` (droid reports no quota) | `--append-system-prompt` | `--resume <id>` |
-| Devin | no status line interface; its native look is kept | sent with the first task | `--resume <id>` |
+| Devin | no status line interface; its native look is kept | with the first task when there is one; a blank session gets nothing until you press 「告知规则」 | `--resume <id>` |
 
 - All of this applies to the one session Steer starts; no CLI's global configuration is changed.
 - Resume ids come from the status line JSON for Claude Code, droid and Antigravity, and from the CLI's local records (by folder and start time) for Codex and Devin.
@@ -173,7 +173,7 @@ herdr-core (hc, unmodified): runs terminals, parent/child tree, hc run / send / 
 each agent CLI's native UI (terminal rendering on libghostty)
 ```
 
-- **herdr core.** Terminals run in herdr-core; the window only shows and arranges them. Child trees, report messages and states (working / blocked / done / idle) come from herdr-core events; the UI doesn't poll.
+- **herdr core.** Terminals run in herdr-core; the window only shows and arranges them. Child trees, report messages and states (working / blocked / done / idle) come from herdr-core events; panels refresh only when files change, and nothing runs on a timer while idle.
 - **Mods.** Most of Steer's UI is herdr JavaScript mods (`defaults/mods/steer-*`), keeping changes to upstream code small so herdr-app updates merge easily.
 - **Starting a session.** `steer run <agent>` adds the status line command and collaboration rules for that one session, then replaces itself with the CLI.
 - **Archive and handoff.** Each segment records the CLI, folder, times and native session id. A handoff exports the full history from the CLIs' local records (JSONL for Claude Code, Codex and droid, SQLite for Devin, terminal output as a fallback when Antigravity's store can't be read), ends the current agent and starts the next one in the same terminal, told to read, restate and wait.
@@ -181,7 +181,7 @@ each agent CLI's native UI (terminal rendering on libghostty)
 
 ## Privacy and safety
 
-- **No extra requests to any service, no polling.** Status, quota, context and model come only from the data a CLI gives its status line or from local files.
+- **No extra requests to any service, no quota polling.** Status, quota, context and model come only from the data a CLI gives its status line or from local files.
 - **Per-session injection, no global config changes.** Status lines and rules are passed as launch arguments to that one session; nothing is written to `~/.claude`, `~/.codex` or any other global settings.
 - **Email is never stored.** Before the raw status line JSON is saved, fields containing "email" and email-like values are removed; identity fields are never shown.
 - **The archive stays local.** It only reads the CLIs' local records, lives in `$STEER_HOME`, is never uploaded and never sent to a model.

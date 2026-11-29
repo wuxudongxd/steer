@@ -50,13 +50,13 @@ Steer 是一个 ADE（Agent Development Environment）：中间是真终端，�
 ## 功能
 
 - **收件箱 + 会话树**：侧栏按项目分组列出会话，子 Agent 挂在父会话下面；收件箱只收「待确认」和「已完成」的会话，带角标。顶部可搜索会话。
-- **统一状态栏**：各 CLI 底部显示同一种格式 `● 状态 │ 模型 · 努力程度 │ Context N% │ 5h N% · 7d N%`，数据只来自 CLI 自己交给状态栏的 JSON，没提供的字段就不显示。
+- **统一状态栏**：Claude Code、Antigravity、droid 底部显示同一种格式 `● 状态 │ 模型 · 努力程度 │ Context N% │ 5h N% · 7d N%`（Codex 用它内置的状态栏条目，Devin 保留原生样式），数据只来自 CLI 自己交给状态栏的 JSON，没提供的字段就不显示。
 - **委派子 Agent**：启动主会话时按会话注入协作规则，主 Agent 自己用 `hc run --bg` 并行启动子 Agent，子 Agent 完成或受阻时用 `hc send` 汇报。也可以从「…」菜单手动委派（只读 / 可写，可写时新建 worktree）。
 - **交接**：同一个会话换一个 Agent 接着做。终端、分支、目录、子 Agent 都不变；接手方先读完整历史（不是摘要），复述目标、已定决定、你的纠正和未完成事项，等你确认后才继续。原 Agent 的会话保留，额度恢复后可以交回。
 - **会话存档**：Steer 按终端记录每段由哪个 CLI 运行、在哪个目录、何时开始结束，以及 CLI 自己的会话 ID；需要时从各 CLI 的本地记录只读导出完整对话。
 - **重启后自动恢复**：电脑重启或 core 崩溃后，原终端里的 Agent 用各自的 resume 参数接着原来的对话启动，不替你发任何消息；你自己退出的不会被拉起。可在设置里关掉。
 - **审阅抽屉**：右侧图标栏三个面板：
-  - **变更**：按分支范围查看（当前会话分支和各可写子 Agent 的 worktree），选中行「退回修改」把批注发给当前会话，填写提交说明后「暂存并提交」；
+  - **变更**：按分支范围查看（当前会话分支和各可写子 Agent 的 worktree），选中文件「退回修改」把批注发给当前会话，填写提交说明后「暂存并提交」；
   - **文件**：搜索文件名或内容、文件树、预览、在外部编辑器打开；
   - **会话信息**：Agent 与模型、上下文、额度、子 Agent 汇总、协作记录、交接历史、分支与目录。
 - **新建会话卡片**：选 Agent、项目、任务，可勾选「新建独立 worktree 隔离运行」。
@@ -112,10 +112,10 @@ Steer 是一个 ADE（Agent Development Environment）：中间是真终端，�
 | Agent | 状态栏来源 | 协作规则注入 | 恢复会话 |
 |---|---|---|---|
 | Claude Code | `--settings` 指定的状态栏命令（`steer statusline`），读 `effort.level`、`rate_limits.five_hour / seven_day` | `--append-system-prompt` | `--resume <id>`（新会话用 `--session-id` 预先定下 ID） |
-| Codex | 内置 `tui.status_line` 条目（`-c` 传入）：运行状态、模型与推理强度、上下文、5 小时与每周额度 | 随首条任务一起发送 | `codex resume <id>` |
-| Antigravity | `--settings` 指定的状态栏命令，读 `model.effort` 与额度 | 随首条任务一起发送（`--prompt-interactive`） | `--conversation <id>` |
+| Codex | 内置 `tui.status_line` 条目（`-c` 传入）：运行状态、模型与推理强度、上下文、5 小时与每周额度 | `-c developer_instructions` 按会话传入 | `codex resume <id>` |
+| Antigravity | `--settings` 指定的状态栏命令，读 `model.effort` 与额度 | 填了任务时随首条任务发送（`--prompt-interactive`）；空白会话不发，可在会话信息里点「告知规则」 | `--conversation <id>` |
 | Factory droid | `--settings` 指向 Steer 写的设置文件，读 `reasoning_effort`（droid 不提供额度） | `--append-system-prompt` | `--resume <id>` |
-| Devin | 无状态栏接口，保留原生样式 | 随首条任务一起发送 | `--resume <id>` |
+| Devin | 无状态栏接口，保留原生样式 | 填了任务时随首条任务发送；空白会话不发，可点「告知规则」 | `--resume <id>` |
 
 - 以上参数都只对 Steer 启动的这一个会话生效，不改各 CLI 的全局配置。
 - 恢复用的会话 ID：Claude Code、droid、Antigravity 来自状态栏 JSON；Codex、Devin 按目录和启动时间在它们的本地记录里查找。
@@ -186,7 +186,7 @@ herdr-core（hc，未修改）：运行终端、父子关系、hc run / send / r
 各 CLI Agent 的原生界面（终端渲染基于 libghostty）
 ```
 
-- **herdr 核心**：终端在 herdr-core 里运行，窗口只负责显示和排布；关窗口不影响正在跑的 Agent。子 Agent 树、汇报消息、状态（运行中 / 待确认 / 完成 / 空闲）都来自 herdr-core 的事件，界面不轮询。
+- **herdr 核心**：终端在 herdr-core 里运行，窗口只负责显示和排布；关窗口不影响正在跑的 Agent。子 Agent 树、汇报消息、状态（运行中 / 待确认 / 完成 / 空闲）都来自 herdr-core 的事件；面板只在文件变化时刷新，空闲时不起任何定时进程。
 - **mods**：Steer 的界面大部分写成 herdr 的 JavaScript mod（`defaults/mods/steer-*`），尽量不动上游代码，方便合并 herdr-app 的更新。
 - **会话启动**：`steer run <agent>` 给这一次会话加上状态栏命令和协作规则，然后用对应 CLI 替换自身进程。
 - **存档与交接**：每段记录 CLI、目录、时间和原生会话 ID；交接时从各 CLI 的本地记录（Claude Code、Codex、droid 的 JSONL，Devin 的 SQLite，Antigravity 读不了时用终端输出兜底）导出完整历史，结束当前 Agent，在同一个终端里启动接手方并让它先读、再复述、等确认。
@@ -194,7 +194,7 @@ herdr-core（hc，未修改）：运行终端、父子关系、hc run / send / r
 
 ## 隐私与安全
 
-- **不额外请求任何服务，不轮询**：状态栏、额度、上下文、模型只取自 CLI 交给状态栏的数据或本地文件；CLI 没给的就不显示。
+- **不额外请求任何服务，不轮询额度**：状态栏、额度、上下文、模型只取自 CLI 交给状态栏的数据或本地文件；CLI 没给的就不显示。
 - **按会话注入，不改全局配置**：状态栏和协作规则都通过启动参数传给这一次会话，不写 `~/.claude`、`~/.codex` 等任何全局设置。
 - **不存邮箱**：状态栏原始 JSON 落盘前会去掉含 email 的字段和像邮箱的值；界面不显示账号身份字段。
 - **存档只在本机**：只读各 CLI 的本地记录，存放在 `$STEER_HOME`，不上传，也不调用任何模型。
