@@ -359,6 +359,9 @@ struct Overlay {
     bare: bool,
     /// A window: where its top left is (None: centered) and its name (`key`).
     place: Option<Point<Pixels>>,
+    /// A window with `size: "fill"`: the whole app window, over an opaque
+    /// backdrop, with no frame of its own (the mod draws its column and cards).
+    fill: bool,
     key: Option<String>,
     /// The app's own screen (a `frame-` mod: What's new, the welcome): only
     /// its own close ends it, never a layout switch.
@@ -393,6 +396,8 @@ pub struct AppWindow {
     agent: Option<String>,
     /// The agent view that has the keyboard, so it's only taken on change.
     agent_focused: Option<String>,
+    /// The system notification click handler is registered.
+    notifications_heard: bool,
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
@@ -533,6 +538,7 @@ impl AppWindow {
             layout_name: "main".into(),
             agent: None,
             agent_focused: None,
+            notifications_heard: false,
             swapped: HashMap::new(),
             float_drag: None,
             pane_drag: None,
@@ -2377,9 +2383,10 @@ impl AppWindow {
         }
     }
 
-    /// Tells the person an agent needs them or finished: Herdr's sounds, and a
-    /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent.
+    /// Tells the person an agent needs them or finished: Herdr's sounds (as
+    /// configured, for both). Only 待确认 reaches them beyond the badge and the
+    /// inbox: a system notification (macOS; a toast elsewhere) unless they're
+    /// looking at that agent. A finished agent shows in the inbox only.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         if settings::get().sounds.enabled {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
@@ -2391,7 +2398,7 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
-        if looking {
+        if looking || alert != model::Alert::Blocked {
             return;
         }
         let rec = self.live.get(addr);
@@ -2399,22 +2406,47 @@ impl AppWindow {
         let name = rec
             .and_then(|r| r.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .or_else(|| app.as_deref().map(crate::programs::name))
-            .unwrap_or_else(|| "An agent".into());
+            .unwrap_or_else(|| "Agent".into());
         // A sub-agent lives where its top agent does.
         let home = self.root_agent(addr);
         let place = self.model.pane_of(&home).and_then(|pane| {
             let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
-        let (title, level) = match alert {
-            model::Alert::Blocked => (format!("{name} needs you"), "error"),
-            model::Alert::Done => (format!("{name} finished"), "info"),
-        };
+        let title = blocked_title(&name);
+        if cfg!(target_os = "macos") {
+            self.listen_to_notifications(window, cx);
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: format!("{NOTIFY_TAG}{addr}").into(),
+                title: title.into(),
+                body: place.unwrap_or_default().into(),
+                actions: Vec::new(),
+            });
+            return;
+        }
         let notification = json!({
-            "title": title, "body": place, "level": level,
+            "title": title, "body": place, "level": "error",
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+    }
+
+    /// A click on a 待确认 notification brings the app forward at that agent.
+    /// Registered on first use (registering touches the notification center).
+    fn listen_to_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notifications_heard {
+            return;
+        }
+        self.notifications_heard = true;
+        let (handle, this) = (window.window_handle(), cx.weak_entity());
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(addr) = response.tag.strip_prefix(NOTIFY_TAG).map(str::to_owned) else { return };
+            cx.activate(true);
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = this.update(cx, |this, cx| this.run("agent.focus", json!({ "terminal": addr }), window, cx));
+            });
+        });
     }
 
     /// Keeps the model true to core, on every listing: drops panes whose terminal
@@ -4051,7 +4083,8 @@ impl AppWindow {
             _ => self.pointer,
         };
         let top = (spec.get("at").and_then(Value::as_str) == Some("top")).then(|| num("offset", 0.0));
-        let fit = fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none())));
+        let fill = kind == OverlayKind::Window && spec.get("size").and_then(Value::as_str) == Some("fill");
+        let fit = !fill && (fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none()))));
         if kind == OverlayKind::Window && place.is_none() && spec.get("at").is_some_and(|v| v.get("x").is_some()) {
             place = Some(at);
         }
@@ -4091,6 +4124,7 @@ impl AppWindow {
             modal: spec.get("modal").and_then(Value::as_bool).unwrap_or(false),
             bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
             place,
+            fill,
             key: key.clone(),
             frame: spec.get("mod").and_then(Value::as_str).is_some_and(|m| m.starts_with("frame-")),
         });
@@ -4594,13 +4628,11 @@ impl AppWindow {
 
     /// A pane in its frame: the look, and the header mod above or below it
     /// (on hover: drawn over the terminal, so it never resizes).
-    fn frame_pane(&self, n: &Node, f: &PaneFrame, on: bool, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    /// `outer`: the corners it keeps inside (`frame_corners`).
+    fn frame_pane(&self, n: &Node, f: &PaneFrame, on: bool, outer: Corners<Pixels>, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let line = pane_size::frame_border(f, on);
         let group = SharedString::from(format!("pane-{}", n.id));
-        let mut el = div().size_full().relative().flex().flex_col().overflow_hidden().group(group.clone());
-        if let Some(r) = f.radius {
-            el = el.rounded(settings::z(r));
-        }
+        let mut el = round_corners(div().size_full().relative().flex().flex_col().overflow_hidden().group(group.clone()), outer);
         if let Some(bg) = &f.background {
             el = paint(el, bg);
         }
@@ -4613,7 +4645,8 @@ impl AppWindow {
         if let Some(v) = self.veil(f.veil, &n.id) {
             // The terminal's own background, solid as the terminal paints it: a
             // glass layout's transparent `background` would make the veil vanish.
-            body = body.child(div().absolute().inset_0().bg(crate::terminal::hsla(crate::vt::theme().bg).opacity(v)));
+            let veil = div().absolute().inset_0().bg(crate::terminal::hsla(crate::vt::theme().bg).opacity(v));
+            body = body.child(round_corners(veil, frame_corners(f, on, outer).1));
         }
         let Some(h) = &f.header else { return el.child(body).into_any_element() };
         let head = div().flex_none().h(settings::z(pane_size::header_height(h))).w_full().flex()
@@ -4635,23 +4668,37 @@ impl AppWindow {
     }
 
     /// `frame`: how panes are wrapped here (inside a framed tab), else None.
-    fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<&PaneFrame>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    /// `corners`: the rounded container's inner corners this node touches
+    /// (zero elsewhere). Clipping is rectangular, so what fills a node to
+    /// those corners is drawn rounded there rather than over the arc.
+    fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<&PaneFrame>, corners: Corners<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let mut el = div().relative().overflow_hidden().size_full().flex();
         let bounds_map = self.bounds.clone();
         let id = n.id.clone();
         el = el.child(canvas(move |b, _, _| { bounds_map.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().size_full());
-        el = apply_look(el, n, focused.contains(&n.id));
+        let on = focused.contains(&n.id);
+        el = apply_look(el, n, on);
+        // Its own corners, at least as round as the container's where it touches them.
+        let own = n.radius.map_or_else(Corners::default, |r| Corners::all(settings::z(r)));
+        let outer = max_corners(own, corners);
+        if outer != own {
+            el = round_corners(el, outer);
+        }
+        let (pad_y, pad_x) = pane_size::padding(n);
+        let border = pane_size::node_border(n, on).map_or(0.0, |l| l.width);
+        let inner = inner_corners(outer, settings::z(border), settings::z(pad_y.min(pad_x)));
         if n.window_drag {
             el = self.window_drag(el, cx);
         }
         let el = match &n.kind {
-            Kind::Block { content } => {
-                let inner = self.render_block(n, content, focused, rendered_dividers, cx);
-                match frame.filter(|_| n.is_pane()) {
-                    Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, cx)),
-                    None => el.child(inner),
+            Kind::Block { content } => match frame.filter(|_| n.is_pane()) {
+                Some(f) => {
+                    let (outer, body) = frame_corners(f, on, inner);
+                    let body = self.render_block(n, content, focused, body, rendered_dividers, cx);
+                    el.child(self.frame_pane(n, f, on, outer, body, cx))
                 }
-            }
+                None => el.child(self.render_block(n, content, focused, inner, rendered_dividers, cx)),
+            },
             Kind::Row { children } | Kind::Column { children } => {
                 let axis = n.axis().unwrap();
                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
@@ -4670,7 +4717,8 @@ impl AppWindow {
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
                     slot = sized(slot, child, axis, total);
-                    el = el.child(slot.child(self.render_node(child, focused, frame, rendered_dividers, cx)));
+                    let touches = child_corners(inner, axis, i, shown.len());
+                    el = el.child(slot.child(self.render_node(child, focused, frame, touches, rendered_dividers, cx)));
                 }
                 el
             }
@@ -4684,8 +4732,13 @@ impl AppWindow {
                     };
                     (h.bottom(), div().flex_none().h(settings::z(height)).w_full().flex().child(head))
                 });
+                // A header takes the corners on its side.
+                let body_corners = match &head {
+                    Some((bottom, _)) => child_corners(inner, Axis::Column, usize::from(!*bottom), 2),
+                    None => inner,
+                };
                 let body = match n.active_child() {
-                    Some(child) => self.render_node(child, focused, frame, rendered_dividers, cx),
+                    Some(child) => self.render_node(child, focused, frame, body_corners, rendered_dividers, cx),
                     None => div().into_any_element(),
                 };
                 let body = div().flex_1().min_h_0().flex().child(body);
@@ -4700,7 +4753,7 @@ impl AppWindow {
         el.children(self.render_floats(n, cx)).children(self.pane_grip(&n.id, row, cx)).into_any_element()
     }
 
-    fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, corners: Corners<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
             Content::Terminal { .. } => match self.pane_term(&n.id) {
                 Some(t) => {
@@ -4720,7 +4773,7 @@ impl AppWindow {
                                 cx.notify();
                             }
                         }))
-                        .child(shown_terminal(&t.view, cx))
+                        .child(shown_terminal(&t.view, corners, cx))
                         .into_any_element()
                 }
                 None => div().into_any_element(),
@@ -4728,7 +4781,7 @@ impl AppWindow {
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
-                    Some(t) => div().size_full().child(shown_terminal(&t.view, cx)).into_any_element(),
+                    Some(t) => div().size_full().child(shown_terminal(&t.view, corners, cx)).into_any_element(),
                     None => div().into_any_element(),
                 },
                 None => div()
@@ -4741,7 +4794,7 @@ impl AppWindow {
                     .into_any_element(),
             },
             Content::Context { .. } => match self.model.active_tab() {
-                Some(c) => self.render_node(c.shown(), focused, self.pane_frame(), rendered_dividers, cx),
+                Some(c) => self.render_node(c.shown(), focused, self.pane_frame(), corners, rendered_dividers, cx),
                 None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                 None => {
                     let key = crate::keys::listing().into_iter().find(|(_, _, a)| a == "space.new").map(|(_, k, _)| format!(" ({k})"));
@@ -4967,9 +5020,12 @@ impl AppWindow {
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
             let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, viewport.height));
-            let sized = |v: f32| v > 0.0 || o.kind != OverlayKind::Window;
+            let sized = |v: f32| !o.fill && (v > 0.0 || o.kind != OverlayKind::Window);
+            let framed = !o.bare && !o.fill;
+            // Inside the frame's 1px border.
+            let corners = if framed { Corners::all(settings::z(OVERLAY_RADIUS - 1.0)) } else { Corners::default() };
             let content = match &o.layout {
-                Some(l) => self.render_node(l, &HashSet::new(), None, rendered_dividers, cx),
+                Some(l) => self.render_node(l, &HashSet::new(), None, corners, rendered_dividers, cx),
                 None => self.render_slot(&o.slot, cx),
             };
             let fit_toast = o.kind == OverlayKind::Toast && o.fit;
@@ -4980,7 +5036,9 @@ impl AppWindow {
                 .when(o.layout.is_none() && o.kind.modal_keys(), |d| d.key_context("Overlay"))
                 .when(sized(o.size.width), |d| d.w(w))
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
-                .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(8.0)).shadow_lg())
+                .when(o.fill, |d| d.size_full())
+                // DESIGN: a floating card, radius.lg and elevation.card, on the popover surface.
+                .when(framed, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(OVERLAY_RADIUS)).shadow(card_shadow()))
                 .overflow_hidden()
                 .when(o.kind == OverlayKind::Toast && !fit_toast, |d| d.flex_none())
                 .when(fit_toast, |d| {
@@ -5006,6 +5064,8 @@ impl AppWindow {
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
                 .child(content);
             match o.kind {
+                // Covers the app, so nothing of the main window shows half-hidden.
+                OverlayKind::Window if o.fill => windows.push(div().absolute().inset_0().bg(c("canvas")).occlude().flex().child(body).into_any_element()),
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
                     div()
@@ -5049,7 +5109,7 @@ impl AppWindow {
         let core = crate::update::core();
         let update_error = core.error.filter(|error| core.managed.is_none() && self.core_update_error_dismissed.as_ref() != Some(error)).map(|error| {
             div().flex_none()
-                .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded_lg().bg(c("popover"))
+                .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded(settings::z(OVERLAY_RADIUS)).bg(c("popover"))
                 .border_1().border_color(c("border")).text_size(settings::z(13.0)).text_color(c("foreground"))
                 .occlude().flex().items_center().gap(settings::z(8.0))
                 .child(div().id("core-update-error").flex_1().min_w_0().cursor_pointer()
@@ -5087,6 +5147,23 @@ impl AppWindow {
 }
 
 const TOAST_STACK_ID: &str = "toast-stack";
+
+/// DESIGN radius.lg: floating cards (dialogs, windows, menus, toasts).
+const OVERLAY_RADIUS: f32 = 12.0;
+
+/// DESIGN elevation.card's soft drop (its 1px ring is the card's border).
+fn card_shadow() -> Vec<BoxShadow> {
+    let (y, blur, alpha) = if settings::get().dark { (8.0, 24.0, 0.35) } else { (4.0, 16.0, 0.06) };
+    vec![BoxShadow { color: hsla(0.0, 0.0, 0.0, alpha), offset: point(px(0.0), settings::z(y)), blur_radius: settings::z(blur), spread_radius: px(0.0), inset: false }]
+}
+
+/// System notifications for 待确认 carry the agent's terminal after this.
+const NOTIFY_TAG: &str = "steer-blocked:";
+
+/// The 待确认 notification's headline.
+fn blocked_title(name: &str) -> String {
+    format!("{name} 待确认")
+}
 
 // Measure cards in the scrollable stack, then draw and hit-test each card in
 // opening order with the other overlays.
@@ -5254,9 +5331,62 @@ pub(crate) fn cached<V: Render>(view: &Entity<V>) -> AnyElement {
     view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
 }
 
-pub(crate) fn shown_terminal(view: &Entity<TerminalView>, cx: &App) -> AnyElement {
-    view.read(cx).mark_shown();
+/// `corners`: the rounded container's inner corners the terminal reaches.
+pub(crate) fn shown_terminal(view: &Entity<TerminalView>, corners: Corners<Pixels>, cx: &mut App) -> AnyElement {
+    let v = view.read(cx);
+    v.mark_shown();
+    // A cached view repaints only when told.
+    if v.set_corners(corners) {
+        cx.notify(view.entity_id());
+    }
     cached(view)
+}
+
+/// Rounds `el` where `c` asks for it, leaving its other corners as they are.
+fn round_corners(mut el: Div, c: Corners<Pixels>) -> Div {
+    let r = &mut el.style().corner_radii;
+    for (want, slot) in [(c.top_left, &mut r.top_left), (c.top_right, &mut r.top_right), (c.bottom_right, &mut r.bottom_right), (c.bottom_left, &mut r.bottom_left)] {
+        if want > px(0.) {
+            *slot = Some(want.into());
+        }
+    }
+    el
+}
+
+fn max_corners(a: Corners<Pixels>, b: Corners<Pixels>) -> Corners<Pixels> {
+    Corners { top_left: a.top_left.max(b.top_left), top_right: a.top_right.max(b.top_right), bottom_right: a.bottom_right.max(b.bottom_right), bottom_left: a.bottom_left.max(b.bottom_left) }
+}
+
+/// What's inside a rounded box keeps clear of its arcs: the box's corners less
+/// its border and padding (DESIGN 5: outer radius = inner radius + padding).
+fn inner_corners(outer: Corners<Pixels>, border: Pixels, padding: Pixels) -> Corners<Pixels> {
+    let f = |r: Pixels| if r > px(0.) { (r - border - padding).max(px(0.)) } else { px(0.) };
+    Corners { top_left: f(outer.top_left), top_right: f(outer.top_right), bottom_right: f(outer.bottom_right), bottom_left: f(outer.bottom_left) }
+}
+
+/// The corners of `c` that child `i` of `n` laid out along `axis` touches.
+fn child_corners(c: Corners<Pixels>, axis: Axis, i: usize, n: usize) -> Corners<Pixels> {
+    let (first, last) = (i == 0, i + 1 >= n);
+    let keep = |on: bool, r: Pixels| if on { r } else { px(0.) };
+    match axis {
+        Axis::Row => Corners { top_left: keep(first, c.top_left), bottom_left: keep(first, c.bottom_left), top_right: keep(last, c.top_right), bottom_right: keep(last, c.bottom_right) },
+        Axis::Column => Corners { top_left: keep(first, c.top_left), top_right: keep(first, c.top_right), bottom_left: keep(last, c.bottom_left), bottom_right: keep(last, c.bottom_right) },
+    }
+}
+
+/// A pane frame inside `corners`: its own corners (its radius, rounder where
+/// the container's are), and the corners its body (the terminal) reaches,
+/// inside its border and beside a header that stays in place.
+fn frame_corners(f: &PaneFrame, on: bool, corners: Corners<Pixels>) -> (Corners<Pixels>, Corners<Pixels>) {
+    let own = f.radius.map_or_else(Corners::default, |r| Corners::all(settings::z(r)));
+    let outer = max_corners(own, corners);
+    let border = pane_size::frame_border(f, on).map_or(0.0, |l| l.width);
+    let body = inner_corners(outer, settings::z(border), px(0.));
+    let body = match &f.header {
+        Some(h) if !h.hover() => child_corners(body, Axis::Column, usize::from(!h.bottom()), 2),
+        _ => body,
+    };
+    (outer, body)
 }
 
 fn remember_pane(history: &mut Vec<String>, id: &str) {
@@ -5695,7 +5825,7 @@ impl Render for AppWindow {
             || window.is_window_hovered();
         let focused = self.focused_path(window, cx);
         let mut rendered_dividers = HashSet::new();
-        let tree = self.render_node(&self.chrome, &focused, None, &mut rendered_dividers, cx);
+        let tree = self.render_node(&self.chrome, &focused, None, Corners::default(), &mut rendered_dividers, cx);
         let tree = self.window_frame(tree, window, cx);
         let overlays = self.render_overlays(window.viewport_size(), &mut rendered_dividers, cx);
         // GPUI drops a removed handle without sending its hover-leave callback.
@@ -5841,6 +5971,28 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_rounded_card_hands_its_inner_corners_to_the_children_on_its_edges() {
+        use super::{Axis, child_corners, inner_corners};
+        use gpui::Corners;
+        // The work card: radius 12, 1px border, no padding.
+        let card = inner_corners(Corners::all(px(12.)), px(1.), px(0.));
+        assert_eq!(card, Corners::all(px(11.)));
+        // DESIGN 5: inside 4px of padding the radius drops by 4; never below 0.
+        assert_eq!(inner_corners(Corners::all(px(12.)), px(0.), px(4.)), Corners::all(px(8.)));
+        assert_eq!(inner_corners(Corners::all(px(6.)), px(1.), px(8.)), Corners::all(px(0.)));
+        // Crumb above, terminal below: the terminal gets the bottom corners only.
+        let terminal = child_corners(card, Axis::Column, 1, 2);
+        assert_eq!(terminal, Corners { bottom_left: px(11.), bottom_right: px(11.), ..Default::default() });
+        assert_eq!(child_corners(card, Axis::Column, 0, 2), Corners { top_left: px(11.), top_right: px(11.), ..Default::default() });
+        // Split side by side: each pane keeps only its outer corner.
+        assert_eq!(child_corners(terminal, Axis::Row, 0, 2), Corners { bottom_left: px(11.), ..Default::default() });
+        assert_eq!(child_corners(terminal, Axis::Row, 1, 2), Corners { bottom_right: px(11.), ..Default::default() });
+        // A middle pane touches none; a lone one all of them.
+        assert_eq!(child_corners(terminal, Axis::Row, 1, 3), Corners::default());
+        assert_eq!(child_corners(card, Axis::Row, 0, 1), card);
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {

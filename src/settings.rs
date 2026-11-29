@@ -415,7 +415,9 @@ pub struct Person {
     #[serde(skip_serializing_if = "is_true")]
     pub pane_scrollbars: bool,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
-    pub minimum_contrast: f32,
+    /// Unset: Steer's `MINIMUM_CONTRAST`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_contrast: Option<f32>,
     /// macOS Option sends Alt shortcuts, or follows the keyboard layout.
     #[serde(skip_serializing_if = "OptionAsAlt::is_auto")]
     pub option_as_alt: OptionAsAlt,
@@ -483,7 +485,7 @@ impl Default for Person {
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
-            minimum_contrast: 1.0,
+            minimum_contrast: None,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
             theme: None,
@@ -555,6 +557,12 @@ impl Default for Sounds {
     }
 }
 
+/// Steer's terminal text contrast floor when settings.json doesn't set one.
+/// Text under it is drawn near-white or near-black (`vt::readable`), so this
+/// only catches text that would nearly vanish (dark output written under a
+/// light theme, read in the dark one), not program colors that are merely dim.
+pub const MINIMUM_CONTRAST: f32 = 2.0;
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -579,7 +587,7 @@ impl Default for Settings {
             terminal_opacity: 1.0,
             clipboard_write: true,
             copy_on_select: true,
-            minimum_contrast: 1.0,
+            minimum_contrast: MINIMUM_CONTRAST,
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
         }
@@ -624,7 +632,7 @@ impl Settings {
             sounds: person.sounds.clone(),
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
-            minimum_contrast: person.minimum_contrast,
+            minimum_contrast: person.minimum_contrast.unwrap_or(MINIMUM_CONTRAST),
             option_as_alt: person.option_as_alt,
         }
     }
@@ -1057,10 +1065,12 @@ mod tests {
     }
 
     #[test]
-    fn minimum_contrast_defaults_off_and_validates_the_ratio() {
+    fn minimum_contrast_defaults_to_steers_floor_and_validates_the_ratio() {
         let default: Person = serde_json::from_str("{}").unwrap();
-        assert_eq!(default.minimum_contrast, 1.0);
-        assert_eq!(Settings::default().minimum_contrast, 1.0);
+        assert_eq!(default.minimum_contrast, None);
+        assert_eq!(Settings::default().minimum_contrast, MINIMUM_CONTRAST);
+        assert_eq!(Settings::compose(&default, &crate::layout::Look::default(), true).minimum_contrast, MINIMUM_CONTRAST);
+        assert!(serde_json::to_value(&default).unwrap().get("minimum_contrast").is_none(), "an unset floor isn't written");
         for ratio in [1.0, 1.6, 21.0, 0.0, 21.1] {
             let person: Person = serde_json::from_value(serde_json::json!({"minimum_contrast": ratio})).unwrap();
             let settings = Settings::compose(&person, &crate::layout::Look::default(), true);

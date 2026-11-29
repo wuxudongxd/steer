@@ -453,6 +453,11 @@ export interface OverlaySpec {
   /** px, or up to 1: a share of the window. */
   width?: number;
   height?: number;
+  /** "fill", windows only: the whole app window instead of width/height, over an opaque backdrop
+   *  (nothing of the main window shows), not draggable, with no border, corners, shadow or
+   *  background of its own: the mod draws its column and cards. On macOS the window controls sit
+   *  over its top left (leave about 36 px there). */
+  size?: "fill";
   /** Window-relative pixels, such as a TextView selection's `position`. */
   at?: "pointer" | { x: number; y: number };
 }
@@ -465,7 +470,8 @@ export function openOverlay(spec: OverlaySpec): string;
 export function closeOverlay(id: string): null;
 
 /** Posts a notification. Shown by the `toast` mod (replaceable), which runs `action` when clicked.
- *  Herdr posts one itself when an agent needs you or finished while you weren't looking. Returns its id. */
+ *  Returns its id. (An agent that needs you while you aren't looking gets a system notification on
+ *  macOS, a toast elsewhere; a finished one only shows in the lists.) */
 export function notify(n: {
   title: string;
   body?: string;

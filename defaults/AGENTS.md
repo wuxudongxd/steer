@@ -764,8 +764,10 @@ What's about the user, never a look:
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
-  it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. `done` / `blocked` replace the bundled MP3s
+  it, Steer plays a sound. Only an agent that needs them (待确认) also
+  posts a notification unless they're looking at it: a system notification
+  on macOS, a toast elsewhere; clicking it goes there. A finished agent
+  shows in the lists only. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/steer`). Changes apply live,
   including the Play buttons in Settings > Alerts.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
@@ -840,9 +842,10 @@ What's about the user, never a look:
   Option input on every layout. `"left"` / `"right"` makes only that Option
   key act as Alt; the other types characters. Changes apply immediately, including layout
   switches. Linux and Windows are unchanged.
-- `minimum_contrast`: terminal text contrast ratio, `1` (default) leaves
-  program colors unchanged. Set it to `1.6` to enable the previous readability
-  adjustment, or another number from `1` to `21`. Text below that ratio is
+- `minimum_contrast`: terminal text contrast ratio, `2` by default in Steer
+  (text that would nearly vanish, such as dark output written under a light
+  theme, stays readable); `1` leaves program colors unchanged, or another
+  number from `1` to `21`. Unset uses the default. Text below that ratio is
   replaced with near-white or near-black, whichever contrasts more with its
   background; this is a threshold, not a guaranteed resulting ratio.
   Box/block, Powerline and sprite glyph colors are never adjusted.

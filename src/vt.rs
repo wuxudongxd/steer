@@ -2460,10 +2460,11 @@ mod tests {
     }
 
     #[test]
-    fn program_colors_are_unchanged_by_default_and_contrast_reloads_live() {
+    fn program_colors_are_unchanged_at_contrast_one_and_contrast_reloads_live() {
         let mut vt = Vt::new(8, 4);
-        let original = theme();
-        assert_eq!(original.minimum_contrast, 1.0);
+        assert_eq!(theme().minimum_contrast, crate::settings::MINIMUM_CONTRAST);
+        let original = Theme { minimum_contrast: 1.0, ..theme() };
+        vt.set_theme(original.clone());
         vt.write(b"\x1b[38;2;215;153;33;48;2;104;157;106m XX  \x1b[0m\r\n\x1b[38;5;178;48;5;72m XX  \x1b[0m\r\n\x1b[33;46m XX  \x1b[0m");
         let expected = [Rgb(215, 153, 33), Rgb(215, 175, 0), original.palette16[3]];
         let before = vt.frame();
