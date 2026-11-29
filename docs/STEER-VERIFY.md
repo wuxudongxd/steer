@@ -86,5 +86,5 @@ herdr-shell 的 2 个失败与 Steer 无关：
   - mod 只在 macOS 上检查；herdr-shell 的测试两边都不跑（上游已知在 macOS 上失败，见第 1 节）。
 - 打 `steer-v*` 标签时，再用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。
 - 不需要额外密钥，不设 `HERDR_APP_RELEASE`；所用 action 的固定版本都与上游一致。
-- 耗时：首次无缓存约 14 分钟；缓存（`scripts/ci-sources` 保留源码时间戳，键 `steer-v2-*`）生效后 Linux 约 2.7 分钟、macOS 约 3.2 分钟。
+- 耗时：首次无缓存约 14 分钟；缓存（`scripts/ci-sources` 保留源码时间戳，键 `steer-v2-*`，只在作业成功时保存）生效后 Linux 约 3 分钟；macOS 加上 release 测试后，测试构建未进缓存时约 8 分钟（测试一步 5.5 分钟）。
 - 本地不反复编译：用 `gh run download <run> --name steer-macos-aarch64` 取 CI 打好的 Steer.app，`BIN=…/Steer.app/Contents/MacOS/Steer /var/tmp/steer-dev/relaunch.sh` 装进 SteerDev；只改 JS mod 时直接热拷。
