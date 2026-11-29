@@ -80,12 +80,17 @@ fn file_name(terminal: &str) -> String {
 /// another status line call at the same moment) never sees half a file. Only
 /// the user can read it (0600).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_mode(path, bytes, 0o600)
+}
+
+/// `write_atomic` with the file's mode (0700 for a script only the user runs).
+fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::other("not a file path"));
     };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = dir.join(format!(".{}.{}.{nanos}.tmp", name.to_string_lossy(), std::process::id()));
-    let result = write_private(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let result = write_private_mode(&tmp, bytes, mode).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -94,16 +99,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// A file only the user can read (0600 on Unix), written whole.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_mode(path, bytes, 0o600)
+}
+
+/// `write_private` with the file's mode; Unix only, elsewhere it is ignored.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn write_private_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        open.mode(0o600);
+        open.mode(mode);
         let mut f = open.open(path)?;
         // An older file keeps its mode through open: make it the user's alone.
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         return f.write_all(bytes);
     }
     #[cfg(not(unix))]
@@ -515,6 +526,8 @@ pub fn child_rules(cfg: &Value, parent: Option<&str>) -> String {
 pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
+    /// Environment set for this agent's process only (on top of the one it inherits).
+    pub env: Vec<(String, std::ffi::OsString)>,
 }
 
 /// Where a session starts: its own terminal (`me`), the terminal of the main
@@ -600,6 +613,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         None => Vec::new(),
     };
     let mut args: Vec<String> = Vec::new();
+    let mut env: Vec<(String, std::ffi::OsString)> = Vec::new();
     let program = match agent {
         "claude" => {
             args.push("--settings".into());
@@ -632,6 +646,14 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
             // Shared by every droid session: a rename, so one starting meanwhile never reads half of it.
             write_atomic(&file, settings.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
             args.extend(["--settings".into(), file.to_string_lossy().into_owned()]);
+            // droid polls `gh pr view` and `pmset -g systemstate` every 60 s,
+            // with no setting to stop it: two small scripts first on this
+            // session's PATH answer those exact calls (agents.droid.quiet_polls,
+            // on unless false).
+            if cfg!(unix) && a.get("quiet_polls").and_then(Value::as_bool) != Some(false) {
+                let dir = droid_bin(home)?;
+                env.push(("PATH".into(), path_with_first(&dir, std::env::var_os("PATH"))));
+            }
             args.extend(["--append-system-prompt".into(), rules.clone()]);
             match resume {
                 Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
@@ -699,7 +721,83 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         other => return Err(format!("unknown agent {other:?}: claude, codex, agy, droid or devin")),
     };
     refuse_unpinned_agy(&program, &pinned)?;
-    Ok(Launch { program, args })
+    Ok(Launch { program, args, env })
+}
+
+/// Removes the folder the script runs from (`${0%/*}`: the PATH entry it was
+/// found through, every time it is there) from PATH and runs the real program
+/// of that name, with the same arguments. No other process is started; with
+/// no real program it fails as a shell does (127).
+const PASS_ON: &str = r#"here=${0%/*}
+rest=$PATH:
+new=
+while [ -n "$rest" ]; do
+  p=${rest%%:*}
+  rest=${rest#*:}
+  [ "$p" = "$here" ] || new=$new:$p
+done
+PATH=${new#:}
+export PATH
+command -v "${0##*/}" >/dev/null 2>&1 || { echo "${0##*/}: command not found" >&2; exit 127; }
+exec "${0##*/}" "$@"
+"#;
+
+/// `$STEER_HOME/run/droid-bin/gh`: answers only droid's footer PR poll.
+const DROID_GH: &str = r#"#!/bin/sh
+# Steer, for the droid sessions it starts: droid runs
+# `gh pr view --json url,number,baseRefName` every 60 s for its footer's PR
+# status (and gh then runs git). Steer stops that poll: this exact call gets
+# "no pull request" without running gh. Everything else goes to the real gh.
+if [ $# -eq 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = url,number,baseRefName ]; then
+  echo "no pull requests found for branch" >&2
+  exit 1
+fi
+"#;
+
+/// `$STEER_HOME/run/droid-bin/pmset`: answers only droid's dark-wake probe.
+const DROID_PMSET: &str = r#"#!/bin/sh
+# Steer, for the droid sessions it starts: droid's automation scheduler runs
+# `pmset -g systemstate` every 60 s to see whether the Mac is in dark wake.
+# Steer stops that probe: this exact call gets "fully awake" without running
+# pmset. Everything else goes to the real pmset.
+if [ $# -eq 2 ] && [ "$1" = -g ] && [ "$2" = systemstate ]; then
+  echo "Current Power State: 4"
+  echo "Current System Capabilities are: CPU Graphics Audio Network"
+  exit 0
+fi
+"#;
+
+/// Writes droid's two scripts in `$STEER_HOME/run/droid-bin` (0700, a file
+/// only rewritten when it differs) and gives the folder.
+fn droid_bin(home: &Path) -> Result<std::path::PathBuf, String> {
+    let dir = home.join("run/droid-bin");
+    private_dir(&dir);
+    for (name, head) in [("gh", DROID_GH), ("pmset", DROID_PMSET)] {
+        let file = dir.join(name);
+        let body = format!("{head}{PASS_ON}");
+        let same = std::fs::read(&file).is_ok_and(|b| b == body.as_bytes());
+        #[cfg(unix)]
+        let same = same && {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o700)
+        };
+        if !same {
+            // A rename: a droid running it meanwhile reads the old or the new one, whole.
+            write_atomic_mode(&file, body.as_bytes(), 0o700).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        }
+    }
+    Ok(dir)
+}
+
+/// `dir` first, then the PATH given (a usual one when there is none).
+fn path_with_first(dir: &Path, path: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut out = dir.as_os_str().to_owned();
+    out.push(":");
+    match path.filter(|p| !p.is_empty()) {
+        Some(p) => out.push(p),
+        None => out.push("/usr/bin:/bin:/usr/sbin:/sbin"),
+    }
+    out
 }
 
 /// Antigravity only through PinGate's script: a program (an `agents.<x>.path`,
@@ -831,6 +929,10 @@ pub fn run(args: &[String]) -> i32 {
     };
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
+    // Only this agent's process (droid's PATH with its two scripts first).
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
     // A session Steer starts is its own: nothing from the shell that started Steer.
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
@@ -1251,6 +1353,123 @@ mod tests {
         let j = json!({"model": "claude-opus-5-5", "reasoning_effort": "medium"});
         assert_eq!(plain(&line(&j, None)), "claude-opus-5-5 · medium");
         assert_eq!(line(&Value::Null, None), "");
+    }
+
+    #[test]
+    fn droid_alone_gets_the_quiet_poll_scripts_first_on_path() {
+        let home = scratch("droid-bin");
+        let user = home.join("user");
+        let at = Place { me: None, parent: None, user_home: &user };
+        let dir = home.join("run/droid-bin");
+        let first = |l: &Launch| {
+            let v: Vec<_> = l.env.iter().filter(|(k, _)| k == "PATH").collect();
+            assert!(v.len() <= 1);
+            v.first().map(|(_, p)| p.to_string_lossy().split(':').next().unwrap().to_owned())
+        };
+        // New, resumed and child droid sessions alike.
+        for (child, resume) in [(false, None), (false, Some(Some("d1"))), (false, Some(None)), (true, None)] {
+            let d = launch_in("droid", Some("修"), child, &[], &Value::Null, &home, None, resume, &at).unwrap();
+            assert_eq!(first(&d).as_deref(), Some(dir.to_str().unwrap()), "{child} {resume:?}");
+            let path = &d.env[0].1;
+            if let Some(old) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+                assert_eq!(path.to_string_lossy(), format!("{}:{}", dir.display(), old.to_string_lossy()));
+            }
+        }
+        // The setting off: no scripts on PATH.
+        let off = json!({"agents": {"droid": {"quiet_polls": false}}});
+        assert!(launch_in("droid", None, false, &[], &off, &home, None, None, &at).unwrap().env.is_empty());
+        let on = json!({"agents": {"droid": {"quiet_polls": true}}});
+        assert_eq!(first(&launch_in("droid", None, false, &[], &on, &home, None, None, &at).unwrap()).as_deref(), Some(dir.to_str().unwrap()));
+        // No other agent gets them.
+        std::fs::create_dir_all(user.join(".local/bin")).unwrap();
+        std::fs::write(user.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
+        for agent in ["claude", "codex", "agy", "devin"] {
+            assert!(launch_in(agent, Some("x"), false, &[], &Value::Null, &home, None, None, &at).unwrap().env.is_empty(), "{agent}");
+        }
+        // The scripts: the user's alone, rewritten only when they differ.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(dir.as_path()), 0o700);
+            for (name, head) in [("gh", DROID_GH), ("pmset", DROID_PMSET)] {
+                let f = dir.join(name);
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{head}{PASS_ON}"));
+                assert_eq!(mode(f.as_path()), 0o700);
+                let ino = |p: &Path| { use std::os::unix::fs::MetadataExt; std::fs::metadata(p).unwrap().ino() };
+                let before = ino(f.as_path());
+                droid_bin(&home).unwrap();
+                assert_eq!(ino(f.as_path()), before, "{name}: the same content is not rewritten");
+                std::fs::write(&f, "#!/bin/sh\nold\n").unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+                droid_bin(&home).unwrap();
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{head}{PASS_ON}"));
+                assert_eq!(mode(f.as_path()), 0o700);
+            }
+        }
+        assert!(DROID_GH.contains("Steer") && DROID_GH.contains("footer") && DROID_PMSET.contains("dark wake"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Runs a script with this PATH; retries while another test's fork still
+    /// holds a just-written file open (ETXTBSY on Linux).
+    #[cfg(unix)]
+    fn run_script(file: &Path, args: &[&str], path: &str) -> std::process::Output {
+        for _ in 0..50 {
+            match std::process::Command::new(file).args(args).env("PATH", path).output() {
+                Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                r => return r.unwrap(),
+            }
+        }
+        panic!("{} stays busy", file.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn droid_scripts_answer_only_droids_exact_calls() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("droid-sh");
+        let bin = droid_bin(&home).unwrap();
+        let (fake, empty) = (home.join("fake"), home.join("empty"));
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        // A fake gh and pmset: each argument in <>, then the PATH it got.
+        for name in ["gh", "pmset"] {
+            let f = fake.join(name);
+            std::fs::write(&f, "#!/bin/sh\nfor a; do printf '<%s>' \"$a\"; done\necho\necho \"PATH=$PATH\"\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (b, f) = (bin.display().to_string(), fake.display().to_string());
+        // The scripts' folder twice, as it may be after a nested session.
+        let path = format!("{b}:{f}:{b}:/usr/bin:/bin");
+        let out = |o: &std::process::Output| (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
+
+        let (code, so, se) = out(&run_script(&bin.join("gh"), &["pr", "view", "--json", "url,number,baseRefName"], &path));
+        assert_eq!((code, so.as_str()), (Some(1), ""), "{se}");
+        assert!(se.contains("no pull requests found"), "{se}");
+        let (code, so, se) = out(&run_script(&bin.join("pmset"), &["-g", "systemstate"], &path));
+        assert_eq!(code, Some(0), "{se}");
+        assert!(so.contains("Current Power State: 4") && !so.contains('<'), "{so}");
+
+        let child_path = format!("PATH={f}:/usr/bin:/bin\n");
+        for (name, args) in [
+            ("gh", vec!["pr", "view", "--json", "url,number"]),
+            ("gh", vec!["pr view", "--json", "url,number,baseRefName"]),
+            ("gh", vec!["pr", "view", "--json", "url,number,baseRefName", "-R", "x/y"]),
+            ("gh", vec!["api", "a b", "", "*"]),
+            ("pmset", vec!["-g", "batt"]),
+            ("pmset", vec!["-g", "systemstate", "x"]),
+        ] {
+            let (code, so, se) = out(&run_script(&bin.join(name), &args, &path));
+            let argv: String = args.iter().map(|a| format!("<{a}>")).collect();
+            assert_eq!(code, Some(0), "{name} {args:?}: {se}");
+            assert_eq!(so, format!("{argv}\n{child_path}"), "{name} {args:?}");
+        }
+        // No real gh: what a shell says.
+        let (code, _, se) = out(&run_script(&bin.join("gh"), &["status"], &format!("{b}:{}", empty.display())));
+        assert_eq!(code, Some(127));
+        assert!(se.contains("gh: command not found"), "{se}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
