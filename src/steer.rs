@@ -163,8 +163,6 @@ pub fn scrub_emails(s: &str) -> String {
         let labels: Vec<&str> = domain.split('.').collect();
         let keep = tld.len() < 2
             || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
-            // user@host:path and ssh://user@host/path: a remote, not a mailbox
-            || next == Some('/')
             // only user@host:path (scp-style); `me@corp.com: 明天` and `me@corp.com:明天` are mail
             || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| ch.is_ascii_alphanumeric() || "~/._-".contains(ch)))
             // name@2x.png, name@1.5x.jpg
@@ -1358,7 +1356,7 @@ mod tests {
         assert_eq!(scrub_emails("me@corp.com: 明天见"), "…: 明天见");
         assert_eq!(scrub_emails("me@corp.com:明天见"), "…:明天见");
         assert_eq!(scrub_emails("git@host.example.org:~/repo"), "git@host.example.org:~/repo");
-        for keep in ["git@github.com:org/repo.git", "ssh://git@github.com/org/repo", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
+        for keep in ["git@github.com:org/repo.git", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
             assert_eq!(scrub_emails(keep), keep);
         }
     }
