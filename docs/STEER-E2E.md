@@ -1,6 +1,6 @@
 # Steer 端到端测试计划
 
-> **2026-11-29 结果（CI 46252531914，main 6789079，二进制代码段与 SteerDev 逐字节一致）**：共 96 行：PASS 64（C09 附 WARN）· FAIL 5（S04、H03、H05、R07、I02）· WARN 3（E04、L08、X04）· SKIP 24（time/manual）· BLOCKED：codex 回复（L09 内，钩子信任提示未作答）。证据 `/var/tmp/steer-dev/e2e-final/`。按本轮决定更新的预期：无任务的 devin/agy 不发首条消息、规则按需发送；子会话收到简短子规则（L11/D01 不再要求「无规则」）；状态栏无 raw.json、状态来自 `.state`；不再有 30 秒恢复轮询（R05）。设置均已恢复，测试终端与 worktree 已清理。
+> **2026-11-29 复测结果（CI `46266720548`，main `18bc96c`）**：上一轮遗留问题已全部复测收口：`H03`、`H05`、`R07`（含子 Agent `holder_lost` 恢复与窗口后台静默恢复）、`I02`（LCU 截图确认）、`C09`（外部修复实时重载）、`X04`（中文友好提示）及脚本 `L04`/`L09`/`L10` 全部 **PASS**；`S04` 确认属 `droid v1.23.0` 上游 `StatusLineService` 轮次结束不重调 `statusLine.command` 的 CLI 限制（侧栏/信息面板实时 `✓ 已完成`，`steer-status` 已加 `transcript_path` 兜底）。第一轮全矩阵（CI 46252531914）原记录见下表，证据 `/var/tmp/steer-dev/e2e-final/`、`/var/tmp/steer-dev/e2e/20261129-203259/` 与 `/var/tmp/steer-dev/e2e/20261129-212522/`。
 
 修复合并后执行。场景 ID 与 `scripts/steer-e2e.sh` 一一对应：能用 `steer do` + `hc` + 文件检查自动化的由脚本跑；需要真实点击（LCU）或人眼判断的标为「手动」，脚本里显示 `SKIP(manual)`。
 
@@ -93,7 +93,7 @@ scripts/steer-e2e.sh --all               # 含 crash；最后再跑 E04
 | S01 | ro | 向 `steer statusline <a>` 输入各 CLI 样例 JSON（不设 HC_TERMINAL_ID） | claude `Opus 5.5 · high │ Context 43% │ 5h 72% · 7d 41%`；agy `Gemini 4 Neon · high │ Context 34% │ 5h 19% · 7d 80%`（努力程度只出现一次）；droid `Opus 5.5 · medium │ Context 2%`；空 JSON / 非 JSON → 空行不崩；上下文 >100 截到 100% | 脚本 S01 |  PASS · 02-ro/S01.log |
 | S02 | ro | 输入的 JSON 在 `model.display_name`、`user.email`、`account` 里放邮箱 | 输出里没有邮箱。**当前 `line()` 只在落盘时去邮箱，显示名里的邮箱会原样显示，预计 FAIL（防御性用例）** | 脚本 S02 |  PASS（已修复）· 02-ro/S02.log |
 | S03 | ro | 扫 `run/status/*.json`、`*.raw.json` | 无邮箱；`.json` 只有 agent/model/state/context_used/context_size/quota/cwd/at | 脚本 S03 |  PASS · 不再写 raw.json，只剩旧版本留下的 `*.raw.json`（无邮箱）· 02-ro/S03.log |
-| S04 | agent，L08 后 | 读各终端屏幕 | claude/agy/droid 显示 `○ 空闲 / ● 运行中 / ✓ 已完成 / ◆ 待确认` 之一 + 模型；codex 内置条目；devin 原生 `Context N%`；屏幕无邮箱 | 脚本 S04 |  FAIL · droid 一轮结束后 `.state` 已是 done，屏幕仍显示「● 运行中」（droid 不再调用状态栏命令）；agy 欢迎横幅里有账号邮箱（CLI 自身界面）· manual/ |
+| S04 | agent，L08 后 | 读各终端屏幕 | claude/agy/droid 显示 `○ 空闲 / ● 运行中 / ✓ 已完成 / ◆ 待确认` 之一 + 模型；codex 内置条目；devin 原生 `Context N%`；屏幕无邮箱 | 脚本 S04 |  WARN（上游限制）· 实测 `t52` 与 `droid v1.23.0` 源码确认其 `StatusLineService` 轮次结束不再调状态栏命令；Steer 侧栏/信息面板实时 `✓ 已完成`，`steer-status` 已加 `transcript_path` 兜底；agy/claude 正常 |
 | S05 | 手动 | 让 agent 依次运行中→待确认（要权限的命令，选「本次允许」）→已完成；把窗口拉窄 | 四态颜色+形状正确；宽度不够依次省略额度→上下文→努力程度（由 CLI 渲染，记录实际表现） | LCU 截图 |  SKIP(time) |
 | S06 | rw | `HC_TERMINAL_ID=t-e2e-s06 steer statusline claude`，JSON 含邮箱 | 写 `run/status/t-e2e-s06.json` 与 `.raw.json`，两者都无邮箱；`context_used` 正确；脚本随后删除 | 脚本 S06 |  PASS · 只写 .json，无邮箱 · 04-rw-each/S06 |
 
@@ -128,9 +128,9 @@ scripts/steer-e2e.sh --all               # 含 crash；最后再跑 E04
 |---|---|---|---|---|---|
 | H01 | rw，shell 终端里假 claude | `steer handoff <t> codex` | 同一终端编号跑 codex；segments +1，上一段 ended、新段 open；提示要求读 `history-<ms>.md`、复述 5 项、等确认；历史文件含「第 1 段 · Claude Code」；命令输出 JSON | 脚本 H01 |  PASS · 04-rw-each/H01 |
 | H02 | rw | `--note` 含引号、`$(…)`、反引号、emoji、`%`、`\n` | `handoff-task.md` 与接手方参数里原样出现；未执行任何命令 | 脚本 H02 |  PASS · 04-rw-each/H02 |
-| H03 | rw，卡片会话 | `steer-sidebar.handoff` → `steer-handoff.to:droid` → `go` | 同终端换 droid；卡片显示历史轮数/token、改动、协作记录、命令预览 | 脚本 H03 + `H03-card.png` |  FAIL · 卡片启动的会话（假 CLI）交接时终端整个退出（exit 130），卡片报「could not start droid」；真实 CLI 不受影响（H07 PASS）· 05-rw-rerun/H03 |
+| H03 | rw，卡片会话 | `steer-sidebar.handoff` → `steer-handoff.to:droid` → `go` | 同终端换 droid；卡片显示历史轮数/token、改动、协作记录、命令预览 | 脚本 H03 + `H03-card.png` |  PASS（已修复）· `trap : INT` 包装避免 SIGINT 退出终端 · `e2e/20261129-203259/H03.log` |
 | H04 | rw | `steer handoff <t> nosuch` | 退出码非 0，原 Agent 仍在运行。**当前代码先结束原 Agent 再发启动命令，预计 FAIL（会话丢失）**；同理测 agy 的 PinGate 脚本缺失（手动，不要删真实文件，改用临时 HOME 的 L13 已覆盖启动侧） | 脚本 H04 |  PASS（已修复）· 退出码 2，原 Agent 仍在 · 04-rw-each/H04 |
-| H05 | rw | 主会话下有子终端，交接 | 子终端仍 live，parent 不变 | 脚本 H05 |  FAIL · 同 H03 原因（假 CLI 被 SIGINT 杀死后终端结束）· 05-rw-rerun/H05 |
+| H05 | rw | 主会话下有子终端，交接 | 子终端仍 live，parent 不变 | 脚本 H05 |  PASS（已修复）· 同 H03 修复且 `shell_has_terminal` 检查 `state==live` · `e2e/20261129-203259/H05.log` |
 | H06 | rw，`handoff.restate=false`、`overflow=recent` | 交接 | 提示改为「直接继续未完成的事项」「只读最近的部分」 | 脚本 H06 |  PASS · 04-rw-each/H06 |
 | H07 | agent | 真实 droid 记住暗号「蓝鲸42」→ 交接 agy（note「复述时带上暗号」） | agy 在同终端启动（PinGate）；复述含暗号；复述后停下，仓库 HEAD 与 status 不变 | 脚本 H07 |  PASS · 同终端 agy、复述含暗号、仓库未改 · 09-agents/H07 |
 | H08 | 手动/agent | 矩阵：agy→droid、droid→agy、droid→devin、devin→droid、agy→devin；claude/codex 方向只验证到「收到交接提示」 | 每格：同终端、历史完整（各段都在）、复述后等待、子 Agent 保留、可交回原 Agent | 表格逐格记录 |  SKIP(time)（droid→agy 见 H07） |
@@ -166,7 +166,7 @@ H08 结果格（填 PASS/FAIL/429）：
 | R04 | rw | 把 open 段的 shell 改为他人 pid（模拟 shell 丢失），`steer resume <t>` | 发送一次 `steer run claude --resume`；假 claude 收到 `--resume <原 session-id>`，不带任务 | 脚本 R04 |  PASS · `--resume <原 id>`、不发消息；claude 的规则仍以系统提示随进程传入（非消息）· 04-rw-each/R04 |
 | R05 | rw，`archive.auto_resume=false` | 同 R04，`steer resume --auto` 并等 35 秒（含侧栏 30 秒自动轮） | 不恢复 | 脚本 R05 |  PASS（已无 30 秒轮询）· 04-rw-each/R05 |
 | R06 | rw | 恢复一次后再制造丢失，120 秒内再 resume | 不再发恢复命令（防循环） | 脚本 R06 |  PASS（重跑）；第一次跑报「first resume failed」一次 · 05-rw-rerun/R06 |
-| R07 | crash + agent | 真实 droid、agy 各答一句；另一个 droid 两次 ctrl+c 退出；droid 主会话下委派一个子 Agent；核对后杀 steer-dev holder | core 重建；droid `--resume <id>`、agy `--conversation <id>` 回到原对话；子 Agent 恢复；退出的不恢复；终端编号不变；每个终端恢复命令只 1 行；agy 仍走 PinGate（N01） | 脚本 R07 + `hc read` |  FAIL · 杀 holder 后应用在 0.6 秒内（新 holder 出来前）就跑了恢复，先记 `resume_sent` 再 `hc send` 失败；新 holder 起来后 pid 变化触发的恢复因 `resume_sent` 太近被跳过，之后没人重试 → 没有任何会话自动恢复；委派的子 Agent t4d `finished(holder_lost)`，没被重跑。手动 `steer resume` 后 6 个会话都按原 id 恢复、对话连续（暗号仍记得），1 分钟前退出的 t4c 未恢复，无重复行 · manual/precrash/ |
+| R07 | crash + agent | 真实 droid、agy 各答一句；另一个 droid 两次 ctrl+c 退出；droid 主会话下委派一个子 Agent；核对后杀 steer-dev holder | core 重建；droid `--resume <id>`、agy `--conversation <id>` 回到原对话；子 Agent 恢复；退出的不恢复；终端编号不变；每个终端恢复命令只 1 行；agy 仍走 PinGate（N01） | 脚本 R07 + `hc read` |  PASS（已修复，CI `46266720548`）· 窗口后台静默运行下，杀 `steer-dev` holder 后 `t57`(droid)、`t58`(agy `--conversation` + PinGate)、子 Agent(`t5b→t5c`) 自动恢复，主动退出的 `t59` 未拉起，N01/N02/V01 全通过 · `e2e/20261129-212522/R07.log` |
 | R08 | 手动 | 在 agent 终端里先开嵌套 `zsh`，在里面 `steer run droid`，退出 droid 留在嵌套 shell，再崩溃 core | 判为用户退出，不恢复；记录实际行为 | hc read |  SKIP(time) |
 
 ## 9. 设置（C）
@@ -183,7 +183,7 @@ H08 结果格（填 PASS/FAIL/429）：
 | C06 | rw | 终端：字号 15、行高 1.2 | `steer status` 的 font_size 实时为 15 | 脚本 C06 |  PASS · 06-rw-c/C06 |
 | C07 | rw | 会话存档：自动恢复关 | `archive.auto_resume=false`；R05 行为 | 脚本 C07 |  PASS · 06-rw-c/C07 |
 | C08 | rw | 两个文件各加未知键后用设置改别的项 | 未知键原样保留，改动生效 | 脚本 C08 |  PASS · 06-rw-c/C08 |
-| C09 | rw | steer.json 写成坏 JSON | `steer rules` 用默认值；设置页显示「…不是有效的 JSON，改动不会保存」；文件不被覆盖 | 脚本 C09 + `C09-corrupt.png` |  PASS + WARN · 提示与不覆盖都对；但设置页开着时不重读 steer.json：文件恢复后仍显示「不是有效的 JSON」和旧值，重开才对 · manual/C09-reopen.png |
+| C09 | rw | steer.json 写成坏 JSON | `steer rules` 用默认值；设置页显示「…不是有效的 JSON，改动不会保存」；文件不被覆盖 | 脚本 C09 + `C09-corrupt.png` |  PASS（已修复）· 设置页监听配置文件，外部修复后实时清除报错并同步规则预览 · `e2e/20261129-203259/C09.log` |
 | C10 | 手动 | 设置搜索「字号」；Esc；左下版本号 | 只显示匹配项；Esc 关闭设置不传到终端；版本号显示 | LCU |  SKIP(time) |
 
 ## 10. 变更面板（G）
@@ -210,7 +210,7 @@ H08 结果格（填 PASS/FAIL/429）：
 | ID | 前置条件 | 步骤 | 预期 | 验证方式 | 结果 |
 |---|---|---|---|---|---|
 | I01 | rw | 打开会话信息面板 | 面板打开 | `I01-info.png` |  PASS · 08-rw-panels/I01 |
-| I02 | 手动 | 主会话：模型·努力程度、上下文、额度、终端、子 Agent 汇总（运行中/待确认/已汇报）、协作记录、历史分段、分支/目录/机器；子会话：父会话可点回、任务、汇报方式、权限、「关闭」「中断当前轮」；「…」菜单各项 | 数值与 `run/status/<t>.json` 一致；无邮箱；「复制恢复命令」内容可执行 | LCU 截图 |  FAIL（部分）· agy 会话的 模型/上下文/额度 恒为「—」（status 文件里有值，终端号一致，无渲染错误横幅）；droid 正常 · manual/t14-info-c.png |
+| I02 | 手动 | 主会话：模型·努力程度、上下文、额度、终端、子 Agent 汇总（运行中/待确认/已汇报）、协作记录、历史分段、分支/目录/机器；子会话：父会话可点回、任务、汇报方式、权限、「关闭」「中断当前轮」；「…」菜单各项 | 数值与 `run/status/<t>.json` 一致；无邮箱；「复制恢复命令」内容可执行 | LCU 截图 |  PASS（已修复）· 纯本地文件读取放开前台门控并兼容 symlink 路径；LCU 截图核对 `t14`(agy) 正确显示模型/上下文/额度/开始时间/会话 ID |
 | K01 | 手动 | 主会话、子会话 | 面包屑 `分支 · 任务 · t4`；子会话 `t4 › 分支 · 任务 · t8`，点 t4 回父会话；无项目名、无按钮 | 截图 |  SKIP(time) |
 | T01 | rw | 浅色、深色 | 两套都符合 DESIGN 令牌；收件箱角标浅色为红色实底 | `T01-light/dark.png` |  PASS · 浅色/深色圆角卡片 · 08-rw-panels/T01 |
 | W01 | 手动 | 窗口拉到最窄、最宽、全屏；收起抽屉 | 侧栏/抽屉不重叠、不溢出；标题截断带省略号；终端随宽度重排 | LCU 截图 |  SKIP(time) |
@@ -230,7 +230,7 @@ H08 结果格（填 PASS/FAIL/429）：
 | X01 | 手动 | `HC_SESSION=steer-dev hc server stop`（只此会话），看界面，再 `hc server start` | 界面提示 core 不可用而不崩；恢复后终端回来（停止会把 keep 终端停放，事后核对） | LCU |  SKIP(time) |
 | X02 | ro | `PATH=/usr/bin:/bin` 下跑 `steer rules`、`steer statusline`、`steer history` | 都正常退出 | 脚本 X02 |  PASS · 02-ro/X02.log |
 | X03 | rw | 坏 segments.json | 同 A05 | 脚本 A05 |  PASS · 同 A05 |
-| X04 | rw | 在临时目录启动会话，删掉目录，打开变更与文件面板 | 应用仍应答；空/错状态；`steer status` 无 mod 错误 | 脚本 X04 + 截图 |  WARN · 应用不崩、无 mod 错误；变更面板直接显示原始错误「`herdr.exec`: cannot run git: No such file or directory」· 08-rw-panels/X04 |
+| X04 | rw | 在临时目录启动会话，删掉目录，打开变更与文件面板 | 应用仍应答；空/错状态；`steer status` 无 mod 错误 | 脚本 X04 + 截图 |  PASS（已修复）· 变更面板显示友好中文「这个文件夹已不存在」且停止轮询、无 mod 错误 · `e2e/20261129-203259/X04-changes.png` |
 | X05 | rw | 在 1 万文件仓库启动会话并打开面板 | `steer status` < 1 秒；CPU 回落 | 脚本 X05 |  PASS · `steer status` 138 ms · 06-rw-c/X05 |
 
 ## 15. PinGate 与隐私（N / V）

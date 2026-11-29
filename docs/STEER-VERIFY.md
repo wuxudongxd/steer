@@ -6,8 +6,8 @@
 
 | 范围 | 结果 |
 |---|---|
-| herdr-app（含 Steer 的 steer / archive / 渲染测试） | 589 通过，0 失败，2 忽略 |
-| herdr-app 集成测试（commands / notices / skill / colrv1 / shot_pixels） | 全部通过 |
+| herdr-app + steer-status（Linux CI `46266720548`） | 649 通过，0 失败，2 忽略（另集成测试 commands / notices / skill / colrv1 全通过） |
+| herdr-app + steer-status（macOS release CI `46266720548`） | 645 通过，0 失败，2 忽略（5 个依赖 `debug_bounds` 的测试仅跑 Linux） |
 | herdr-shell（上游，未改动） | 734 通过，2 失败 |
 | `bun scripts/steer-tokens.ts --check` | 通过（主题与 tokens.js 与 DESIGN.md 一致） |
 | `steer check <mod>`（10 个 steer-* mod） | 全部通过 |
@@ -77,29 +77,28 @@ herdr-shell 的 2 个失败与 Steer 无关：
 - 本机 oh-my-zsh 的「Would you like to update? [Y/n]」曾挡住新终端里的第一条命令。11-29 经使用者同意，在 `~/.zshrc` 里加了 `zstyle ':omz:update' mode disabled`（备份 `~/.zshrc.bak-20261129-omz`），需要时手动 `omz update`。
 - droid 每 60 秒无条件轮询两次：页脚 PR 状态 `gh pr view --json url,number,baseRefName`（gh 再跑 `git remote -v`、`git config --get-regexp`），以及自动化调度器探测暗唤醒的 `pmset -g systemstate`；droid 没有对应设置、参数或环境变量。Steer 启动的 droid 会话（新建、恢复、子 Agent 都走 `steer run`）只给该 droid 进程设置 `PATH=$STEER_HOME/run/droid-bin:$PATH`，目录里两个 0700 的 sh 脚本 `gh`、`pmset` 只按参数完全一致地应答这两条调用（gh 回「no pull requests found」退出 1，pmset 回 Power State 4），其余调用把自己的目录从 PATH 去掉（纯 sh 参数展开，不起额外进程）后原样交给真正的 gh / pmset；没装 gh 时照常报 `gh: command not found`、退出 127。其他 Agent、全局配置都不动。代价：droid 页脚不再显示 PR；droid 里的 Agent 自己执行的命令也继承这个 PATH，若恰好跑完全相同的 `gh pr view --json url,number,baseRefName` 也会得到「无 PR」。开关是 steer.json 的 `agents.droid.quiet_polls`（默认 true，写 false 则不放脚本）；设置页暂无对应行，需要时手改 steer.json。
 
-## 5a. 端到端测试遗留问题（2026-11-29，待修）
+## 5a. 端到端测试遗留问题与复测修复（2026-11-29）
 
-最终合并构建（CI 46252531914）的全矩阵结果在 `docs/STEER-E2E.md`：64 通过、5 失败、3 警告、24 跳过。使用者决定先记录、之后处理。证据在 `/var/tmp/steer-dev/e2e-final/`。
+第一轮全矩阵（CI 46252531914）记录了 5 项失败与 3 项警告（证据 `/var/tmp/steer-dev/e2e-final/`）。后续提交 `9d96b9c`、`64e20f0`、`18bc96c`（CI `46266720548`，Linux 649 / macOS 645 全部通过）已逐项修复并复测：
 
-1. **core 崩溃后不自动恢复（严重，R07）**
-   - 现象：core 被杀约 0.6 秒、新 holder 还没起来时，SteerDev 就跑了 `steer resume --auto`。`decide()` 先写 `resume_sent`/`resume_tries` 再 `hc send`（`src/archive.rs` 约 985-993）。send 失败，标记却留下了。新 holder 起来后，由 pid 变化触发的那次恢复命中 `recent("resume_sent")`，被跳过（约 967 行）。现在没有轮询，之后再也不会重试。
-   - 子 Agent：委派出去的子 Agent 状态变成 `finished (holder_lost)`，没有被 core 重跑。
-   - 手动再跑一次 `steer resume` 结果正确：6 个会话按原 id 回到原对话，退出过的 Agent 没有被拉起，没有重复行，Revive 也没有再恢复一次。
-   - 建议：send 失败时撤回标记；或者等新 core 能响应后再恢复。子 Agent 不被重跑的原因（`keep:false` 终端在 holder 丢失后的行为）要单独查。
-2. **droid 状态栏停在「● 运行中」（S04）**：一轮结束后 droid 不再调用状态栏命令，app 写好的 done 状态显示不出来。agy 正常。
-3. **交接卡片：被信号杀死的程序会让终端整个退出（H03、H05）**
-   - 包装命令 `zsh -lic '"$@"; exec "$0" -li'` 遇到程序被 SIGINT 杀死时，会跳过 `exec`。
-   - `shell_has_terminal` 不检查 `state=="finished"`（`src/archive.rs` 约 836-841），于是交接仍往已经结束的终端发送。
-   - 真实的 droid → agy 交接（H07）通过；这个问题只在用 sleep 冒充 CLI 时出现。
-4. **agy 会话的信息面板：模型、上下文、额度一直显示「—」（I02）**：status 文件里有值，droid 会话正常，根因未查明。
-5. **警告**
-   - C09：设置页开着时，steer.json 修好也不会重读。
-   - X04：会话目录被删后，变更面板直接显示英文原始报错 `herdr.exec: cannot run git…`。
-   - E04：`~/.claude/settings.json`、`~/.claude.json` 被 Claude Code 自己改写过，与 Steer 有关的行数不变。
-6. **测试脚本本身的问题**
-   - `scripts/steer-e2e.sh` 的 `close_overlays` 用 mod 名当 id，关不掉浮层，还会覆盖循环变量 `$i`。
-   - L04、L09、L10 是误判。
-   - 多张启动卡片叠在一起时，会同时收到同一个「开始」命令，这一点可能是产品问题。
+1. **core 崩溃后自动恢复与子 Agent `holder_lost` 恢复（R07）— 已修复并通过实测**
+   - 修复：`src/archive.rs` 在 holder 未就绪（`state != "live"` 或 `pid == null`）时延迟重试不标 `resume_sent`，`hc send` 失败时原子回滚 `resume_sent`/`resume_tries` 并返回 `retry: true`；`end_finished` 对 `reason == "holder_lost"` 且 `in_shell == false` 的子 Agent 查原 `native` 会话 ID 并通过 `hc run --bg ... steer run <agent> --child --resume-id <id>` 重建；`src/window.rs` 在事件后台循环中直接进程内触发自动恢复（不依赖侧栏 `render()`，窗口隐藏或被遮挡时也能恢复，遇瞬态失败按 1s/2s/4s/8s 最多重试 4 次，无空闲轮询）；`steer-sidebar` 非 0 退出也触发重试。
+   - 复测（`/var/tmp/steer-dev/e2e/20261129-212522`）：窗口全程在后台静默运行，杀 `steer-dev` holder 后 `t57`（droid）、`t58`（agy，`--conversation` + PinGate）、委派子 Agent（`t5b → t5c`）全部自动恢复，用户主动退出的 `t59` 未被拉起，N01/N02/V01 全绿。
+2. **droid 状态栏停在「● 运行中」（S04）— 已定位为上游 CLI 限制，并加兜底**
+   - 根因：在 `t52` 上核对时间戳与 `droid v1.23.0` 自身的 `StatusLineService.buildSnapshotKey` 确认，droid 仅在 `{config, sessionId, model, reasoningEffort, cwd, lastTokenUsage, prState}` 变化时才调用 `statusLine.command`；`lastTokenUsage` 在轮次结束前约 240–300 ms 更新，轮次结束后不再变化（也不监听 `--settings`、`SIGWINCH` 不触发重跑）。
+   - 处理：Steer 侧栏与会话信息面板已实时读 `herdr-core` 状态显示 `✓ 已完成`；`crates/steer-status` 增加 `droid_transcript_outcome()` 读 `transcript_path` 末尾 ≤4 KB，后续任一次刷新或恢复时自动翻为 `✓ 已完成`。
+3. **交接卡片：被信号杀死的程序会让终端整个退出（H03、H05）— 已修复并通过 E2E**
+   - `src/window.rs` 的 POSIX 包装命令改为 `trap : INT; "$@"; exec "$0" -li`，被 SIGINT 中断后仍正常 `exec` 回交互 shell；`src/archive.rs` 的 `shell_has_terminal` 增加 `state == "live"` 检查。`H03`、`H05` 复测通过（`/var/tmp/steer-dev/e2e/20261129-203259`）。
+4. **agy 会话的信息面板显示「—」（I02）— 已修复并通过 LCU 截图验证**
+   - 根因：`steer-info/main.js` 将纯本地文件读取（`status`/`segs`/`rules`）也卡在 `windowActive()` 门控下，窗口未聚焦时切会话不读取，且 `watchFiles` 路径相等比较未兼容 `/var/tmp` ↔ `/private/var/tmp`。
+   - 修复：纯本地文件读取放开为仅需 `panelShown("info")`（0 子进程），`git rev-list` 仍受 `windowActive() && panelShown("info")` 门控；LCU 截图确认 `t14` 立即显示 `Gemini 4 Neon · high` / `2% · 21K / 1049K` / `5h 96% · 7d 78%`。
+5. **警告项（C09 / X04 / E04）**
+   - **C09（已修复）**：`steer-settings/main.js` 监听 `steer.json`/`settings.json`，外部修好 JSON 后实时重载并清除警告横幅、同步规则预览（截图验证通过）。
+   - **X04（已修复）**：`steer-changes` 捕获目录 ENOENT 后显示中文「这个文件夹已不存在」并停止轮询（截图验证通过）。
+   - **E04（预期内）**：`~/.claude/settings.json`、`~/.claude.json` 为 Claude Code 自身改写，Steer 标记行数不变。
+6. **浮层去重与测试脚本 — 已修复**
+   - `src/window.rs` 对 `OverlayKind::Dialog` 启用按 `key` 去重并让 `overlay.close` 支持 `id`/`key`/mod 名；启动/交接/委派卡片均加稳定 `key`，不再叠出多张卡片。
+   - `scripts/steer-e2e.sh` 修复 `close_overlays`（局部变量与去重）、L04/L09/L10 误判，以及 R07 中 `tq` 退出后等待 `watch_exit` 2 秒确认窗与子 Agent 重建后新地址校验。
 
 ## 6. GitHub Actions
 
