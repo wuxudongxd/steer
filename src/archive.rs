@@ -36,6 +36,8 @@ const READ_MS: u64 = 10_000;
 const RESUME_GAP_MS: u64 = 120_000;
 /// Resume lines typed without the agent coming back before giving up.
 const RESUME_TRIES: u64 = 2;
+/// How long one `steer resume` may take (the mod gives it 60 s).
+const RESUME_BUDGET_MS: u64 = 45_000;
 
 /// The agents a handoff may start.
 const AGENTS: &[&str] = &["claude", "codex", "agy", "droid", "devin"];
@@ -133,29 +135,59 @@ impl Ctx<'_> {
 // ---------------------------------------------------------------------------
 // Processes
 
-/// When a process started, to tell it from a later one with the same pid.
 #[cfg(target_os = "macos")]
-fn proc_start(pid: u32) -> Option<u64> {
+fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: the buffer is a zeroed proc_bsdinfo of the size given.
     let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), size) };
-    (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    (n == size).then_some(info)
 }
 
-/// Field 22 of `/proc/<pid>/stat`: the start time in clock ticks since boot.
+/// When a process started, to tell it from a later one with the same pid.
+#[cfg(target_os = "macos")]
+fn proc_start(pid: u32) -> Option<u64> {
+    bsdinfo(pid).map(|i| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_ppid(pid: u32) -> Option<u32> {
+    bsdinfo(pid).map(|i| i.pbi_ppid)
+}
+
+/// Field 22 of `/proc/<pid>/stat` (clock ticks since boot), told apart
+/// between boots by the boot id.
 #[cfg(target_os = "linux")]
 fn proc_start(pid: u32) -> Option<u64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    s.get(s.rfind(')')? + 1..)?.split_whitespace().nth(19)?.parse().ok()
+    let ticks: u64 = s.get(s.rfind(')')? + 1..)?.split_whitespace().nth(19)?.parse().ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    Some(fnv(boot.trim()).wrapping_mul(1_000_003) ^ ticks)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    s.get(s.rfind(')')? + 1..)?.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn proc_start(pid: u32) -> Option<u64> {
     let o = Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).output().ok()?;
     let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    // FNV-1a of the start time `ps` prints: equal only for the same process.
-    (!s.is_empty()).then(|| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+    (!s.is_empty()).then(|| fnv(&s))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let o = Command::new("ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+/// FNV-1a: equal text, equal number.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// A process's name (`zsh`), to tell a shell from a program that started Steer.
@@ -184,19 +216,40 @@ fn is_shell_name(name: &str) -> bool {
     SHELLS.contains(&base)
 }
 
+/// The shell `steer run` runs under: its parent, or the nearest shell above
+/// it (`make`, `npm run`, `uv run` in between), never above the terminal's
+/// own program (`root`). None: no shell, `steer run` or what started it is
+/// the terminal's program (a child agent `hc run` started).
+fn shell_above(parent: u32, root: Option<u32>) -> Option<u32> {
+    let mut p = parent;
+    for _ in 0..8 {
+        if p <= 1 || Some(std::process::id()) == root {
+            return None;
+        }
+        if proc_name(p).is_some_and(|n| is_shell_name(&n)) {
+            return Some(p);
+        }
+        if Some(p) == root {
+            return None;
+        }
+        p = proc_ppid(p)?;
+    }
+    None
+}
+
 /// Whether a process still runs as the same one: Some(false) when no
-/// process has its pid, Some(same start time) when both start times are
-/// known, None otherwise (it runs, but may be a later process with its pid).
+/// process of ours has its pid (a recorded shell or agent is always ours,
+/// so one we may not signal is another's), Some(same start time) when both
+/// start times are known, None otherwise (it runs, but may be a later
+/// process with its pid).
 fn process_alive(pid: u32, start: Option<u64>) -> Option<bool> {
     #[cfg(unix)]
     {
         if pid == 0 || pid > i32::MAX as u32 {
             return Some(false);
         }
-        // SAFETY: signal 0 only checks that the process exists.
-        let exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        if !exists {
+        // SAFETY: signal 0 only checks that the process exists and is ours.
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
             return Some(false);
         }
         Some(start? == proc_start(pid)?)
@@ -346,37 +399,45 @@ fn with_segments<R>(app: &Path, terminal: &str, now: u64, f: impl FnOnce(&mut Ve
 /// terminal's own creation time (a later terminal may get its address).
 #[derive(Debug, Clone, Default)]
 pub struct Origin {
+    /// The shell that runs `steer run` (it outlives the agent), else its parent.
     pub shell: Option<u32>,
     pub shell_start: Option<u64>,
     pub terminal_created: Option<u64>,
-    /// Whether that parent is a shell. Not one (a child agent `hc run` started
-    /// directly): nothing is ever typed into its terminal.
+    /// Whether there is such a shell. None of its own (a child agent `hc run`
+    /// started directly): nothing is ever typed into its terminal.
     pub in_shell: Option<bool>,
     /// This process, which becomes the agent (exec keeps the pid), and its start time.
     pub agent_pid: Option<u32>,
     pub agent_start: Option<u64>,
+    /// Whether core replaces the terminal's lost program with a shell
+    /// (`keep`) rather than running its command again.
+    pub keep: Option<bool>,
 }
 
 /// This process's origin in `terminal`.
 pub fn origin(terminal: &str) -> Origin {
     #[cfg(unix)]
     // SAFETY: getppid has no preconditions.
-    let shell = Some(unsafe { libc::getppid() } as u32);
+    let parent = Some(unsafe { libc::getppid() } as u32);
     #[cfg(not(unix))]
-    let shell = None;
-    let core = HcCore::new();
-    let terminal_created = core
+    let parent = None;
+    let d = HcCore::new()
         .run(&["get", terminal, "--json"], HC_MS)
         .filter(|(ok, _)| *ok)
         .and_then(|(_, o)| serde_json::from_slice::<Value>(&o).ok())
-        .and_then(|d| d.get("created_ms").and_then(Value::as_u64));
+        .unwrap_or(Value::Null);
+    let root = d.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+    let shell = parent.and_then(|p| shell_above(p, root));
+    let shell_or_parent = shell.or(parent);
+    let me = std::process::id();
     Origin {
-        shell,
-        shell_start: shell.and_then(proc_start),
-        terminal_created,
-        in_shell: shell.and_then(proc_name).map(|n| is_shell_name(&n)),
-        agent_pid: Some(std::process::id()),
-        agent_start: proc_start(std::process::id()),
+        shell: shell_or_parent,
+        shell_start: shell_or_parent.and_then(proc_start),
+        terminal_created: d.get("created_ms").and_then(Value::as_u64),
+        in_shell: parent.map(|_| shell.is_some()),
+        agent_pid: Some(me),
+        agent_start: proc_start(me),
+        keep: d.get("keep").and_then(Value::as_bool),
     }
 }
 
@@ -402,7 +463,8 @@ pub fn rerun_after_loss(terminal: &str, agent: &str, origin: &Origin) -> bool {
 }
 
 fn rerun_after_loss_in(app: &Path, terminal: &str, agent: &str, origin: &Origin, alive: &dyn Fn(u32, Option<u64>) -> Option<bool>) -> bool {
-    if origin.in_shell != Some(false) {
+    // In a shell, or in a terminal core gives a shell after a loss: never.
+    if origin.in_shell != Some(false) || origin.keep == Some(true) {
         return false;
     }
     let segs = read_segments(app, terminal);
@@ -430,12 +492,13 @@ pub fn label_revive_off(terminal: &str) {
     let _ = HcCore::new().run(&["label", terminal, "revive.auto=off"], HC_MS);
 }
 
-/// `steer run` starting an agent in a terminal: a new segment, the last one ended.
-pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin) {
-    start_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, native, origin, now_ms());
+/// `steer run` starting an agent in a terminal: a new segment, the last one
+/// ended. Returns when the new one started (its key with the agent's pid).
+pub fn start_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin) -> u64 {
+    start_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, native, origin, now_ms())
 }
 
-fn start_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin, now: u64) {
+fn start_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin, now: u64) -> u64 {
     with_segments(app, terminal, now, |segs| {
         if let Some(last) = segs.last_mut()
             && is_open(last)
@@ -445,17 +508,21 @@ fn start_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, native: 
         let mut seg = json!({ "agent": agent, "cwd": cwd, "started": now, "ended": null, "native": native });
         apply_origin(&mut seg, origin);
         segs.push(seg);
-        (true, ())
-    });
+        (true, now)
+    })
 }
 
 /// The conversation `steer run <agent> --resume` goes on with: the last
-/// segment's, only when it was this same agent.
+/// segment's, only when it was this same agent; found in the CLI's records
+/// once, then kept. None: not known (a person resuming may still take the
+/// folder's latest; nothing automatic does).
 pub fn resume_native(terminal: &str, agent: &str) -> Option<String> {
     resume_native_in(&crate::mods::app_dir(), &home(), terminal, agent, now_ms())
 }
 
 fn resume_native_in(app: &Path, home: &Path, terminal: &str, agent: &str, now: u64) -> Option<String> {
+    // One guess at a time across terminals: two can't take the same conversation.
+    let _claim = lock(&app.join("sessions/.claim.lock"), true);
     let segs = read_segments(app, terminal);
     let last = segs.last().filter(|s| s.get("agent").and_then(Value::as_str) == Some(agent))?;
     let (id, _) = find_native(home, last, now, &claimed_natives(app))?;
@@ -464,32 +531,53 @@ fn resume_native_in(app: &Path, home: &Path, terminal: &str, agent: &str, now: u
 }
 
 /// `steer run <agent> --resume` started: the open segment goes on in a new
-/// shell, or, when the last one was another agent, a new segment begins.
-pub fn resumed_segment(terminal: &str, agent: &str, cwd: &str, origin: &Origin) {
-    resumed_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, origin, now_ms());
+/// shell (given up on or not), or, when the last one was another agent, a
+/// new segment begins. Returns when that segment started.
+pub fn resumed_segment(terminal: &str, agent: &str, cwd: &str, origin: &Origin) -> u64 {
+    resumed_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, origin, now_ms())
 }
 
-fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin: &Origin, now: u64) {
+fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin: &Origin, now: u64) -> u64 {
     let same = with_segments(app, terminal, now, |segs| match segs.last_mut() {
         Some(last) if last.get("agent").and_then(Value::as_str) == Some(agent) => {
             apply_origin(last, origin);
             last["resumed"] = json!(now);
             last["resume_tries"] = json!(0);
             last["ended"] = Value::Null;
-            (true, true)
+            if let Some(m) = last.as_object_mut() {
+                m.remove("unresumable");
+                m.remove("resume_sent");
+            }
+            (true, last.get("started").and_then(Value::as_u64))
         }
-        _ => (false, false),
+        _ => (false, None),
     });
-    if !same {
-        start_segment_in(app, terminal, agent, cwd, None, origin, now);
+    match same {
+        Some(started) => started,
+        None => start_segment_in(app, terminal, agent, cwd, None, origin, now),
     }
 }
 
-/// The agent in a terminal is gone: its open segment ends.
-pub fn end_segment(terminal: &str) {
-    end_segment_in(&crate::mods::app_dir(), terminal, now_ms());
+/// Core re-ran a lost child whose conversation can't be found: its segment
+/// ends, marked, instead of starting it afresh with its task again.
+pub fn end_lost_segment(terminal: &str, agent: &str) {
+    let now = now_ms();
+    with_segments(&crate::mods::app_dir(), terminal, now, |segs| match segs.last_mut() {
+        Some(last) if is_open(last) && last.get("agent").and_then(Value::as_str) == Some(agent) => {
+            last["ended"] = json!(now);
+            last["unresumable"] = json!(true);
+            (true, ())
+        }
+        _ => (false, ()),
+    });
 }
 
+/// `steer run` could not start the agent: the segment it recorded ends.
+pub fn end_segment(terminal: &str, started: u64) {
+    end_segment_if(&crate::mods::app_dir(), terminal, Some(&json!(started)), Some(&json!(std::process::id())), now_ms(), false);
+}
+
+#[cfg(test)]
 fn end_segment_in(app: &Path, terminal: &str, now: u64) {
     with_segments(app, terminal, now, |segs| match segs.last_mut() {
         Some(last) if is_open(last) => {
@@ -501,10 +589,11 @@ fn end_segment_in(app: &Path, terminal: &str, now: u64) {
 }
 
 /// Ends the last segment only if it is still the one that started at
-/// `started` and still open: someone may have started another meanwhile.
-fn end_segment_if(app: &Path, terminal: &str, started: Option<&Value>, now: u64, unresumable: bool) {
+/// `started`, run by `agent_pid`, and still open: someone may have started
+/// or reopened it meanwhile.
+fn end_segment_if(app: &Path, terminal: &str, started: Option<&Value>, agent_pid: Option<&Value>, now: u64, unresumable: bool) {
     with_segments(app, terminal, now, |segs| match segs.last_mut() {
-        Some(last) if is_open(last) && last.get("started") == started => {
+        Some(last) if is_open(last) && last.get("started") == started && last.get("agent_pid") == agent_pid => {
             last["ended"] = json!(now);
             if unresumable {
                 last["unresumable"] = json!(true);
@@ -513,6 +602,132 @@ fn end_segment_if(app: &Path, terminal: &str, started: Option<&Value>, now: u64,
         }
         _ => (false, ()),
     });
+}
+
+/// What the watcher does once the agent's process is gone: its shell still
+/// there means the person quit it (or it ended); the shell gone too (core
+/// crash, logout) means it was lost, and the segment stays open for resume.
+fn after_agent_exit(app: &Path, terminal: &str, started: u64, agent_pid: u32, shell_alive: Option<bool>, now: u64) {
+    if shell_alive == Some(true) {
+        end_segment_if(app, terminal, Some(&json!(started)), Some(&json!(agent_pid)), now, false);
+    }
+}
+
+/// Before `steer run` becomes the agent: a detached process (its own
+/// session, no terminal, no output) that sleeps until the agent's process or
+/// its shell ends, woken by the kernel (kqueue / pidfd), never polling on
+/// macOS or Linux 5.3+. The agent gone and its shell still there two seconds
+/// later: the segment ends at once, not at the next resume.
+#[cfg(unix)]
+pub fn watch_agent(terminal: &str, started: u64, origin: &Origin) {
+    let (Some(agent), Some(shell)) = (origin.agent_pid, origin.shell) else { return };
+    let shell_start = origin.shell_start;
+    let app = crate::mods::app_dir();
+    // SAFETY: fork in a process whose other threads have all finished; the
+    // middle child only forks again and exits, and is reaped right here.
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return;
+        }
+        if pid > 0 {
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+            return;
+        }
+        libc::setsid();
+        if libc::fork() != 0 {
+            libc::_exit(0);
+        }
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if null >= 0 {
+            for fd in 0..3 {
+                libc::dup2(null, fd);
+            }
+            if null > 2 {
+                libc::close(null);
+            }
+        }
+    }
+    if wait_for_exit(agent, shell) == Some(agent) {
+        std::thread::sleep(Duration::from_secs(2));
+        after_agent_exit(&app, terminal, started, agent, process_alive(shell, shell_start), now_ms());
+    }
+    // SAFETY: the watcher ends here, without running the agent's exit path.
+    unsafe { libc::_exit(0) }
+}
+
+#[cfg(not(unix))]
+pub fn watch_agent(_terminal: &str, _started: u64, _origin: &Origin) {}
+
+/// Sleeps until one of two processes ends; which one. kqueue on macOS.
+#[cfg(target_os = "macos")]
+fn wait_for_exit(a: u32, b: u32) -> Option<u32> {
+    // SAFETY: plain kqueue calls on stack-owned structs.
+    unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            return None;
+        }
+        for pid in [a, b] {
+            let ev = libc::kevent { ident: pid as usize, filter: libc::EVFILT_PROC, flags: libc::EV_ADD | libc::EV_ONESHOT, fflags: libc::NOTE_EXIT, data: 0, udata: std::ptr::null_mut() };
+            if libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+                return Some(pid); // already gone
+            }
+        }
+        let mut out: libc::kevent = std::mem::zeroed();
+        loop {
+            let n = libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null());
+            if n > 0 {
+                return Some(out.ident as u32);
+            }
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        }
+    }
+}
+
+/// Sleeps until one of two processes ends; which one. pidfd on Linux 5.3+,
+/// else a check every 5 seconds.
+#[cfg(target_os = "linux")]
+fn wait_for_exit(a: u32, b: u32) -> Option<u32> {
+    // SAFETY: pidfd_open and poll on descriptors this process owns.
+    unsafe {
+        let fa = libc::syscall(libc::SYS_pidfd_open, a as libc::pid_t, 0) as libc::c_int;
+        let fb = libc::syscall(libc::SYS_pidfd_open, b as libc::pid_t, 0) as libc::c_int;
+        if fa >= 0 && fb >= 0 {
+            let mut fds = [libc::pollfd { fd: fa, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: fb, events: libc::POLLIN, revents: 0 }];
+            loop {
+                let n = libc::poll(fds.as_mut_ptr(), 2, -1);
+                if n > 0 {
+                    return Some(if fds[0].revents != 0 { a } else { b });
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return None;
+                }
+            }
+        }
+    }
+    poll_for_exit(a, b)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn wait_for_exit(a: u32, b: u32) -> Option<u32> {
+    poll_for_exit(a, b)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn poll_for_exit(a: u32, b: u32) -> Option<u32> {
+    loop {
+        for pid in [a, b] {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return Some(pid);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 /// The status line saw the CLI's own session id: remember it on the open segment.
@@ -576,6 +791,15 @@ fn at_shell(d: &Value) -> bool {
     }
 }
 
+/// Stricter, for handoff: the foreground is a shell by name, or (none
+/// reported) the terminal's own program is one.
+fn shell_has_terminal(d: &Value) -> bool {
+    match d.pointer("/foreground/name").and_then(Value::as_str) {
+        Some(n) => is_shell_name(n),
+        None => d.pointer("/argv/0").and_then(Value::as_str).is_some_and(is_shell_name),
+    }
+}
+
 const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
 
 /// A word for a POSIX shell line, quoted whatever it holds.
@@ -618,7 +842,12 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
         end_finished(cx, now);
     }
     let mut out = Vec::new();
+    // Within the mod's time for one run: what is left waits for the next.
+    let deadline = Instant::now() + Duration::from_millis(RESUME_BUDGET_MS);
     for addr in live {
+        if Instant::now() + Duration::from_millis(HC_MS + SEND_MS) > deadline {
+            break;
+        }
         if addr.contains('/') || (!only.is_empty() && !only.contains(&addr)) {
             continue;
         }
@@ -651,7 +880,7 @@ fn program_name(d: &Value) -> Option<String> {
 /// agent, or the terminal is another one now), left alone, or typed back.
 fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Value> {
     let started = last.get("started");
-    let end = |unresumable: bool| end_segment_if(&cx.app, addr, started, now, unresumable);
+    let end = |unresumable: bool| end_segment_if(&cx.app, addr, started, last.get("agent_pid"), now, unresumable);
     // Started by core, not a shell (a child agent): core re-runs it or not; nothing is typed.
     match last.get("in_shell").and_then(Value::as_bool) {
         Some(false) => return None,
@@ -704,6 +933,11 @@ fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Val
     if program_name(d).is_some_and(|n| !TYPE_SHELLS.contains(&n.as_str())) {
         return None; // a shell that reads the line differently (nu, elvish…)
     }
+    // Only its own conversation: never the folder's latest, which may be another terminal's.
+    if resume_native_in(&cx.app, &cx.home, addr, agent, now).is_none() {
+        end(true);
+        return None;
+    }
     // Noted before typing it: the next poll must not type it again.
     let marked = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
         Some(l) if is_open(l) && l.get("started") == started => {
@@ -730,7 +964,7 @@ fn end_finished(cx: &Ctx, now: u64) {
         }
         let segs = read_segments(&cx.app, addr);
         if let Some(last) = segs.last().filter(|s| is_open(s)) {
-            end_segment_if(&cx.app, addr, last.get("started"), now, false);
+            end_segment_if(&cx.app, addr, last.get("started"), last.get("agent_pid"), now, false);
         }
     }
 }
@@ -1295,7 +1529,9 @@ fn terminal_text(cx: &Ctx, terminal: &str) -> Option<String> {
 
 /// The history of a terminal, with the conversations it found kept on their segments.
 fn write_history(cx: &Ctx, terminal: &str, segs: &[Value], now: u64) -> History {
-    let h = history_markdown(&cx.home, terminal, segs, terminal_text(cx, terminal).as_deref(), now, &claimed_natives(&cx.app));
+    let text = terminal_text(cx, terminal);
+    let _claim = lock(&cx.app.join("sessions/.claim.lock"), true);
+    let h = history_markdown(&cx.home, terminal, segs, text.as_deref(), now, &claimed_natives(&cx.app));
     for (seg, id) in &h.found {
         remember_native(&cx.app, terminal, seg, id, now);
     }
@@ -1383,8 +1619,14 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
         return 1;
     }
     let segs = read_segments(&cx.app, terminal);
-    // A child agent's terminal has no shell to start the next one in.
-    if segs.last().and_then(|s| s.get("in_shell")).and_then(Value::as_bool) == Some(false) {
+    // A child agent's terminal has no shell to start the next one in (noted
+    // before in_shell existed: the terminal's program isn't a shell).
+    let in_shell = segs.last().and_then(|s| s.get("in_shell")).and_then(Value::as_bool);
+    let no_shell = match in_shell {
+        Some(v) => !v,
+        None => cx.json(&["get", terminal, "--json"]).and_then(|d| d.pointer("/argv/0").and_then(Value::as_str).map(|a| !is_shell_name(a))).unwrap_or(false),
+    };
+    if no_shell {
         eprintln!("steer handoff: {terminal} runs a child agent without a shell; hand off its main session instead");
         return 2;
     }
@@ -1407,7 +1649,7 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
 
     // End the agent in that terminal, back to its shell (Steer runs agents in a
     // shell that stays): stop key, then the CLI's quit keys, until the shell has it.
-    let shell_has_it = || cx.json(&["get", terminal, "--json"]).is_some_and(|d| at_shell(&d));
+    let shell_has_it = || cx.json(&["get", terminal, "--json"]).is_some_and(|d| shell_has_terminal(&d));
     if !shell_has_it() {
         let _ = cx.core.run(&["interrupt", terminal], KEYS_MS);
     }
@@ -1613,7 +1855,7 @@ mod tests {
     }
 
     fn open_seg() -> Value {
-        json!({ "agent": "codex", "cwd": "/", "started": NOW - 600_000, "ended": null, "shell": 42, "shell_start": 7, "in_shell": true })
+        json!({ "agent": "codex", "cwd": "/", "started": NOW - 600_000, "ended": null, "shell": 42, "shell_start": 7, "in_shell": true, "native": "x1" })
     }
 
     fn at_shell_off() -> Value {
@@ -1788,7 +2030,7 @@ mod tests {
                 let pressed = before.iter().position(|c| c == &["keys", "t1", "ctrl+d"]);
                 let gets = pressed.map_or(0, |i| before[i..].iter().filter(|c| c[0] == "get").count() + 1);
                 let shell = pressed.is_some() && gets >= gets_after_ctrl_d;
-                ok_json(&if shell { json!({ "foreground": null }) } else { json!({ "foreground": { "name": "claude" } }) })
+                ok_json(&if shell { json!({ "foreground": { "name": "-zsh" } }) } else { json!({ "foreground": { "name": "claude" } }) })
             }
             "read" => Some((true, b"signed in as me@mail.example.io\n".to_vec())),
             _ => Some((true, Vec::new())),
@@ -1889,6 +2131,8 @@ mod tests {
         assert!(!rerun_after_loss_in(&app, "t3", "codex", &was, &dead), "the same parent again");
         let other = Origin { terminal_created: Some(6), ..now.clone() };
         assert!(!rerun_after_loss_in(&app, "t3", "codex", &other, &dead), "a new terminal with the old address");
+        let kept = Origin { keep: Some(true), ..now.clone() };
+        assert!(!rerun_after_loss_in(&app, "t3", "codex", &kept, &dead), "core gives a kept terminal a shell, never re-runs");
         end_segment_in(&app, "t3", 2000); // quit: run again by hand
         assert!(!rerun_after_loss_in(&app, "t3", "codex", &now, &dead));
         assert!(!rerun_after_loss_in(&app, "t9", "codex", &now, &dead), "nothing recorded");
@@ -2025,6 +2269,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app);
     }
 
+
+    #[test]
+    fn the_watcher_ends_only_a_quit_agent_of_its_own_segment() {
+        let app = temp("watcher");
+        let o = Origin { agent_pid: Some(500), ..Default::default() };
+        let started = start_segment_in(&app, "t1", "codex", "/w", Some("x1"), &o, 1000);
+        after_agent_exit(&app, "t1", started, 500, Some(false), 2000); // core crash: kept for resume
+        after_agent_exit(&app, "t1", started, 500, None, 2000); // can't tell: kept
+        assert!(read_segments(&app, "t1")[0]["ended"].is_null());
+        after_agent_exit(&app, "t1", started, 501, Some(true), 2000); // another agent process
+        after_agent_exit(&app, "t1", started + 1, 500, Some(true), 2000); // another segment
+        assert!(read_segments(&app, "t1")[0]["ended"].is_null());
+        after_agent_exit(&app, "t1", started, 500, Some(true), 2000); // quit, shell still there
+        assert_eq!(read_segments(&app, "t1")[0]["ended"], json!(2000));
+
+        // A manual --resume reopens it, clearing what resume noted; a decision about the old run doesn't end it.
+        with_segments(&app, "t1", 2100, |segs| {
+            segs[0]["unresumable"] = json!(true);
+            segs[0]["resume_sent"] = json!(2050);
+            segs[0]["resume_tries"] = json!(2);
+            (true, ())
+        });
+        let o2 = Origin { agent_pid: Some(600), ..Default::default() };
+        assert_eq!(resumed_segment_in(&app, "t1", "codex", "/w", &o2, 3000), started);
+        let seg = read_segments(&app, "t1")[0].clone();
+        assert!(seg.get("unresumable").is_none() && seg.get("resume_sent").is_none() && seg["resume_tries"] == json!(0) && seg["ended"].is_null());
+        after_agent_exit(&app, "t1", started, 500, Some(true), 4000);
+        assert!(read_segments(&app, "t1")[0]["ended"].is_null());
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn resume_never_takes_a_conversation_it_cannot_name() {
+        let mut s = open_seg();
+        s["agent"] = json!("devin");
+        s["native"] = Value::Null;
+        let r = resume_case("t1", s, at_shell_off(), false, Value::Null, &[]);
+        assert!(sends(&r.calls).is_empty());
+        assert_eq!((r.segs[0]["ended"].clone(), r.segs[0]["unresumable"].clone()), (json!(NOW), json!(true)));
+    }
+
+    #[test]
+    fn handoff_checks_legacy_child_terminals_and_strict_shells() {
+        let app = temp("handoff-legacy");
+        write_segs(&app, "t1", &json!([{ "agent": "codex", "cwd": "/w", "started": NOW - 1000, "ended": null }]));
+        let core = fake(|args, _| match args[0].as_str() {
+            "get" => ok_json(&json!({ "foreground": null, "argv": ["/app/bin/steer", "run", "codex", "--child"] })),
+            _ => Some((true, Vec::new())),
+        });
+        assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &["t1".into(), "claude".into()]), 2);
+        assert!(!core.calls.borrow().iter().any(|c| c[0] == "keys" || c[0] == "interrupt" || c[0] == "send"));
+        assert!(shell_has_terminal(&json!({ "foreground": { "name": "-zsh" } })));
+        assert!(shell_has_terminal(&json!({ "foreground": null, "argv": ["/bin/zsh", "-lic"] })));
+        assert!(!shell_has_terminal(&json!({ "foreground": null })));
+        assert!(!shell_has_terminal(&json!({ "foreground": { "name": "claude" } })));
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
     #[cfg(unix)]
     #[test]
     fn archive_files_are_private() {
@@ -2057,5 +2359,11 @@ mod tests {
         assert_eq!(process_alive(me, None), None, "running, but which process can't be told");
         assert_eq!(process_alive(me, start.map(|s| s + 1)), Some(false));
         assert_eq!(process_alive(0, None), Some(false));
+        // Not ours (launchd / init): a recorded shell never is, so it is gone.
+        // SAFETY: getuid has no preconditions.
+        if unsafe { libc::getuid() } != 0 {
+            assert_eq!(process_alive(1, None), Some(false));
+        }
+        assert_eq!(shell_above(std::process::id(), Some(std::process::id())), None, "steer run is the terminal's program");
     }
 }

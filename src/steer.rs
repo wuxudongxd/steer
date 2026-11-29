@@ -164,7 +164,8 @@ pub fn scrub_emails(s: &str) -> String {
         let keep = tld.len() < 2
             || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
             // user@host:path and ssh://user@host/path: a remote, not a mailbox
-            || matches!(next, Some(':' | '/'))
+            || next == Some('/')
+            || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| !ch.is_whitespace()))
             // name@2x.png, name@1.5x.jpg
             || (head.len() > 1 && head.ends_with('x') && head[..head.len() - 1].chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
             // pkg@1.2.3-rc.1: a version
@@ -924,11 +925,10 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(t) = &terminal {
         // Steer, not Revive, brings this terminal's agents back.
         crate::archive::label_revive_off(t);
-        // Core re-running a lost child's command: go on with its conversation, send nothing.
-        if !resume && crate::archive::rerun_after_loss(t, agent, &origin) {
-            resume = true;
-        }
     }
+    // Core re-running a lost child's command: go on with its conversation, send nothing.
+    let rerun = !resume && terminal.as_deref().is_some_and(|t| crate::archive::rerun_after_loss(t, agent, &origin));
+    resume |= rerun;
     if resume && task.is_some() {
         eprintln!("steer run: going on with the earlier conversation; the task is not sent again");
     }
@@ -936,6 +936,15 @@ pub fn run(args: &[String]) -> i32 {
     let session = (agent == "claude" && !resume).then(new_uuid);
     // Going on with a conversation: the archive's, only if it was this agent's.
     let resume_id = if resume { terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)) } else { None };
+    // Nothing automatic takes the folder's latest conversation (maybe another
+    // terminal's); a person resuming by hand still may.
+    if rerun && resume_id.is_none() {
+        if let Some(t) = &terminal {
+            crate::archive::end_lost_segment(t, agent);
+        }
+        eprintln!("steer run: the lost conversation can't be found; not starting {agent} again");
+        return 1;
+    }
     let resume_arg = resume.then_some(resume_id.as_deref());
     let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume_arg) {
         Ok(l) => l,
@@ -945,13 +954,13 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     // Recorded once the start is known to be possible.
-    if let Some(t) = &terminal {
+    let started = terminal.as_deref().map(|t| {
         if resume {
-            crate::archive::resumed_segment(t, agent, &cwd, &origin);
+            crate::archive::resumed_segment(t, agent, &cwd, &origin)
         } else {
-            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), &origin);
+            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), &origin)
         }
-    }
+    });
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
     // Only this agent's process (droid's PATH with its two scripts first).
@@ -965,15 +974,18 @@ pub fn run(args: &[String]) -> i32 {
             cmd.env_remove(k.as_ref());
         }
     }
-    // The agent replaces this process; its exit is seen by `steer resume`
-    // (its shell still there: the person quit it).
+    // The agent replaces this process; a detached watcher ends its segment
+    // when it exits with its shell still there (the person quit it).
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::watch_agent(t, at, &origin);
+        }
         let e = cmd.exec();
         eprintln!("steer run: cannot start {}: {e}", launch.program);
-        if let Some(t) = &terminal {
-            crate::archive::end_segment(t);
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::end_segment(t, at);
         }
         1
     }
@@ -983,8 +995,8 @@ pub fn run(args: &[String]) -> i32 {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => { eprintln!("steer run: cannot start {}: {e}", launch.program); 1 }
         };
-        if let Some(t) = &terminal {
-            crate::archive::end_segment(t);
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::end_segment(t, at);
         }
         code
     }
@@ -1347,6 +1359,7 @@ mod tests {
         assert_eq!(scrub_emails("Name <x@y.io>, path /a@b/c"), "Name <…>, path /a@b/c");
         assert_eq!(scrub_emails("mail me@163.com or wu.x@corp.example.com."), "mail … or ….");
         // What only looks like an address stays.
+        assert_eq!(scrub_emails("me@corp.com: 明天见"), "…: 明天见");
         for keep in ["git@github.com:org/repo.git", "ssh://git@github.com/org/repo", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
             assert_eq!(scrub_emails(keep), keep);
         }
