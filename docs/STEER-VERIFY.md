@@ -28,6 +28,7 @@ herdr-shell 的 2 个失败与 Steer 无关：
 | 手动委派（M5） | 「…」→ 委派子任务：只读一次、可写一次 | 只读 t8 汇报文件列表；可写 t9 在新 `.worktrees/droid-l7os` 中提交 `add colors`，主目录不变 |
 | 交接（M6） | t1：Claude Code（WorkBuddy 429）→ 卡片交接 Codex → 命令行交接 Antigravity | 同一终端、同一会话；Antigravity 读完 5 段完整历史，复述目标 / 决定 / 纠正 / 已完成 / 未完成（含补充说明），停下等确认；确认后完成任务 |
 | 设置（M7） | 7 页逐页打开；改协作上限、允许的 Agent、默认接手、终端字号 | steer.json / settings.json 正确写入且保留未知键；`steer rules` 立即变化；终端字号实时变化；测试值已恢复 |
+| 重启后自动恢复 | 用启动卡片新开 droid（t13）、Antigravity（t14）、Devin（t15），各答一句；手动退出 t15 的 Devin；只杀 steer-dev 的 core holder 模拟崩溃 | core 重建后约 30 秒内，t13 自动跑 `droid --resume 682f…`，t14 自动跑 `agy --conversation 4e84…`，都回到原对话（之前的回答还在），状态栏正常，agy 仍走 PinGate；t15 判为「用户退出」，没有被拉起；没记 shell 的旧会话（t1、t5…）不动 |
 | 打包 | `scripts/package` | `dist/steer-macos-aarch64.tar.gz`，内含 `Steer.app`（`io.github.wuxudongxd.steer`，ad hoc 签名） |
 
 安全核对：
@@ -71,6 +72,8 @@ herdr-shell 的 2 个失败与 Steer 无关：
 - Claude Code 和 Codex 本机走 WorkBuddy，测试当天被限流（429）。Codex 交接这一跳只验证到「收到交接提示并开始工作」，没有拿到模型回复，后半程改用 Antigravity 验证。
 - 首次在新目录启动时，各 CLI 会问一次是否信任该目录，这是 CLI 自己的行为。
 - 会话名在命令行直接 `steer run` 时取 Agent 名；经启动卡片且填写了任务时取任务名。
+- 本机装了 herdr 的 Revive mod，它通过各 CLI 的全局 hook 和 `~/.zshrc` 在新 shell 里恢复会话。为免同一终端恢复两次，`steer run` 给自己的终端打上 Revive 自带的 `revive.auto=off` 标签：这些终端由 Steer 恢复，Revive 里手动恢复仍可用，Revive 的文件不动。
+- 本机 oh-my-zsh 的「Would you like to update? [Y/n]」会挡住新终端里的第一条命令，这来自使用者自己的 zsh 配置。
 
 ## 6. GitHub Actions
 
@@ -81,3 +84,5 @@ herdr-shell 的 2 个失败与 Steer 无关：
   - macOS 15：`scripts/package` 打出 Steer.app，用同一个 release 二进制检查 mod，上传构建产物 `steer-macos-aarch64`。
 - 打 `steer-v*` 标签时，再用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。
 - 不需要额外密钥，不设 `HERDR_APP_RELEASE`；所用 action 的固定版本都与上游一致。
+- 耗时：首次无缓存约 14 分钟；缓存（`scripts/ci-sources` 保留源码时间戳，键 `steer-v2-*`）生效后 Linux 约 2.7 分钟、macOS 约 3.2 分钟。
+- 本地不反复编译：用 `gh run download <run> --name steer-macos-aarch64` 取 CI 打好的 Steer.app，`BIN=…/Steer.app/Contents/MacOS/Steer /var/tmp/steer-dev/relaunch.sh` 装进 SteerDev；只改 JS mod 时直接热拷。

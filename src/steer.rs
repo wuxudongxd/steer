@@ -423,6 +423,10 @@ pub fn run(args: &[String]) -> i32 {
     let terminal = std::env::var("HC_TERMINAL_ID").ok();
     let mut resume_id = None;
     if let Some(t) = &terminal {
+        // Revive, a herdr mod, also brings agents back from the shell's rc file.
+        // In a terminal Steer runs, Steer does it: Revive's own per-terminal
+        // switch keeps it from doing it twice. Resuming by hand in Revive stays.
+        let _ = std::process::Command::new(crate::core_bin::path()).args(["label", t, "revive.auto=off"]).output();
         if resume {
             resume_id = crate::archive::resumed_segment(t, shell).as_ref().and_then(crate::archive::native_id);
         } else {
