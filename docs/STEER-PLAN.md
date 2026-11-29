@@ -37,3 +37,6 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 - 2026-11-29：M5 完成。t5（droid）按注入规则用 `hc run --bg … steer run <agent> --child` 并行启动 t6（droid）与 t7（Devin），侧栏子行、协作记录、收件箱角标、待确认（t7 等 hc send 权限）均正确，主 Agent 收到两份 hc send 汇报并汇总。手动委派卡片：只读（t8）与可写（t9，新建 .worktrees/droid-l7os 并提交）均通过。修正：规则里直接写主会话终端 ID；新建 worktree 时把 /.worktrees/ 写入 .git/info/exclude；侧栏会话名优先用识别出的 Agent 名；handoff 第二次 ctrl+d 前先确认还没回到 shell。
 - 已知：Devin 每次启动都问一次主题（选「不再询问」会改它的全局配置，未选）；Devin 在问主题时不上报状态，herdr 不把它算作待确认。
 - 2026-11-29：M1 浅色截图与画板对照；M3 启动卡片「新建 worktree」实测（分支名改用本地时间）；打包产物改名 `dist/steer-<target>.tar.gz`。M8 验收记录见 docs/STEER-VERIFY.md（含偏差表与已知问题）。
+- 2026-11-29：修复首轮 E2E 遗留问题（R07 后台崩溃自动恢复与子 Agent `holder_lost` 重建、H03/H05 SIGINT 保留 shell、I02 agy 信息面板、C09 损坏配置热恢复、X04 删目录容错、浮层按 key 去重）与 B1/B2/B3/RSS 性能基线（新增独立 `steer-status` 轻量化二进制、`git check-ignore` 增量缓存、`paint_grid` 复用）。
+- 2026-11-29：视觉与工作流收敛（移除 `work`/`panel` 模糊阴影、微调 `border`/`input` 对比度、设置页 7→4 页、交接改用 `steer history --stats`、侧栏快捷 `+`/`×` 与待确认预览、面包屑展开侧栏、`steer-info` 清理 worktree、移除重复 JS 自动恢复），并完成多 CLI `AgentAdapter` 统一适配层重构（`src/steer/adapters/` + `steer agents [--json]`）与 `steer-kit` 三层拆分（`ui.js`/`host.js`/`kit.js`）。
+- 2026-11-30：发布 `steer-v0.1.0` 并安装至 `/Applications/Steer.app`；针对 `agy ≥ 1.5.17` 额度问题（`#1890` / `#1886`）新增 `agy --agent` 默认拦截护栏与新建/委派/设置页并发提醒；建立 `docs/STEER-MEMORY.md` 沉淀架构决策与外部 CLI 踩坑记忆。
