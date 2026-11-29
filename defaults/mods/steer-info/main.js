@@ -263,9 +263,9 @@ export default class Info extends View {
     cx.spawn(async (cx) => {
       try {
         const refused = await noAgentIn(address);
-        if (refused) { this.rulesNote = refused; return; }
+        if (refused) { this.rulesNote = { address, text: refused }; return; }
         const r = await exec(`${appHome()}/bin/steer`, ["rules", "--send", address], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
-        if (r.code !== 0) { this.rulesNote = (r.stderr || r.stdout || "没有发出去").trim(); return; }
+        if (r.code !== 0) { this.rulesNote = { address, text: (r.stderr || r.stdout || "没有发出去").trim() }; return; }
         setShared(RULES_SENT, { ...(shared(RULES_SENT) ?? {}), [key]: Date.now() });
       } finally { this.sendingRules = false; cx.notify(); }
     });
@@ -298,7 +298,8 @@ export default class Info extends View {
           ? div().flex_none().text_color(t.dim).child("已告知")
           : div().id("send-rules").flex_none().text_color(t.link).cursor_pointer().on_click((_e, cx) => this.sendRules(cx))
             .child(this.sendingRules ? "正在告知…" : "告知规则"))),
-      ...(this.rulesNote ? [div().pb(S.sm).text_size(T.sm.size).text_color(t.blocked).child(this.rulesNote)] : []),
+      // Why the rules didn't go, for the session they were sent to.
+      ...(this.rulesNote?.address === address ? [div().pb(S.sm).text_size(T.sm.size).text_color(t.blocked).child(this.rulesNote.text)] : []),
     ]);
   }
 
@@ -379,7 +380,7 @@ export default class Info extends View {
     // Another session shown: follow it and read it now, not at some later tick.
     const key = `${ctx.address}|${ctx.cwd}`;
     if (key !== this.key) {
-      this.key = key; this.menu = false; this.confirmKill = null; this.rulesNote = null;
+      this.key = key; this.menu = false; this.confirmKill = null;
       this.watchContext(ctx, cx);
       for (const p of PARTS) this.stale.add(p);
     }
