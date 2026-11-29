@@ -433,6 +433,65 @@ pub fn rules(cfg: &Value, me: Option<&str>) -> String {
     out.join("\n")
 }
 
+/// `steer rules`: the collaboration rules a main session here starts with.
+/// `steer rules --send <terminal>`: types them, for that terminal, into the
+/// agent running there as one message (a session started with no task has
+/// none yet). Refused when the terminal's shell has it: no agent to read them.
+pub fn rules_cli(args: &[String]) -> i32 {
+    let cfg = config();
+    match args {
+        [] => {
+            println!("{}", rules(&cfg, me().as_deref()));
+            0
+        }
+        [flag, t] if flag == "--send" => {
+            let hc = crate::core_bin::path();
+            let mut get = std::process::Command::new(&hc);
+            get.args(["get", t, "--json"]);
+            let Some(d) = output_within(get, std::time::Duration::from_secs(2)).and_then(|o| serde_json::from_slice::<Value>(&o).ok()) else {
+                eprintln!("steer rules: cannot read terminal {t}");
+                return 1;
+            };
+            if !agent_runs(&d) {
+                eprintln!("steer rules: no agent runs in {t} (its shell is in front): nothing sent");
+                return 1;
+            }
+            let message = rules_message(&cfg, t);
+            match std::process::Command::new(&hc).args(["send", t.as_str(), message.as_str()]).output() {
+                Ok(o) if o.status.success() => 0,
+                Ok(o) => {
+                    eprintln!("steer rules: hc send {t}: {}", String::from_utf8_lossy(&o.stderr).trim());
+                    1
+                }
+                Err(e) => {
+                    eprintln!("steer rules: cannot run hc: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: steer rules [--send <terminal>]");
+            2
+        }
+    }
+}
+
+/// The rules for the agent in `terminal`, as one line: one message, not one per line.
+fn rules_message(cfg: &Value, terminal: &str) -> String {
+    rules(cfg, Some(terminal)).lines().collect::<Vec<_>>().join(" ")
+}
+
+const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
+
+/// Whether something other than the terminal's shell is in front
+/// (`hc get --json`'s foreground), as `archive`'s at_shell tells it.
+fn agent_runs(d: &Value) -> bool {
+    match d.get("foreground") {
+        None | Some(Value::Null) => false,
+        Some(fg) => !fg.get("name").and_then(Value::as_str).is_some_and(|n| SHELLS.contains(&n.trim_start_matches('-'))),
+    }
+}
+
 /// The few rules a child session works by: herdr's skill, the permission the
 /// collaboration settings give children, and whom to report to.
 pub fn child_rules(cfg: &Value, parent: Option<&str>) -> String {
@@ -531,12 +590,11 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
     let new = resume.is_none();
     let rules = if child { child_rules(cfg, at.parent) } else { rules(cfg, at.me) };
     let task = if new { task } else { None };
-    // Rules travel in the system prompt where a CLI takes one; else as the
-    // first message, ahead of the task or on their own.
-    let first_message = new.then(|| match task {
-        Some(t) => format!("{rules}\n\n---\n\n{t}"),
-        None => rules.clone(),
-    });
+    // Rules travel in the system prompt where a CLI takes one; else in the
+    // first message, ahead of the task.
+    // With no task nothing is sent (a blank session costs no turn): its rules
+    // can be sent later with `steer rules --send <terminal>`.
+    let first_message = task.filter(|_| new).map(|t| format!("{rules}\n\n---\n\n{t}"));
     let user_args = match a.get("args").and_then(Value::as_str) {
         Some(s) => split_args(s).map_err(|e| format!("agents.{agent}.args: {e}"))?,
         None => Vec::new(),
@@ -600,7 +658,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
                 Some(Some(id)) => args.extend(["--conversation".into(), id.into()]),
                 Some(None) => args.push("--continue".into()),
                 // The rules come first, so the message never starts with "-".
-                None => args.extend(["--prompt-interactive".into(), first_message.unwrap_or_default()]),
+                None => if let Some(m) = first_message { args.extend(["--prompt-interactive".into(), m]); },
             }
             pinned.to_string_lossy().into_owned()
         }
@@ -934,18 +992,42 @@ mod tests {
         let xr = launch_in("codex", None, false, &[], &null, &home, None, Some(None), &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert!(!xr.args.iter().any(|a| a.starts_with("developer_instructions=")));
 
+        // agy and Devin with no task: nothing sent (no turn); rules + task when there is one.
         let a = launch_in("agy", None, false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
-        assert!(has(&a.args, ["--prompt-interactive", r.as_str()]));
+        assert!(!a.args.iter().any(|x| x == "--prompt-interactive"), "{:?}", a.args);
+        let at = launch_in("agy", Some("任务"), false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
+        assert!(has(&at.args, ["--prompt-interactive", format!("{r}\n\n---\n\n任务").as_str()]));
 
         let v = launch_in("devin", None, false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
-        assert_eq!(&v.args[v.args.len() - 2..], ["--", r.as_str()]);
+        assert!(!v.args.iter().any(|x| x == "--"), "{:?}", v.args);
+        let vt = launch_in("devin", Some("任务"), false, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
+        assert_eq!(&vt.args[vt.args.len() - 2..], ["--".to_owned(), format!("{r}\n\n---\n\n任务")]);
         let vr = launch_in("devin", None, false, &[], &null, &home, None, Some(None), &Place { me: Some("t9"), parent: None, user_home: &user }).unwrap();
         assert!(!vr.args.iter().any(|a| a == "--" || a == &r));
 
-        // A child gets its own few rules, task or not.
-        let c = launch_in("devin", None, true, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: Some("t5"), user_home: &user }).unwrap();
-        assert_eq!(c.args, ["--".to_owned(), child_rules(&null, Some("t5"))]);
+        // A child gets its own few rules with its task.
+        let c = launch_in("devin", Some("查"), true, &[], &null, &home, None, None, &Place { me: Some("t9"), parent: Some("t5"), user_home: &user }).unwrap();
+        assert_eq!(c.args, ["--".to_owned(), format!("{}\n\n---\n\n查", child_rules(&null, Some("t5")))]);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rules_sent_on_demand_are_one_message_for_that_terminal() {
+        let cfg = json!({"collab": {"allowed": ["droid", "codex"], "max": 4, "default_permission": "write"}});
+        let m = rules_message(&cfg, "t4");
+        assert!(!m.contains('\n'), "{m}");
+        assert!(m.starts_with("先运行 hc --skill") && m.contains("只能是 droid 或 codex，同时最多 4 个") && m.contains("子 Agent 默认可写。"), "{m}");
+        assert!(m.contains("你的终端是 t4") && m.contains("hc send t4"), "{m}");
+    }
+
+    #[test]
+    fn rules_are_sent_only_to_an_agent() {
+        assert!(!agent_runs(&json!({"address": "t1"})), "no foreground");
+        assert!(!agent_runs(&json!({"foreground": null})));
+        assert!(!agent_runs(&json!({"foreground": {"name": "zsh"}})));
+        assert!(!agent_runs(&json!({"foreground": {"name": "-bash"}})));
+        assert!(agent_runs(&json!({"foreground": {"name": "devin", "argv": ["devin"]}})));
+        assert!(agent_runs(&json!({"foreground": {"name": "node"}})));
     }
 
     #[test]

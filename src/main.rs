@@ -59,7 +59,7 @@ Usage:
   steer check <mod folder>         load a mod once and report what's wrong
   steer statusline <agent>         the status line Steer gives its sessions (JSON on stdin)
   steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
-  steer rules                      the collaboration rules a main session starts with
+  steer rules [--send <terminal>]  the collaboration rules a main session starts with; --send types them to that agent
   steer history <terminal>         the whole conversation of a session, as Markdown
   steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
   steer resume [--auto]            agents lost with their shell (reboot, core crash) start again on their own conversation
@@ -145,7 +145,7 @@ fn main() {
         std::process::exit(archive::handoff(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("rules") {
-        return println!("{}", steer::rules(&steer::config(), steer::me().as_deref()));
+        std::process::exit(steer::rules_cli(&args[2..]));
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));
