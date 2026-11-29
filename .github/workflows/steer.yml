@@ -57,8 +57,12 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: steer-v1-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
-          restore-keys: steer-v1-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+          key: steer-v2-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
+          restore-keys: steer-v2-linux-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      # Cargo goes by file times and a checkout makes every file new: give the
+      # files the cached build already saw their old times (upstream's script).
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
       # The same packages upstream's ci.yml installs for its Linux tests.
       - name: Linux build dependencies
         timeout-minutes: 10
@@ -77,12 +81,9 @@ jobs:
           cargo test --locked -p herdr-app \
             --config 'profile.dev.package."*".opt-level=0' \
             -- --test-threads 4
-      - name: Check Steer's mods
-        run: |
-          cargo build --locked -p herdr-app --config 'profile.dev.package."*".opt-level=0'
-          for m in defaults/mods/steer-*; do
-            STEER_HOME="$RUNNER_TEMP/steer-home" target/debug/herdr-app check "$m"
-          done
+      # Mods are checked once, on macOS, with the release build the package uses.
+      - name: Note the sources the cache was built from
+        run: scripts/ci-sources record
 
   macos:
     runs-on: macos-15
@@ -109,8 +110,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: steer-v1-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
-          restore-keys: steer-v1-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+          key: steer-v2-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**') }}
+          restore-keys: steer-v2-macos-release-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
       # One release build serves both: the package, then checking the mods with it.
       - name: Package Steer.app
         run: scripts/package
@@ -124,6 +127,8 @@ jobs:
           name: steer-macos-aarch64
           path: dist/steer-macos-aarch64.tar.gz
           if-no-files-found: error
+      - name: Note the sources the cache was built from
+        run: scripts/ci-sources record
 
   release:
     if: startsWith(github.ref, 'refs/tags/steer-v')
