@@ -239,6 +239,8 @@ export default class Picker extends View {
       .min_h(0)
       .p(18)
       .gap(10)
+      // The frame's inner corners (`props().radius`): clipping is rectangular.
+      .rounded(props().radius ?? 0)
       .bg(t.popover)
       .text_size(13)
       .on_key_down((e, cx) => {

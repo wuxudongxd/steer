@@ -359,6 +359,9 @@ struct Overlay {
     bare: bool,
     /// A window: where its top left is (None: centered) and its name (`key`).
     place: Option<Point<Pixels>>,
+    /// A window with `size: "fill"`: the whole app window, over an opaque
+    /// backdrop, with no frame of its own (the mod draws its column and cards).
+    fill: bool,
     key: Option<String>,
     /// The app's own screen (a `frame-` mod: What's new, the welcome): only
     /// its own close ends it, never a layout switch.
@@ -393,6 +396,10 @@ pub struct AppWindow {
     agent: Option<String>,
     /// The agent view that has the keyboard, so it's only taken on change.
     agent_focused: Option<String>,
+    /// Agents with a 待确认 system notification up (taken back when stale).
+    notified: HashSet<String>,
+    /// The first terminal list has settled notifications left from before a restart.
+    notifications_seeded: bool,
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
@@ -533,6 +540,8 @@ impl AppWindow {
             layout_name: "main".into(),
             agent: None,
             agent_focused: None,
+            notified: HashSet::new(),
+            notifications_seeded: false,
             swapped: HashMap::new(),
             float_drag: None,
             pane_drag: None,
@@ -623,6 +632,7 @@ impl AppWindow {
                 this.place_write = Some(t);
             }
         }));
+        w.listen_to_notifications(window, cx);
         // A hidden window draws no frames, so publish here rather than in render:
         // a mod's timer can see it and stop work nobody can see.
         w._visibility = Some(cx.observe_window_visibility(window, |this, _, window, cx| {
@@ -1226,8 +1236,8 @@ impl AppWindow {
 
     /// What installing layouts kept of the person's own, as toasts.
     fn show_layout_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for clone in mods::take_sync_notes() {
-            let n = json!({ "title": format!("Your edits are in {clone}"), "body": "Herdr's own layouts and mods can't be changed: clone one to make it yours.", "level": "info", "timeout": 12000 });
+        for clone in mods::take_sync_notes().into_iter().chain(settings::take_theme_notes()) {
+            let n = json!({ "title": format!("你的修改已另存为 {clone}"), "body": "Steer 自带的布局、mod 和主题会随版本更新，要改请复制一份再改。", "level": "info", "timeout": 12000 });
             self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": n }), window, cx);
         }
     }
@@ -2362,6 +2372,19 @@ impl AppWindow {
                 self.alert(&addr, alert, looking, window, cx);
             }
         }
+        if !self.notifications_seeded && listed && cfg!(target_os = "macos") {
+            self.notifications_seeded = true;
+            // Notifications from before a restart: the waiting ones are
+            // watched from here, the others aren't true any more.
+            for (addr, rec) in &self.live {
+                if rec.get("status").and_then(Value::as_str).is_some_and(|w| matches!(w, "blocked" | "error")) {
+                    self.notified.insert(addr.clone());
+                } else {
+                    cx.dismiss_system_notification(&notify_tag(addr));
+                }
+            }
+        }
+        self.retract_notifications(&visible, cx);
         self.track_folders(cx);
         for t in self.terms.values() {
             if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
@@ -2377,9 +2400,10 @@ impl AppWindow {
         }
     }
 
-    /// Tells the person an agent needs them or finished: Herdr's sounds, and a
-    /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent.
+    /// Tells the person an agent needs them or finished: Herdr's sounds (as
+    /// configured, for both). Only 待确认 reaches them beyond the badge and the
+    /// inbox: a system notification (macOS; a toast elsewhere) unless they're
+    /// looking at that agent. A finished agent shows in the inbox only.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         if settings::get().sounds.enabled {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
@@ -2391,7 +2415,8 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
-        if looking {
+        let route = alert_route(alert, looking, cfg!(target_os = "macos").then(|| cx.system_notifications_available()).flatten());
+        if route == AlertRoute::None {
             return;
         }
         let rec = self.live.get(addr);
@@ -2399,22 +2424,65 @@ impl AppWindow {
         let name = rec
             .and_then(|r| r.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .or_else(|| app.as_deref().map(crate::programs::name))
-            .unwrap_or_else(|| "An agent".into());
+            .unwrap_or_else(|| "Agent".into());
         // A sub-agent lives where its top agent does.
         let home = self.root_agent(addr);
         let place = self.model.pane_of(&home).and_then(|pane| {
             let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
-        let (title, level) = match alert {
-            model::Alert::Blocked => (format!("{name} needs you"), "error"),
-            model::Alert::Done => (format!("{name} finished"), "info"),
-        };
+        let title = blocked_title(&name);
+        if route == AlertRoute::System {
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: notify_tag(addr).into(),
+                title: title.into(),
+                body: place.unwrap_or_default().into(),
+                actions: Vec::new(),
+            });
+            self.notified.insert(addr.to_owned());
+            return;
+        }
         let notification = json!({
-            "title": title, "body": place, "level": level,
+            "title": title, "body": place, "level": "error",
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+    }
+
+    /// At start (macOS): asks for permission to notify, so the prompt comes
+    /// now and not when an agent first waits, and listens for clicks, so a
+    /// notification from before a restart still goes to its agent.
+    fn listen_to_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        cx.request_system_notification_permission();
+        let (handle, this) = (window.window_handle(), cx.weak_entity());
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(addr) = response.tag.strip_prefix(NOTIFY_TAG).map(str::to_owned) else { return };
+            cx.activate(true);
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                // A terminal that's gone: just the app, no error.
+                let _ = this.update(cx, |this, cx| {
+                    if this.live.contains_key(&addr) {
+                        this.run("agent.focus", json!({ "terminal": addr }), window, cx);
+                    }
+                });
+            });
+        });
+    }
+
+    /// Takes back 待确认 notifications that aren't true any more: the agent
+    /// stopped waiting, is being looked at, or its terminal is gone.
+    fn retract_notifications(&mut self, visible: &HashSet<String>, cx: &mut Context<Self>) {
+        if self.notified.is_empty() {
+            return;
+        }
+        for addr in stale_notifications(&self.notified, &self.live, visible, self.window_active) {
+            cx.dismiss_system_notification(&notify_tag(&addr));
+            self.notified.remove(&addr);
+        }
     }
 
     /// Keeps the model true to core, on every listing: drops panes whose terminal
@@ -4033,6 +4101,11 @@ impl AppWindow {
             props = json!({});
         }
         props["overlay"] = json!(id);
+        // A framed overlay's inner corner radius, for a mod root that paints
+        // its own background (clipping is rectangular, so it must round itself).
+        let fill = kind == OverlayKind::Window && spec.get("size").and_then(Value::as_str) == Some("fill");
+        let bare = spec.get("frame").and_then(Value::as_str) == Some("none");
+        props["radius"] = json!(if bare || fill { 0.0 } else { OVERLAY_RADIUS - 1.0 });
         let num = |k: &str, d: f32| spec.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
         let bundled_toast = kind == OverlayKind::Toast && name == "toast";
         let fit_toast = bundled_toast && spec.get("height").and_then(Value::as_f64).is_none();
@@ -4051,7 +4124,7 @@ impl AppWindow {
             _ => self.pointer,
         };
         let top = (spec.get("at").and_then(Value::as_str) == Some("top")).then(|| num("offset", 0.0));
-        let fit = fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none())));
+        let fit = !fill && (fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none()))));
         if kind == OverlayKind::Window && place.is_none() && spec.get("at").is_some_and(|v| v.get("x").is_some()) {
             place = Some(at);
         }
@@ -4089,8 +4162,9 @@ impl AppWindow {
             top,
             fit,
             modal: spec.get("modal").and_then(Value::as_bool).unwrap_or(false),
-            bare: spec.get("frame").and_then(Value::as_str) == Some("none"),
+            bare,
             place,
+            fill,
             key: key.clone(),
             frame: spec.get("mod").and_then(Value::as_str).is_some_and(|m| m.starts_with("frame-")),
         });
@@ -4344,6 +4418,11 @@ impl AppWindow {
             self.window_active = active;
             if active {
                 self.sync(window, cx);
+                // Back from System Settings, perhaps: ask again whether
+                // notifications show (the answer comes later).
+                if cfg!(target_os = "macos") {
+                    let _ = cx.system_notifications_available();
+                }
             } else {
                 self.looked.clear();
             }
@@ -4594,13 +4673,11 @@ impl AppWindow {
 
     /// A pane in its frame: the look, and the header mod above or below it
     /// (on hover: drawn over the terminal, so it never resizes).
-    fn frame_pane(&self, n: &Node, f: &PaneFrame, on: bool, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    /// `outer`: the corners it keeps inside (`frame_corners`).
+    fn frame_pane(&self, n: &Node, f: &PaneFrame, on: bool, outer: Corners<Pixels>, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let line = pane_size::frame_border(f, on);
         let group = SharedString::from(format!("pane-{}", n.id));
-        let mut el = div().size_full().relative().flex().flex_col().overflow_hidden().group(group.clone());
-        if let Some(r) = f.radius {
-            el = el.rounded(settings::z(r));
-        }
+        let mut el = round_corners(div().size_full().relative().flex().flex_col().overflow_hidden().group(group.clone()), outer);
         if let Some(bg) = &f.background {
             el = paint(el, bg);
         }
@@ -4613,7 +4690,8 @@ impl AppWindow {
         if let Some(v) = self.veil(f.veil, &n.id) {
             // The terminal's own background, solid as the terminal paints it: a
             // glass layout's transparent `background` would make the veil vanish.
-            body = body.child(div().absolute().inset_0().bg(crate::terminal::hsla(crate::vt::theme().bg).opacity(v)));
+            let veil = div().absolute().inset_0().bg(crate::terminal::hsla(crate::vt::theme().bg).opacity(v));
+            body = body.child(round_corners(veil, frame_corners(f, on, outer).1));
         }
         let Some(h) = &f.header else { return el.child(body).into_any_element() };
         let head = div().flex_none().h(settings::z(pane_size::header_height(h))).w_full().flex()
@@ -4635,23 +4713,39 @@ impl AppWindow {
     }
 
     /// `frame`: how panes are wrapped here (inside a framed tab), else None.
-    fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<&PaneFrame>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    /// `corners`: the rounded container's inner corners this node touches
+    /// (zero elsewhere). Clipping is rectangular, so what fills a node to
+    /// those corners is drawn rounded there rather than over the arc.
+    fn render_node(&self, n: &Node, focused: &HashSet<String>, frame: Option<&PaneFrame>, corners: Corners<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let mut el = div().relative().overflow_hidden().size_full().flex();
         let bounds_map = self.bounds.clone();
         let id = n.id.clone();
         el = el.child(canvas(move |b, _, _| { bounds_map.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().size_full());
-        el = apply_look(el, n, focused.contains(&n.id));
+        let on = focused.contains(&n.id);
+        el = apply_look(el, n, on);
+        // Its own corners, at least as round as the container's where it touches them.
+        let own = n.radius.map_or_else(Corners::default, |r| Corners::all(settings::z(r)));
+        let outer = max_corners(own, corners);
+        if outer != own {
+            el = round_corners(el, outer);
+        }
+        // Corners are circles: with uneven padding the smaller side keeps the
+        // larger radius, which stays inside the arc (the safe side).
+        let (pad_y, pad_x) = pane_size::padding(n);
+        let border = pane_size::node_border(n, on).map_or(0.0, |l| l.width);
+        let inner = inner_corners(outer, settings::z(border), settings::z(pad_y.min(pad_x)));
         if n.window_drag {
             el = self.window_drag(el, cx);
         }
         let el = match &n.kind {
-            Kind::Block { content } => {
-                let inner = self.render_block(n, content, focused, rendered_dividers, cx);
-                match frame.filter(|_| n.is_pane()) {
-                    Some(f) => el.child(self.frame_pane(n, f, focused.contains(&n.id), inner, cx)),
-                    None => el.child(inner),
+            Kind::Block { content } => match frame.filter(|_| n.is_pane()) {
+                Some(f) => {
+                    let (outer, body) = frame_corners(f, on, inner);
+                    let body = self.render_block(n, content, focused, body, rendered_dividers, cx);
+                    el.child(self.frame_pane(n, f, on, outer, body, cx))
                 }
-            }
+                None => el.child(self.render_block(n, content, focused, inner, rendered_dividers, cx)),
+            },
             Kind::Row { children } | Kind::Column { children } => {
                 let axis = n.axis().unwrap();
                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
@@ -4670,7 +4764,8 @@ impl AppWindow {
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
                     slot = sized(slot, child, axis, total);
-                    el = el.child(slot.child(self.render_node(child, focused, frame, rendered_dividers, cx)));
+                    let touches = child_corners(inner, axis, i, shown.len());
+                    el = el.child(slot.child(self.render_node(child, focused, frame, touches, rendered_dividers, cx)));
                 }
                 el
             }
@@ -4684,8 +4779,13 @@ impl AppWindow {
                     };
                     (h.bottom(), div().flex_none().h(settings::z(height)).w_full().flex().child(head))
                 });
+                // A header takes the corners on its side.
+                let body_corners = match &head {
+                    Some((bottom, _)) => child_corners(inner, Axis::Column, usize::from(!*bottom), 2),
+                    None => inner,
+                };
                 let body = match n.active_child() {
-                    Some(child) => self.render_node(child, focused, frame, rendered_dividers, cx),
+                    Some(child) => self.render_node(child, focused, frame, body_corners, rendered_dividers, cx),
                     None => div().into_any_element(),
                 };
                 let body = div().flex_1().min_h_0().flex().child(body);
@@ -4700,7 +4800,7 @@ impl AppWindow {
         el.children(self.render_floats(n, cx)).children(self.pane_grip(&n.id, row, cx)).into_any_element()
     }
 
-    fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_block(&self, n: &Node, content: &Content, focused: &HashSet<String>, corners: Corners<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         match content {
             Content::Terminal { .. } => match self.pane_term(&n.id) {
                 Some(t) => {
@@ -4720,7 +4820,7 @@ impl AppWindow {
                                 cx.notify();
                             }
                         }))
-                        .child(shown_terminal(&t.view, cx))
+                        .child(shown_terminal(&t.view, corners, cx))
                         .into_any_element()
                 }
                 None => div().into_any_element(),
@@ -4728,7 +4828,7 @@ impl AppWindow {
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
-                    Some(t) => div().size_full().child(shown_terminal(&t.view, cx)).into_any_element(),
+                    Some(t) => div().size_full().child(shown_terminal(&t.view, corners, cx)).into_any_element(),
                     None => div().into_any_element(),
                 },
                 None => div()
@@ -4741,7 +4841,7 @@ impl AppWindow {
                     .into_any_element(),
             },
             Content::Context { .. } => match self.model.active_tab() {
-                Some(c) => self.render_node(c.shown(), focused, self.pane_frame(), rendered_dividers, cx),
+                Some(c) => self.render_node(c.shown(), focused, self.pane_frame(), corners, rendered_dividers, cx),
                 None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                 None => {
                     let key = crate::keys::listing().into_iter().find(|(_, _, a)| a == "space.new").map(|(_, k, _)| format!(" ({k})"));
@@ -4967,9 +5067,12 @@ impl AppWindow {
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
             let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, viewport.height));
-            let sized = |v: f32| v > 0.0 || o.kind != OverlayKind::Window;
+            let sized = |v: f32| !o.fill && (v > 0.0 || o.kind != OverlayKind::Window);
+            let framed = !o.bare && !o.fill;
+            // Inside the frame's border (1px at any zoom).
+            let corners = if framed { Corners::all(overlay_inner_radius()) } else { Corners::default() };
             let content = match &o.layout {
-                Some(l) => self.render_node(l, &HashSet::new(), None, rendered_dividers, cx),
+                Some(l) => self.render_node(l, &HashSet::new(), None, corners, rendered_dividers, cx),
                 None => self.render_slot(&o.slot, cx),
             };
             let fit_toast = o.kind == OverlayKind::Toast && o.fit;
@@ -4980,7 +5083,9 @@ impl AppWindow {
                 .when(o.layout.is_none() && o.kind.modal_keys(), |d| d.key_context("Overlay"))
                 .when(sized(o.size.width), |d| d.w(w))
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
-                .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(8.0)).shadow_lg())
+                .when(o.fill, |d| d.size_full())
+                // DESIGN: a floating card, radius.lg and elevation.card, on the popover surface.
+                .when(framed, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(OVERLAY_RADIUS)).shadow(card_shadow()))
                 .overflow_hidden()
                 .when(o.kind == OverlayKind::Toast && !fit_toast, |d| d.flex_none())
                 .when(fit_toast, |d| {
@@ -5006,6 +5111,17 @@ impl AppWindow {
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
                 .child(content);
             match o.kind {
+                // Covers the app, so nothing of the main window shows half-hidden;
+                // comes to the front when pressed, like any window. Its top
+                // strip stays the window's title bar (drag, double-click zoom).
+                OverlayKind::Window if o.fill => {
+                    let raise = o.id.clone();
+                    let title = self.window_drag(div().absolute().top_0().left_0().right_0().h(settings::z(FILL_TITLE_BAR)), cx)
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| this.drag_window(ev, window)));
+                    windows.push(div().absolute().inset_0().bg(c("canvas")).occlude().flex()
+                        .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.raise_window(&raise, cx)))
+                        .child(body).child(title).into_any_element())
+                }
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
                     div()
@@ -5049,7 +5165,7 @@ impl AppWindow {
         let core = crate::update::core();
         let update_error = core.error.filter(|error| core.managed.is_none() && self.core_update_error_dismissed.as_ref() != Some(error)).map(|error| {
             div().flex_none()
-                .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded_lg().bg(c("popover"))
+                .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded(settings::z(OVERLAY_RADIUS)).bg(c("popover"))
                 .border_1().border_color(c("border")).text_size(settings::z(13.0)).text_color(c("foreground"))
                 .occlude().flex().items_center().gap(settings::z(8.0))
                 .child(div().id("core-update-error").flex_1().min_w_0().cursor_pointer()
@@ -5087,6 +5203,64 @@ impl AppWindow {
 }
 
 const TOAST_STACK_ID: &str = "toast-stack";
+
+/// A `size: "fill"` window's top strip that stays the app's title bar.
+const FILL_TITLE_BAR: f32 = 36.0;
+
+/// DESIGN radius.lg: floating cards (dialogs, windows, menus, toasts).
+const OVERLAY_RADIUS: f32 = 12.0;
+
+/// What's inside an overlay's frame keeps clear of its arc: radius.lg less
+/// the 1px border. Mods get it unzoomed as `props().radius`.
+fn overlay_inner_radius() -> Pixels {
+    settings::z(OVERLAY_RADIUS) - px(1.0)
+}
+
+/// DESIGN elevation.card's soft drop (its 1px ring is the card's border).
+fn card_shadow() -> Vec<BoxShadow> {
+    let (y, blur, alpha) = if settings::get().dark { (8.0, 24.0, 0.35) } else { (4.0, 16.0, 0.06) };
+    vec![BoxShadow { color: hsla(0.0, 0.0, 0.0, alpha), offset: point(px(0.0), settings::z(y)), blur_radius: settings::z(blur), spread_radius: px(0.0), inset: false }]
+}
+
+/// System notifications for 待确认 carry the agent's terminal after this.
+const NOTIFY_TAG: &str = "steer-blocked:";
+
+fn notify_tag(addr: &str) -> String {
+    format!("{NOTIFY_TAG}{addr}")
+}
+
+/// Where an alert goes beyond the sound (decision R4: only 待确认, and not
+/// while the person looks at it).
+#[derive(Debug, PartialEq)]
+enum AlertRoute {
+    None,
+    /// A system notification: the platform said it shows them.
+    System,
+    /// An in-app toast: no system notifications here, or not (yet) allowed.
+    Toast,
+}
+
+fn alert_route(alert: model::Alert, looking: bool, system: Option<bool>) -> AlertRoute {
+    match (alert, looking, system) {
+        (model::Alert::Done, _, _) | (_, true, _) => AlertRoute::None,
+        (_, _, Some(true)) => AlertRoute::System,
+        _ => AlertRoute::Toast,
+    }
+}
+
+/// The notified agents whose 待确认 isn't true now: not blocked (or gone), or
+/// shown in the window the person is in.
+fn stale_notifications(notified: &HashSet<String>, live: &HashMap<String, Value>, visible: &HashSet<String>, active: bool) -> Vec<String> {
+    notified.iter().filter(|addr| {
+        let blocked = live.get(*addr).and_then(|r| r.get("status")).and_then(Value::as_str).is_some_and(|w| matches!(w, "blocked" | "error"));
+        !blocked || (active && visible.contains(*addr))
+    }).cloned().collect()
+}
+
+/// The 待确认 notification's headline.
+fn blocked_title(name: &str) -> String {
+    format!("{name} 待确认")
+}
 
 // Measure cards in the scrollable stack, then draw and hit-test each card in
 // opening order with the other overlays.
@@ -5254,9 +5428,62 @@ pub(crate) fn cached<V: Render>(view: &Entity<V>) -> AnyElement {
     view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
 }
 
-pub(crate) fn shown_terminal(view: &Entity<TerminalView>, cx: &App) -> AnyElement {
-    view.read(cx).mark_shown();
+/// `corners`: the rounded container's inner corners the terminal reaches.
+pub(crate) fn shown_terminal(view: &Entity<TerminalView>, corners: Corners<Pixels>, cx: &mut App) -> AnyElement {
+    let v = view.read(cx);
+    // Shown twice in a frame, the first place's corners stand (no flip-flop
+    // that would repaint it every frame). A cached view repaints only when told.
+    if v.mark_shown() && v.set_corners(corners) {
+        cx.notify(view.entity_id());
+    }
     cached(view)
+}
+
+/// Rounds `el` where `c` asks for it, leaving its other corners as they are.
+fn round_corners(mut el: Div, c: Corners<Pixels>) -> Div {
+    let r = &mut el.style().corner_radii;
+    for (want, slot) in [(c.top_left, &mut r.top_left), (c.top_right, &mut r.top_right), (c.bottom_right, &mut r.bottom_right), (c.bottom_left, &mut r.bottom_left)] {
+        if want > px(0.) {
+            *slot = Some(want.into());
+        }
+    }
+    el
+}
+
+fn max_corners(a: Corners<Pixels>, b: Corners<Pixels>) -> Corners<Pixels> {
+    Corners { top_left: a.top_left.max(b.top_left), top_right: a.top_right.max(b.top_right), bottom_right: a.bottom_right.max(b.bottom_right), bottom_left: a.bottom_left.max(b.bottom_left) }
+}
+
+/// What's inside a rounded box keeps clear of its arcs: the box's corners less
+/// its border and padding (DESIGN 5: outer radius = inner radius + padding).
+fn inner_corners(outer: Corners<Pixels>, border: Pixels, padding: Pixels) -> Corners<Pixels> {
+    let f = |r: Pixels| if r > px(0.) { (r - border - padding).max(px(0.)) } else { px(0.) };
+    Corners { top_left: f(outer.top_left), top_right: f(outer.top_right), bottom_right: f(outer.bottom_right), bottom_left: f(outer.bottom_left) }
+}
+
+/// The corners of `c` that child `i` of `n` laid out along `axis` touches.
+fn child_corners(c: Corners<Pixels>, axis: Axis, i: usize, n: usize) -> Corners<Pixels> {
+    let (first, last) = (i == 0, i + 1 >= n);
+    let keep = |on: bool, r: Pixels| if on { r } else { px(0.) };
+    match axis {
+        Axis::Row => Corners { top_left: keep(first, c.top_left), bottom_left: keep(first, c.bottom_left), top_right: keep(last, c.top_right), bottom_right: keep(last, c.bottom_right) },
+        Axis::Column => Corners { top_left: keep(first, c.top_left), top_right: keep(first, c.top_right), bottom_left: keep(last, c.bottom_left), bottom_right: keep(last, c.bottom_right) },
+    }
+}
+
+/// A pane frame inside `corners`: its own corners (its radius, rounder where
+/// the container's are), and the corners its body (the terminal) reaches,
+/// inside its border and beside a header that stays in place.
+fn frame_corners(f: &PaneFrame, on: bool, corners: Corners<Pixels>) -> (Corners<Pixels>, Corners<Pixels>) {
+    let own = f.radius.map_or_else(Corners::default, |r| Corners::all(settings::z(r)));
+    let outer = max_corners(own, corners);
+    let border = pane_size::frame_border(f, on).map_or(0.0, |l| l.width);
+    let body = inner_corners(outer, settings::z(border), px(0.));
+    let body = match &f.header {
+        Some(h) if !h.hover() => child_corners(body, Axis::Column, usize::from(!h.bottom()), 2),
+        _ => body,
+    };
+    (outer, body)
 }
 
 fn remember_pane(history: &mut Vec<String>, id: &str) {
@@ -5695,7 +5922,7 @@ impl Render for AppWindow {
             || window.is_window_hovered();
         let focused = self.focused_path(window, cx);
         let mut rendered_dividers = HashSet::new();
-        let tree = self.render_node(&self.chrome, &focused, None, &mut rendered_dividers, cx);
+        let tree = self.render_node(&self.chrome, &focused, None, Corners::default(), &mut rendered_dividers, cx);
         let tree = self.window_frame(tree, window, cx);
         let overlays = self.render_overlays(window.viewport_size(), &mut rendered_dividers, cx);
         // GPUI drops a removed handle without sending its hover-leave callback.
@@ -5841,6 +6068,28 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_rounded_card_hands_its_inner_corners_to_the_children_on_its_edges() {
+        use super::{Axis, child_corners, inner_corners};
+        use gpui::Corners;
+        // The work card: radius 12, 1px border, no padding.
+        let card = inner_corners(Corners::all(px(12.)), px(1.), px(0.));
+        assert_eq!(card, Corners::all(px(11.)));
+        // DESIGN 5: inside 4px of padding the radius drops by 4; never below 0.
+        assert_eq!(inner_corners(Corners::all(px(12.)), px(0.), px(4.)), Corners::all(px(8.)));
+        assert_eq!(inner_corners(Corners::all(px(6.)), px(1.), px(8.)), Corners::all(px(0.)));
+        // Crumb above, terminal below: the terminal gets the bottom corners only.
+        let terminal = child_corners(card, Axis::Column, 1, 2);
+        assert_eq!(terminal, Corners { bottom_left: px(11.), bottom_right: px(11.), ..Default::default() });
+        assert_eq!(child_corners(card, Axis::Column, 0, 2), Corners { top_left: px(11.), top_right: px(11.), ..Default::default() });
+        // Split side by side: each pane keeps only its outer corner.
+        assert_eq!(child_corners(terminal, Axis::Row, 0, 2), Corners { bottom_left: px(11.), ..Default::default() });
+        assert_eq!(child_corners(terminal, Axis::Row, 1, 2), Corners { bottom_right: px(11.), ..Default::default() });
+        // A middle pane touches none; a lone one all of them.
+        assert_eq!(child_corners(terminal, Axis::Row, 1, 3), Corners::default());
+        assert_eq!(child_corners(card, Axis::Row, 0, 1), card);
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {
@@ -7891,6 +8140,158 @@ export default class Probe extends View {
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one
     /// that hands notifications to the system does). Unknown: the shipped toast.
+    /// Clipping is rectangular: a node filling a rounded card and a mod root
+    /// filling a framed overlay must round themselves, or their squares show
+    /// past the arcs. Real pixels (Linux CI renders with Vulkan in software).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_fills_a_rounded_card_or_overlay_keeps_inside_its_arc() {
+        in_own_process("corner_pixels");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn corner_pixels() {
+        use gpui::{AppContext as _, HeadlessAppContext};
+        use serde_json::json;
+        use std::sync::Arc;
+        if !running_alone("corner_pixels") {
+            return;
+        }
+        let fill = r##"import { View, div } from "gpui-kit";
+import { props } from "herdr";
+export default class Fill extends View {
+  render() {
+    const p = props();
+    if (!p.overlay) return div().id("fill").size_full();
+    return div().id("fill").size_full().flex_1().rounded(p.radius ?? 0).bg("#ffff00");
+  }
+}
+"##;
+        let layout = json!({ "id": "root", "type": "row", "background": "#0000ff", "padding": 20, "children": [
+            { "id": "card", "type": "column", "radius": 12, "background": "#ff0000", "border": { "width": 1, "color": "#ff0000" }, "children": [
+                // No mod in the card: the shown tab (none), so only the node paints.
+                { "id": "inner", "type": "block", "background": "#00ff00", "content": { "tab": "active" } },
+            ] },
+        ] });
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        let folder = home.join("mods/corner-fill");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+        std::fs::write(folder.join("main.js"), fill).unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
+
+        // The system's fonts too: kit defaults name some (DejaVu Sans Mono);
+        // the test reads no glyph pixels.
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new(crate::settings::DEFAULT_FONT));
+        gpui::TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), json!("test"));
+        let window = cx.open_window(size(px(400.), px(300.)), |window, cx| {
+            cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
+        }).unwrap();
+        let shot = |cx: &mut HeadlessAppContext| {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update_window(window.into(), |view, window, cx| {
+                    // The offline core's update error card would cover the window.
+                    view.downcast::<super::AppWindow>().unwrap().update(cx, |this, _| this.core_update_error_dismissed = crate::update::core().error);
+                    let _ = window.draw(cx);
+                }).unwrap();
+            }
+            cx.update_window(window.into(), |_, window, _| {
+                let (image, scale) = (window.render_to_image().unwrap(), window.scale_factor());
+                // Every 50 px, for a failure to show what was drawn.
+                let grid = (0..6).map(|r| (0..8).map(|c| format!("{:?}", &image.get_pixel(((c * 50 + 10) as f32 * scale) as u32, ((r * 50 + 10) as f32 * scale) as u32).0[..3])).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n");
+                (image, scale, grid)
+            }).unwrap()
+        };
+        let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
+        let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
+
+        // Whatever the app shows itself (What's new, the offline core's
+        // update error card) is out of the way.
+        cx.run_until_parked();
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                this.core_update_error_dismissed = crate::update::core().error;
+                this.update_ready = None;
+                for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+                    this.remove_overlay(&id, window, cx);
+                }
+            });
+        }).unwrap();
+        // The card: 20 px in, 1 px border; the green node fills inside it.
+        let (image, scale, mut grid) = shot(&mut cx);
+        cx.update_window(window.into(), |view, _, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            let this = view.read(cx);
+            for (slot, copy) in &this.copies {
+                grid.push_str(&format!("\n{slot}: {} {:?}", copy.root.is_some(), copy.error));
+            }
+            for n in this.chrome.walk() {
+                grid.push_str(&format!("\nnode {} {:?} bg {:?} at {:?}", n.id, n.content().map(|c| format!("{c:?}")), n.background.as_ref().map(|b| format!("{b:?}")), this.bounds.borrow().get(&n.id)));
+            }
+            grid.push_str(&format!("\noverlays {:?} core error {:?} layout {}", this.overlays.iter().map(|o| o.slot.clone()).collect::<Vec<_>>(), crate::update::core().error, this.layout_name));
+        }).unwrap();
+        let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+        assert!(green(at(60., 60.)), "the node fills the card: {:?}\n{}", at(60., 60.), grid);
+        for (x, y) in [(21.5, 21.5), (378.5, 21.5), (21.5, 278.5), (378.5, 278.5)] {
+            assert!(!green(at(x, y)), "the node's square shows past the card's arc at ({x}, {y}): {:?}", at(x, y));
+        }
+
+        // The dialog: 200×100 centered, 1 px frame; the mod's root fills it.
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<super::AppWindow>().unwrap();
+            view.update(cx, |this, cx| {
+                assert_eq!(this.layout_name, "test");
+                this.open_overlay("corner".into(), json!({ "kind": "dialog", "mod": "corner-fill", "width": 200, "height": 100 }), window, cx);
+            });
+        }).unwrap();
+        let (image, scale, grid) = shot(&mut cx);
+        let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+        assert!(yellow(at(200., 150.)), "the mod fills the overlay: {:?}\n{}", at(200., 150.), grid);
+        for (x, y) in [(101.5, 101.5), (298.5, 101.5), (101.5, 198.5), (298.5, 198.5)] {
+            assert!(!yellow(at(x, y)), "the mod's square shows past the overlay's arc at ({x}, {y}): {:?}", at(x, y));
+        }
+    }
+
+    #[test]
+    fn only_a_waiting_agent_nobody_looks_at_notifies_and_it_is_taken_back_when_stale() {
+        use super::{AlertRoute, alert_route, model::Alert, stale_notifications};
+        use serde_json::json;
+        use std::collections::{HashMap, HashSet};
+        assert_eq!(alert_route(Alert::Done, false, Some(true)), AlertRoute::None, "a finished agent only shows in the lists");
+        assert_eq!(alert_route(Alert::Blocked, true, Some(true)), AlertRoute::None, "looked at already");
+        assert_eq!(alert_route(Alert::Blocked, false, Some(true)), AlertRoute::System);
+        assert_eq!(alert_route(Alert::Blocked, false, Some(false)), AlertRoute::Toast, "no bundle or permission denied: in the app");
+        assert_eq!(alert_route(Alert::Blocked, false, None), AlertRoute::Toast, "not known yet: in the app");
+
+        let notified: HashSet<String> = ["t1", "t2", "t3", "t4"].map(String::from).into();
+        let live: HashMap<String, serde_json::Value> = [
+            ("t1", json!({ "status": "blocked" })),
+            ("t2", json!({ "status": "working" })),
+            ("t4", json!({ "status": "blocked" })),
+        ].into_iter().map(|(a, r)| (a.to_owned(), r)).collect();
+        let visible: HashSet<String> = ["t4"].map(String::from).into();
+        let mut stale = stale_notifications(&notified, &live, &visible, true);
+        stale.sort();
+        assert_eq!(stale, ["t2", "t3", "t4"], "stopped waiting, gone, looked at");
+        let mut stale = stale_notifications(&notified, &live, &visible, false);
+        stale.sort();
+        assert_eq!(stale, ["t2", "t3"], "shown in a window the person isn't in: still news");
+    }
+
     #[test]
     fn a_layout_s_toast_mod_gets_every_notification() {
         in_own_process("toast_window");

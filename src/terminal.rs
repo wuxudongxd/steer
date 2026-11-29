@@ -145,6 +145,12 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, cell font, bold weight, loaded fonts and ligature setting used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool),
+    /// The rounded corners of the card around this terminal that its
+    /// background reaches (`set_corners`): clipping is rectangular, so the
+    /// background is drawn rounded there instead of covering the card's arc.
+    corners: Corners<Pixels>,
+    /// The pointer is over the pane (the scroll thumb shows then).
+    pointer_in: bool,
 }
 
 pub struct TerminalView {
@@ -343,6 +349,8 @@ impl TerminalView {
                 track: None,
                 painted: Vec::new(),
                 painted_with: (0, Size::default(), font(""), 0, 0, false),
+                corners: Corners::default(),
+                pointer_in: false,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -662,9 +670,20 @@ impl TerminalView {
         }
     }
 
+    /// The rounded container's inner corners this terminal's edges touch
+    /// (zero where it doesn't). True when they changed, so it must repaint.
+    pub fn set_corners(&self, corners: Corners<Pixels>) -> bool {
+        let mut g = self.grid.borrow_mut();
+        let changed = g.corners != corners;
+        g.corners = corners;
+        changed
+    }
+
     /// The window puts this terminal on screen in the frame it's building.
-    pub fn mark_shown(&self) {
-        self.shown_in.set(FRAME.load(Ordering::Relaxed));
+    /// False when it was already put on screen in this frame (shown twice).
+    pub fn mark_shown(&self) -> bool {
+        let frame = FRAME.load(Ordering::Relaxed);
+        self.shown_in.replace(frame) != frame
     }
 
     /// A hidden pane cannot render its focus loss.
@@ -1362,6 +1381,13 @@ fn scrollbar_lane(bounds: Bounds<Pixels>, origin: Point<Pixels>, text_width: Pix
     let edge = bounds.origin.x + bounds.size.width;
     let left = (origin.x + text_width).min(edge - px(8.0)).max(bounds.origin.x);
     Bounds::new(point(left, origin.y), size(edge - left, height))
+}
+
+/// The thumb's width and left edge in its lane: inset from the card's inner
+/// edge (6 px, so it doesn't sit in the corner), never left of the lane.
+fn scrollbar_x(lane: Bounds<Pixels>) -> (Pixels, Pixels) {
+    let w = px(4.0);
+    (w, (lane.origin.x + lane.size.width - w - px(6.0)).max(lane.origin.x))
 }
 
 fn scrollbar_grab_at(top: f32, len: f32, y: f32) -> f32 {
@@ -2230,9 +2256,11 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
+    let corners = g.corners;
     drop(g);
 
-    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
+    // Rounded where the card around it is: a square fill would cover its arc.
+    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)).corner_radii(corners));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
     // Edges round to device pixels, so cells side by side meet without seams.
     let snap_box = |b: Bounds<Pixels>| {
@@ -2449,14 +2477,18 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             && let Some((top, len)) = scrollbar_thumb(sb.total, sb.offset, sb.len, track, f32::from(cell.height))
         {
             let lane = scrollbar_lane(bounds, origin, cell.width * f32::from(g.vt.cols), px(track));
-            let w = px(4.0);
-            let x = lane.origin.x + lane.size.width - w - px(2.0);
-            let color = crate::settings::color("muted");
-            let rail = Bounds::new(point(x + w / 2.0 - px(0.5), origin.y), size(px(1.0), px(track)));
-            window.paint_quad(fill(snap_box(rail), color.opacity(0.35)));
-            let thumb = Bounds::new(point(x, origin.y + px(top)), size(w, px(len)));
-            window.paint_quad(fill(snap_box(thumb), color).corner_radii(w / 2.0));
-            g.thumb = Some(Bounds::new(point(lane.origin.x, thumb.origin.y), size(lane.size.width, thumb.size.height)));
+            let (w, x) = scrollbar_x(lane);
+            // Quiet unless it's in use: drawn while the pointer is over the
+            // pane or the view is scrolled back, faint (the shell is quiet,
+            // DESIGN 1). It spans the text rows, which stay clear of the card's
+            // rounded corners (the padding is at least the corner radius).
+            if g.pointer_in || sb.offset + sb.len < sb.total {
+                let color = crate::settings::color("muted").opacity(0.4);
+                let thumb = Bounds::new(point(x, origin.y + px(top)), size(w, px(len)));
+                window.paint_quad(fill(snap_box(thumb), color).corner_radii(w / 2.0));
+            }
+            let thumb = Bounds::new(point(lane.origin.x, origin.y + px(top)), size(lane.size.width, px(len)));
+            g.thumb = Some(thumb);
             g.track = Some(lane);
         }
     }
@@ -2582,6 +2614,13 @@ impl Render for TerminalView {
             .relative()
             // Below 1, the layout's background shows through (cells a program colors stay solid).
             .bg(hsla(vt::theme().bg).opacity(crate::settings::get().terminal_opacity))
+            // Rounded where the card around it is (`set_corners`), as the grid paints.
+            .map(|mut d| {
+                let c = self.grid.borrow().corners;
+                let r = &mut d.style().corner_radii;
+                (r.top_left, r.top_right, r.bottom_right, r.bottom_left) = (Some(c.top_left.into()), Some(c.top_right.into()), Some(c.bottom_right.into()), Some(c.bottom_left.into()));
+                d
+            })
             .on_action(cx.listener(|this, a: &herdr_shell::action::ShellAction, window, cx| {
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
@@ -2608,11 +2647,21 @@ impl Render for TerminalView {
             .on_scroll_wheel(cx.listener(Self::scroll))
             .when(self.link.is_some(), |d| d.cursor_pointer())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                // The scroll thumb shows while the pointer is over the pane:
+                // repaint for it only when there is one.
+                let thumb = {
+                    let mut g = this.grid.borrow_mut();
+                    g.pointer_in = *hovered;
+                    let sb = g.vt.scrollbar();
+                    crate::settings::get().pane_scrollbars && !g.vt.alt_screen() && sb.total > sb.len
+                };
                 if !hovered {
                     this.grid.borrow_mut().hover = None;
-                    if this.link.is_some() {
+                    if this.link.is_some() || thumb {
                         cx.notify();
                     }
+                } else if thumb {
+                    cx.notify();
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -4124,6 +4173,82 @@ mod tests {
         }).unwrap();
     }
 
+    /// The card's rounded corners stay the card's: the terminal background
+    /// is drawn rounded where the window says it reaches them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_background_keeps_inside_the_cards_rounded_corners() {
+        use super::*;
+
+        struct Card(Entity<TerminalView>);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let grid = self.0.read(cx).grid.clone();
+                div().size_full().bg(rgb(0x00ff00)).child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                    paint_grid(bounds, &grid, false, window, cx);
+                }).size_full())
+            }
+        }
+
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        TextSystem::new(platform.clone()).add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+        ]).unwrap();
+        let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
+        let window = cx.open_window(size(px(160.), px(100.)), |window, cx| {
+            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (6, 3), cx));
+            view.read(cx).grid.borrow_mut().fit(6, 3, size(px(9.), px(18.)), window.scale_factor());
+            // A pane along the card's bottom: only its bottom corners are round.
+            let r = px(11.);
+            assert!(view.read(cx).set_corners(Corners { bottom_left: r, bottom_right: r, ..Default::default() }));
+            assert!(!view.read(cx).set_corners(Corners { bottom_left: r, bottom_right: r, ..Default::default() }), "unchanged corners need no repaint");
+            cx.new(|_| Card(view))
+        }).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            let image = window.render_to_image().unwrap();
+            let (w, h) = (image.width(), image.height());
+            let green = [0, 255, 0, 255];
+            // The padding above the first row: the terminal's background.
+            let terminal = image.get_pixel(w / 2, 1).0;
+            assert_ne!(terminal, green);
+            assert_eq!(image.get_pixel(0, h - 1).0, green, "bottom-left corner outside the arc is the card's");
+            assert_eq!(image.get_pixel(w - 1, h - 1).0, green, "bottom-right corner outside the arc is the card's");
+            assert_eq!(image.get_pixel(0, 0).0, terminal, "a corner the card doesn't round stays square");
+            assert_eq!(image.get_pixel(w - 1, 0).0, terminal);
+            assert_eq!(image.get_pixel(w / 2, h - 1).0, terminal, "the bottom edge between the corners is the terminal's");
+        }).unwrap();
+
+        // The whole view as the window shows it (`shown_terminal`): the
+        // view's own background must be rounded too, not only the grid's.
+        struct Shown(Entity<TerminalView>, Corners<Pixels>);
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                next_frame();
+                div().size_full().bg(rgb(0x00ff00)).child(crate::window::shown_terminal(&self.0, self.1, cx))
+            }
+        }
+        let r = px(11.);
+        let window = cx.open_window(size(px(160.), px(100.)), |_, cx| {
+            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t2".into(), (6, 3), cx));
+            cx.new(|_| Shown(view, Corners { bottom_left: r, bottom_right: r, ..Default::default() }))
+        }).unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        }
+        cx.update_window(window.into(), |_, window, _| {
+            let image = window.render_to_image().unwrap();
+            let (w, h) = (image.width(), image.height());
+            let green = [0, 255, 0, 255];
+            let terminal = image.get_pixel(w / 2, 1).0;
+            assert_ne!(terminal, green, "the view fills its place");
+            assert_eq!(image.get_pixel(0, h - 1).0, green, "the view's bottom-left corner outside the arc");
+            assert_eq!(image.get_pixel(w - 1, h - 1).0, green, "the view's bottom-right corner outside the arc");
+            assert_eq!(image.get_pixel(0, 0).0, terminal);
+        }).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn fallback_symbols_fit_their_terminal_cells_pixels() {
@@ -4773,6 +4898,17 @@ mod tests {
     }
 
     #[test]
+    fn the_scroll_thumb_keeps_off_the_cards_edge() {
+        use gpui::{point, px, size, Bounds};
+        // Wide padding: 6 px from the inner edge.
+        let (w, x) = super::scrollbar_x(Bounds::new(point(px(386.0), px(0.0)), size(px(14.0), px(100.0))));
+        assert_eq!(x + w, px(394.0));
+        // A lane narrower than that: the thumb stays in it.
+        let (_, x) = super::scrollbar_x(Bounds::new(point(px(392.0), px(0.0)), size(px(8.0), px(100.0))));
+        assert_eq!(x, px(392.0));
+    }
+
+    #[test]
     fn scrollbar_lane_survives_zero_and_small_padding_without_resizing() {
         use gpui::{point, px, size, Bounds};
         let bounds = Bounds::new(point(px(20.0), px(30.0)), size(px(400.0), px(200.0)));
@@ -5353,7 +5489,7 @@ mod tests {
         notifies.set(0);
 
         terminal.update(cx, |terminal, cx| {
-            terminal.mark_shown();
+            let _ = terminal.mark_shown();
             assert!(terminal.ingest([crate::hc::Stream::Data(b"hello output\r\n".to_vec())], cx));
         });
         assert_eq!(notifies.get(), 0, "output clock batches notifications until 33ms elapses");

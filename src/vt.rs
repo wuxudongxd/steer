@@ -70,6 +70,15 @@ fn preserves_graphics_color(text: &str) -> bool {
             0x2500..=0x259f | 0xe0b0..=0xe0d7 | 0x1fb00..=0x1fbff | 0x1cc00..=0x1cebf))
 }
 
+/// `readable`, but the theme's own text color (else its background) first, so
+/// a corrected color is never brighter than ordinary text.
+fn readable_in(fg: Rgb, bg: Rgb, minimum: f32, theme_fg: Rgb, theme_bg: Rgb) -> Rgb {
+    if minimum <= 1.0 || contrast(fg, bg) >= minimum {
+        return fg;
+    }
+    [theme_fg, theme_bg].into_iter().find(|c| contrast(*c, bg) >= minimum).unwrap_or_else(|| readable(fg, bg, minimum))
+}
+
 /// `fg`, or near-white / near-black when it would vanish into `bg`.
 fn readable(fg: Rgb, bg: Rgb, minimum: f32) -> Rgb {
     if minimum <= 1.0 || contrast(fg, bg) >= minimum {
@@ -552,6 +561,9 @@ pub struct Vt {
     placements_cache: RefCell<Option<Vec<Placement>>>,
     /// Whether the program wants win32 key events (Ghostty doesn't track it).
     pub win32: crate::win32_keys::Win32Input,
+    /// The last contrast correction: (fg, bg) → drawn fg. Neighbouring cells
+    /// share colors, so this spares the luminance math on most of a row.
+    readable_memo: Option<(Rgb, Rgb, Rgb)>,
 }
 
 /// What of the cursor a frame shows: (on screen, x, y, visible, style).
@@ -790,6 +802,7 @@ impl Vt {
                 seen_with: (0, 0),
                 placements_cache: RefCell::new(None),
                 win32: Default::default(),
+                readable_memo: None,
             };
             vt.apply_theme();
             vt
@@ -800,6 +813,7 @@ impl Vt {
     pub fn set_theme(&mut self, theme: Theme) {
         if self.theme != theme {
             self.theme = theme;
+            self.readable_memo = None;
             self.apply_theme();
             // Rows carry the theme's own colors too (the selection's).
             self.seen.clear();
@@ -1899,9 +1913,18 @@ impl Vt {
                 style.strikethrough = false;
             }
 
-            // Contrast adjustment is opt-in; graphics always keep their colors.
-            if self.theme.minimum_contrast > 1.0 && !preserves_graphics_color(&text) {
-                fg = readable(fg, bg.unwrap_or(self.theme.bg), self.theme.minimum_contrast);
+            // Contrast adjustment: graphics always keep their colors, and the
+            // theme's own text on its own background is the theme's choice.
+            if self.theme.minimum_contrast > 1.0 && !(fg == fg_default && bg.is_none()) && !preserves_graphics_color(&text) {
+                let under = bg.unwrap_or(self.theme.bg);
+                fg = match self.readable_memo {
+                    Some((f, b, out)) if f == fg && b == under => out,
+                    _ => {
+                        let out = readable_in(fg, under, self.theme.minimum_contrast, self.theme.fg, self.theme.bg);
+                        self.readable_memo = Some((fg, under, out));
+                        out
+                    }
+                };
             }
 
             let underline = match style.underline as GhosttySgrUnderline {
@@ -2460,10 +2483,22 @@ mod tests {
     }
 
     #[test]
-    fn program_colors_are_unchanged_by_default_and_contrast_reloads_live() {
+    fn corrected_text_takes_the_themes_own_colors_first() {
+        let (fg, bg) = (Rgb(0xd2, 0xd4, 0xd9), Rgb(0x10, 0x11, 0x14));
+        // Light-theme ink on the dark card: ordinary text, not brighter.
+        assert_eq!(readable_in(Rgb(0x16, 0x16, 0x1a), bg, 2.0, fg, bg), fg);
+        // On a cell background the theme's text can't read on, its background can.
+        assert_eq!(readable_in(Rgb(0xee, 0xee, 0x00), Rgb(0xff, 0xff, 0x40), 2.0, Rgb(0xff, 0xff, 0xff), bg), bg);
+        // Readable already: unchanged.
+        assert_eq!(readable_in(Rgb(0x80, 0x80, 0x88), bg, 2.0, fg, bg), Rgb(0x80, 0x80, 0x88));
+    }
+
+    #[test]
+    fn program_colors_are_unchanged_at_contrast_one_and_contrast_reloads_live() {
         let mut vt = Vt::new(8, 4);
-        let original = theme();
-        assert_eq!(original.minimum_contrast, 1.0);
+        assert_eq!(theme().minimum_contrast, crate::settings::MINIMUM_CONTRAST);
+        let original = Theme { minimum_contrast: 1.0, ..theme() };
+        vt.set_theme(original.clone());
         vt.write(b"\x1b[38;2;215;153;33;48;2;104;157;106m XX  \x1b[0m\r\n\x1b[38;5;178;48;5;72m XX  \x1b[0m\r\n\x1b[33;46m XX  \x1b[0m");
         let expected = [Rgb(215, 153, 33), Rgb(215, 175, 0), original.palette16[3]];
         let before = vt.frame();
@@ -2826,6 +2861,8 @@ mod tests {
     #[test]
     fn cells_carry_the_underline_style_and_its_color() {
         let mut vt = Vt::new(20, 6);
+        // Program colors as written (the near-black text below is on purpose).
+        vt.set_theme(Theme { minimum_contrast: 1.0, ..theme() });
         // Every way to ask for each style, one cell each.
         let styles = [
             ("4", Some(Underline::Single)),

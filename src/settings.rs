@@ -173,9 +173,66 @@ pub fn install_themes() {
 }
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
+    if name.starts_with("steer-") {
+        install_steer_theme(path, name, text);
+        return;
+    }
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
     if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
+    }
+}
+
+/// Fingerprints of every `steer-*.json` Steer shipped before this one (FNV-1a,
+/// as mods' installed.json): such a file is untouched and is upgraded.
+const PREVIOUS_STEER_THEMES: &[(&str, &str)] = &[
+    ("steer-dark", "8eaf4f54b0dd0e0c"),
+    ("steer-dark", "ebee1b942613d7e7"),
+    ("steer-light", "288261d6d13485dc"),
+];
+
+fn fingerprint(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    format!("{h:016x}")
+}
+
+static THEME_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Themes whose personal edits were moved aside on install (`<name>-edited`).
+pub fn take_theme_notes() -> Vec<String> {
+    std::mem::take(&mut *THEME_NOTES.lock().unwrap())
+}
+
+/// Steer's generated themes follow DESIGN.md: a file as Steer installed it
+/// (the fingerprint beside it, or a known older one) is replaced; one the
+/// person edited is kept as `<name>-edited.json` first, and they're told.
+fn install_steer_theme(path: &std::path::Path, name: &str, text: &str) {
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let marks_path = dir.join(".steer-installed.json");
+    let mut marks: BTreeMap<String, String> = std::fs::read_to_string(&marks_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now = fingerprint(text.as_bytes());
+    match std::fs::read(path) {
+        Ok(current) if current == text.as_bytes() => {}
+        Ok(current) => {
+            let seen = fingerprint(&current);
+            let ours = marks.get(name) == Some(&seen) || PREVIOUS_STEER_THEMES.iter().any(|(n, f)| *n == name && *f == seen);
+            if !ours {
+                let edited = (1..).map(|i| if i == 1 { format!("{name}-edited") } else { format!("{name}-edited-{i}") })
+                    .find(|n| !dir.join(format!("{n}.json")).exists()).unwrap();
+                if std::fs::rename(path, dir.join(format!("{edited}.json"))).is_err() {
+                    return;
+                }
+                THEME_NOTES.lock().unwrap().push(edited);
+            }
+            let _ = crate::persist::write_atomic(path, text.as_bytes());
+        }
+        Err(_) => {
+            let _ = crate::persist::write_atomic(path, text.as_bytes());
+        }
+    }
+    if marks.get(name) != Some(&now) {
+        marks.insert(name.to_owned(), now);
+        let _ = crate::persist::write_atomic(&marks_path, serde_json::to_string_pretty(&marks).unwrap_or_default() + "\n");
     }
 }
 
@@ -240,6 +297,34 @@ fn shipped_theme_upgrades_preserve_personal_edits() {
         std::fs::remove_file(&path).unwrap();
     }
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn steer_themes_upgrade_untouched_and_keep_edits_aside() {
+    let root = std::env::temp_dir().join(format!("herdr-steer-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("steer-dark.json");
+    let current = THEMES.iter().find(|(n, _)| *n == "steer-dark").unwrap().1;
+    let older = current.replace("\"popover\"", "\"popover_old\"");
+    // As installed by this build: an older build's file it recorded is upgraded.
+    std::fs::write(&path, &older).unwrap();
+    std::fs::write(root.join(".steer-installed.json"), format!(r#"{{"steer-dark":"{}"}}"#, fingerprint(older.as_bytes()))).unwrap();
+    install_theme(&path, "steer-dark", current);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current, "untouched: upgraded");
+    assert!(!root.join("steer-dark-edited.json").exists());
+    assert!(take_theme_notes().is_empty());
+    // The person edits it: the next install keeps the edit aside and says so.
+    let mine = current.replace("#ededef", "#abcdef");
+    std::fs::write(&path, &mine).unwrap();
+    install_theme(&path, "steer-dark", current);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+    assert_eq!(std::fs::read_to_string(root.join("steer-dark-edited.json")).unwrap(), mine, "edits survive as -edited");
+    assert_eq!(take_theme_notes(), ["steer-dark-edited"]);
+    // Unchanged since: nothing moves.
+    install_theme(&path, "steer-dark", current);
+    assert!(!root.join("steer-dark-edited-2.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -415,7 +500,9 @@ pub struct Person {
     #[serde(skip_serializing_if = "is_true")]
     pub pane_scrollbars: bool,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
-    pub minimum_contrast: f32,
+    /// Unset: Steer's `MINIMUM_CONTRAST`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_contrast: Option<f32>,
     /// macOS Option sends Alt shortcuts, or follows the keyboard layout.
     #[serde(skip_serializing_if = "OptionAsAlt::is_auto")]
     pub option_as_alt: OptionAsAlt,
@@ -483,7 +570,7 @@ impl Default for Person {
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
-            minimum_contrast: 1.0,
+            minimum_contrast: None,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
             theme: None,
@@ -555,6 +642,12 @@ impl Default for Sounds {
     }
 }
 
+/// Steer's terminal text contrast floor when settings.json doesn't set one.
+/// Text under it is drawn near-white or near-black (`vt::readable`), so this
+/// only catches text that would nearly vanish (dark output written under a
+/// light theme, read in the dark one), not program colors that are merely dim.
+pub const MINIMUM_CONTRAST: f32 = 2.0;
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -579,7 +672,7 @@ impl Default for Settings {
             terminal_opacity: 1.0,
             clipboard_write: true,
             copy_on_select: true,
-            minimum_contrast: 1.0,
+            minimum_contrast: MINIMUM_CONTRAST,
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
         }
@@ -624,7 +717,7 @@ impl Settings {
             sounds: person.sounds.clone(),
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
-            minimum_contrast: person.minimum_contrast,
+            minimum_contrast: person.minimum_contrast.unwrap_or(MINIMUM_CONTRAST),
             option_as_alt: person.option_as_alt,
         }
     }
@@ -722,12 +815,48 @@ pub fn load_person() -> Result<Person, String> {
     if !p.exists() {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
-    let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+    let text = read_migrated(&p)?;
     let person: Person = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if !(ZOOM_MIN..=ZOOM_MAX).contains(&person.zoom) {
         return Err(format!("zoom {} is outside {ZOOM_MIN}..{ZOOM_MAX}", person.zoom));
     }
     Ok(person)
+}
+
+/// settings.json's text, with the fixes it hadn't had written back (`migrate`).
+fn read_migrated(p: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    Ok(match migrate(&text) {
+        Some(migrated) => {
+            let _ = crate::persist::write_atomic(p, &migrated);
+            migrated
+        }
+        None => text,
+    })
+}
+
+/// Steer's one-time settings.json fixes already done, by name (kept beside
+/// the person's keys; writes keep keys `Person` doesn't own).
+const MIGRATIONS: &str = "steer_migrations";
+
+/// settings.json's text after the fixes it hasn't had yet, or None when it
+/// needs none (or isn't an object: `load_person` reports that).
+/// `minimum_contrast_default`: builds before Steer's contrast floor wrote
+/// `"minimum_contrast": 1` on every save, so a 1 from then isn't a choice;
+/// dropped once, so the default applies. A 1 set later stays.
+fn migrate(text: &str) -> Option<String> {
+    let mut raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
+    let done: Vec<String> = raw.get(MIGRATIONS).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if done.iter().any(|m| m == "minimum_contrast_default") {
+        return None;
+    }
+    if raw.get("minimum_contrast").and_then(serde_json::Value::as_f64) == Some(1.0) {
+        raw.remove("minimum_contrast");
+    }
+    let mut done = done;
+    done.push("minimum_contrast_default".into());
+    raw.insert(MIGRATIONS.into(), serde_json::json!(done));
+    serde_json::to_string_pretty(&raw).ok().map(|t| t + "\n")
 }
 
 /// The value of settings.json's own `telemetry`, read even when the file has
@@ -935,6 +1064,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_old_builds_contrast_of_one_is_dropped_once_and_a_later_one_stays() {
+        let old = r#"{"zoom":1,"minimum_contrast":1,"font_size":14}"#;
+        let migrated = migrate(old).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&migrated).unwrap();
+        assert!(v.get("minimum_contrast").is_none());
+        assert_eq!(v["font_size"], 14);
+        assert_eq!(v[MIGRATIONS], serde_json::json!(["minimum_contrast_default"]));
+        let person: Person = serde_json::from_str(&migrated).unwrap();
+        assert_eq!(Settings::compose(&person, &crate::layout::Look::default(), true).minimum_contrast, MINIMUM_CONTRAST);
+        assert_eq!(migrate(&migrated), None, "once");
+        // Chosen after the fix: kept, also through a save.
+        let chosen = r#"{"minimum_contrast":1,"steer_migrations":["minimum_contrast_default"]}"#;
+        assert_eq!(migrate(chosen), None);
+        let person: Person = serde_json::from_str(chosen).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&person_text(&person, chosen).unwrap()).unwrap();
+        assert_eq!(saved["minimum_contrast"], 1.0);
+        assert_eq!(saved[MIGRATIONS], serde_json::json!(["minimum_contrast_default"]), "saves keep the record");
+        // Any other value was a choice.
+        let v: serde_json::Value = serde_json::from_str(&migrate(r#"{"minimum_contrast":1.6}"#).unwrap()).unwrap();
+        assert_eq!(v["minimum_contrast"], 1.6);
+        // An unset floor isn't written back by a save.
+        let saved: serde_json::Value = serde_json::from_str(&person_text(&Person::default(), "{}").unwrap()).unwrap();
+        assert!(saved.get("minimum_contrast").is_none());
+        assert_eq!(migrate("[]"), None);
+    }
+
+    #[test]
+    fn the_contrast_migration_is_written_back_once() {
+        let dir = crate::test_tmp().join(format!("herdr-settings-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"zoom":1,"minimum_contrast":1}"#).unwrap();
+        let text = read_migrated(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "written back");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("minimum_contrast").is_none());
+        // The person picks 1 afterwards: the next start keeps it.
+        let mut v = v;
+        v["minimum_contrast"] = serde_json::json!(1);
+        let chosen = serde_json::to_string(&v).unwrap();
+        std::fs::write(&file, &chosen).unwrap();
+        assert_eq!(read_migrated(&file).unwrap(), chosen);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), chosen, "not rewritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zoom_writes_preserve_mod_preferences_and_clear_unset_app_fields() {
         let raw = r#"{"zoom":1,"font":"custom","telemetry":false,"worktrees":{"directory":"~/Developer/worktrees","future":true},"another_mod":{"enabled":true}}"#;
         let mut person: Person = serde_json::from_str(raw).unwrap();
@@ -1057,10 +1233,12 @@ mod tests {
     }
 
     #[test]
-    fn minimum_contrast_defaults_off_and_validates_the_ratio() {
+    fn minimum_contrast_defaults_to_steers_floor_and_validates_the_ratio() {
         let default: Person = serde_json::from_str("{}").unwrap();
-        assert_eq!(default.minimum_contrast, 1.0);
-        assert_eq!(Settings::default().minimum_contrast, 1.0);
+        assert_eq!(default.minimum_contrast, None);
+        assert_eq!(Settings::default().minimum_contrast, MINIMUM_CONTRAST);
+        assert_eq!(Settings::compose(&default, &crate::layout::Look::default(), true).minimum_contrast, MINIMUM_CONTRAST);
+        assert!(serde_json::to_value(&default).unwrap().get("minimum_contrast").is_none(), "an unset floor isn't written");
         for ratio in [1.0, 1.6, 21.0, 0.0, 21.1] {
             let person: Person = serde_json::from_value(serde_json::json!({"minimum_contrast": ratio})).unwrap();
             let settings = Settings::compose(&person, &crate::layout::Look::default(), true);
