@@ -8177,7 +8177,30 @@ export default class Fill extends View {
         let window = cx.open_window(size(px(400.), px(300.)), |window, cx| {
             cx.new(|cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx))
         }).unwrap();
-        cx.run_until_parked();
+        let shot = |cx: &mut HeadlessAppContext| {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+            }
+            cx.update_window(window.into(), |_, window, _| {
+                let (image, scale) = (window.render_to_image().unwrap(), window.scale_factor());
+                // Every 50 px, for a failure to show what was drawn.
+                let grid = (0..6).map(|r| (0..8).map(|c| format!("{:?}", &image.get_pixel(((c * 50 + 10) as f32 * scale) as u32, ((r * 50 + 10) as f32 * scale) as u32).0[..3])).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n");
+                (image, scale, grid)
+            }).unwrap()
+        };
+        let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
+        let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
+
+        // The card: 20 px in, 1 px border; the green node fills inside it.
+        let (image, scale, grid) = shot(&mut cx);
+        let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+        assert!(green(at(60., 60.)), "the node fills the card: {:?}\n{}", at(60., 60.), grid);
+        for (x, y) in [(21.5, 21.5), (378.5, 21.5), (21.5, 278.5), (378.5, 278.5)] {
+            assert!(!green(at(x, y)), "the node's square shows past the card's arc at ({x}, {y}): {:?}", at(x, y));
+        }
+
+        // The dialog: 200×100 centered, 1 px frame; the mod's root fills it.
         cx.update_window(window.into(), |view, window, cx| {
             let view = view.downcast::<super::AppWindow>().unwrap();
             view.update(cx, |this, cx| {
@@ -8185,27 +8208,12 @@ export default class Fill extends View {
                 this.open_overlay("corner".into(), json!({ "kind": "dialog", "mod": "corner-fill", "width": 200, "height": 100 }), window, cx);
             });
         }).unwrap();
-        for _ in 0..3 {
-            cx.run_until_parked();
-            cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        let (image, scale, grid) = shot(&mut cx);
+        let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+        assert!(yellow(at(200., 150.)), "the mod fills the overlay: {:?}\n{}", at(200., 150.), grid);
+        for (x, y) in [(101.5, 101.5), (298.5, 101.5), (101.5, 198.5), (298.5, 198.5)] {
+            assert!(!yellow(at(x, y)), "the mod's square shows past the overlay's arc at ({x}, {y}): {:?}", at(x, y));
         }
-        cx.update_window(window.into(), |_, window, _| {
-            let image = window.render_to_image().unwrap();
-            let scale = window.scale_factor();
-            let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
-            let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
-            let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
-            // The card: 20 px in, 1 px border; the green node fills inside it.
-            assert!(green(at(60., 60.)), "the node fills the card: {:?}", at(60., 60.));
-            for (x, y) in [(21.5, 21.5), (378.5, 21.5), (21.5, 278.5), (378.5, 278.5)] {
-                assert!(!green(at(x, y)), "the node's square shows past the card's arc at ({x}, {y}): {:?}", at(x, y));
-            }
-            // The dialog: 200×100 centered, 1 px frame; the mod's root fills it.
-            assert!(yellow(at(200., 150.)), "the mod fills the overlay: {:?}", at(200., 150.));
-            for (x, y) in [(101.5, 101.5), (298.5, 101.5), (101.5, 198.5), (298.5, 198.5)] {
-                assert!(!yellow(at(x, y)), "the mod's square shows past the overlay's arc at ({x}, {y}): {:?}", at(x, y));
-            }
-        }).unwrap();
     }
 
     #[test]
