@@ -74,7 +74,7 @@ herdr-shell 的 2 个失败与 Steer 无关：
 - 会话名在命令行直接 `steer run` 时取 Agent 名；经启动卡片且填写了任务时取任务名。
 - 本机装了 herdr 的 Revive mod，它通过各 CLI 的全局 hook 和 `~/.zshrc` 在新 shell 里恢复会话。为免同一终端恢复两次，`steer run` 给自己的终端打上 Revive 自带的 `revive.auto=off` 标签：这些终端由 Steer 恢复，Revive 里手动恢复仍可用，Revive 的文件不动。`steer resume` 也会给已有 Steer 存档的旧终端补上这个标签。
 - 11-29 PinGate 报告「agy 未走代理」：Antigravity CLI 安装器在 `~/.zshrc` 末尾加了 `export PATH="/opt/homebrew/bin:$PATH"`，把 `/opt/homebrew/bin/agy` 排到 PinGate 的 `~/.local/bin/agy` 前面；core 重建后 Revive 在两个没打标签的旧终端里用裸 `agy --conversation` 恢复，绕过了 PinGate。已停掉这两个进程，在那一行后面把 `~/.local/bin` 放回最前（备份 `~/.zshrc.bak-20261129-pingate`）。Steer 自己始终用 `~/.local/bin/agy`，缺失时拒绝启动。
-- 本机 oh-my-zsh 的「Would you like to update? [Y/n]」会挡住新终端里的第一条命令，这来自使用者自己的 zsh 配置。
+- 本机 oh-my-zsh 的「Would you like to update? [Y/n]」曾挡住新终端里的第一条命令。11-29 经使用者同意，在 `~/.zshrc` 里加了 `zstyle ':omz:update' mode disabled`（备份 `~/.zshrc.bak-20261129-omz`），需要时手动 `omz update`。
 
 ## 6. GitHub Actions
 
