@@ -149,10 +149,29 @@ fn without_email(v: &Value) -> Value {
 }
 
 /// Text with every email address replaced by "…": nothing Steer writes keeps one.
+/// What only looks like one stays: `git@github.com:org/repo` (an scp-style
+/// remote), `react@18.2.0` and `pkg@1.2.3-rc.1` (versions), `icon@2x.png`.
 pub fn scrub_emails(s: &str) -> String {
     static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+").unwrap());
-    re.replace_all(s, "…").into_owned()
+    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+))").unwrap());
+    re.replace_all(s, |c: &regex::Captures| {
+        let all = c.get(0).map_or("", |m| m.as_str());
+        let domain = c.get(1).map_or("", |m| m.as_str());
+        let tld = c.get(2).map_or("", |m| m.as_str());
+        let next = c.get(0).and_then(|m| s[m.end()..].chars().next());
+        let head = &domain[..domain.len().saturating_sub(tld.len() + 1)];
+        let labels: Vec<&str> = domain.split('.').collect();
+        let keep = tld.len() < 2
+            || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
+            // only user@host:path (scp-style); `me@corp.com: 明天` and `me@corp.com:明天` are mail
+            || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| ch.is_ascii_alphanumeric() || "~/._-".contains(ch)))
+            // name@2x.png, name@1.5x.jpg
+            || (head.len() > 1 && head.ends_with('x') && head[..head.len() - 1].chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
+            // pkg@1.2.3-rc.1: a version
+            || (labels.len() >= 3 && labels[..2].iter().all(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit())));
+        if keep { all.to_owned() } else { "…".to_owned() }
+    })
+    .into_owned()
 }
 
 /// The agent status herdr-core reports for a terminal (working, blocked,
@@ -492,15 +511,10 @@ fn rules_message(cfg: &Value, terminal: &str) -> String {
     rules(cfg, Some(terminal)).lines().collect::<Vec<_>>().join(" ")
 }
 
-const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
-
 /// Whether something other than the terminal's shell is in front
-/// (`hc get --json`'s foreground), as `archive`'s at_shell tells it.
+/// (`hc get --json`'s foreground): archive's at_shell, turned around.
 fn agent_runs(d: &Value) -> bool {
-    match d.get("foreground") {
-        None | Some(Value::Null) => false,
-        Some(fg) => !fg.get("name").and_then(Value::as_str).is_some_and(|n| SHELLS.contains(&n.trim_start_matches('-'))),
-    }
+    !crate::archive::at_shell(d)
 }
 
 /// The few rules a child session works by: herdr's skill, the permission the
@@ -898,35 +912,49 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let cfg = config();
+    let terminal = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty());
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // The shell (or program) that runs this, which outlives the agent, and the terminal's identity.
+    let origin = terminal.as_deref().map(crate::archive::origin).unwrap_or_default();
+    if let Some(t) = &terminal {
+        // Steer, not Revive, brings this terminal's agents back.
+        crate::archive::label_revive_off(t);
+    }
+    // Core re-running a lost child's command: go on with its conversation, send nothing.
+    let rerun = !resume && terminal.as_deref().is_some_and(|t| crate::archive::rerun_after_loss(t, agent, &origin));
+    resume |= rerun;
+    if resume && task.is_some() {
+        eprintln!("steer run: going on with the earlier conversation; the task is not sent again");
+    }
     // Claude Code takes the session id it will use: the archive knows it from the start.
     let session = (agent == "claude" && !resume).then(new_uuid);
-    // The shell that runs this (herdr's or the one typed into): it outlives the agent.
-    #[cfg(unix)]
-    let shell = Some(unsafe { libc::getppid() } as u32);
-    #[cfg(not(unix))]
-    let shell = None;
-    let terminal = std::env::var("HC_TERMINAL_ID").ok();
-    let mut resume_id = None;
-    if let Some(t) = &terminal {
-        // Revive, a herdr mod, also brings agents back from the shell's rc file.
-        // In a terminal Steer runs, Steer does it: Revive's own per-terminal
-        // switch keeps it from doing it twice. Resuming by hand in Revive stays.
-        let _ = std::process::Command::new(crate::core_bin::path()).args(["label", t, "revive.auto=off"]).output();
-        if resume {
-            resume_id = crate::archive::resumed_segment(t, shell).as_ref().and_then(crate::archive::native_id);
-        } else {
-            let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), shell);
+    // Going on with a conversation: the archive's, only if it was this agent's.
+    let resume_id = if resume { terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)) } else { None };
+    // Nothing automatic takes the folder's latest conversation (maybe another
+    // terminal's); a person resuming by hand still may.
+    if rerun && resume_id.is_none() {
+        if let Some(t) = &terminal {
+            crate::archive::end_lost_segment(t, agent);
         }
+        eprintln!("steer run: the lost conversation can't be found; not starting {agent} again");
+        return 1;
     }
-    let resume = resume.then_some(resume_id.as_deref());
-    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume) {
+    let resume_arg = resume.then_some(resume_id.as_deref());
+    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume_arg) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("steer run: {e}");
             return 1;
         }
     };
+    // Recorded once the start is known to be possible.
+    let started = terminal.as_deref().map(|t| {
+        if resume {
+            crate::archive::resumed_segment(t, agent, &cwd, &origin)
+        } else {
+            crate::archive::start_segment(t, agent, &cwd, session.as_deref(), &origin)
+        }
+    });
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
     // Only this agent's process (droid's PATH with its two scripts first).
@@ -940,17 +968,31 @@ pub fn run(args: &[String]) -> i32 {
             cmd.env_remove(k.as_ref());
         }
     }
+    // The agent replaces this process; a detached watcher ends its segment
+    // when it exits with its shell still there (the person quit it).
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::watch_agent(t, at, &origin);
+        }
         let e = cmd.exec();
         eprintln!("steer run: cannot start {}: {e}", launch.program);
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::end_segment(t, at);
+        }
         1
     }
     #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(e) => { eprintln!("steer run: cannot start {}: {e}", launch.program); 1 }
+    {
+        let code = match cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => { eprintln!("steer run: cannot start {}: {e}", launch.program); 1 }
+        };
+        if let (Some(t), Some(at)) = (&terminal, started) {
+            crate::archive::end_segment(t, at);
+        }
+        code
     }
 }
 
@@ -1309,6 +1351,14 @@ mod tests {
     fn emails_inside_text_are_scrubbed() {
         assert_eq!(scrub_emails("Signed in as a.b+c@mail.example.co (Pro)"), "Signed in as … (Pro)");
         assert_eq!(scrub_emails("Name <x@y.io>, path /a@b/c"), "Name <…>, path /a@b/c");
+        assert_eq!(scrub_emails("mail me@163.com or wu.x@corp.example.com."), "mail … or ….");
+        // What only looks like an address stays.
+        assert_eq!(scrub_emails("me@corp.com: 明天见"), "…: 明天见");
+        assert_eq!(scrub_emails("me@corp.com:明天见"), "…:明天见");
+        assert_eq!(scrub_emails("git@host.example.org:~/repo"), "git@host.example.org:~/repo");
+        for keep in ["git@github.com:org/repo.git", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
+            assert_eq!(scrub_emails(keep), keep);
+        }
     }
 
     fn plain(s: &str) -> String {

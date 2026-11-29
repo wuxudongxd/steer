@@ -100,6 +100,10 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Steer: the detached watcher `steer run` leaves behind (archive.rs), before anything else.
+    if args.get(1).map(String::as_str) == Some("watch-exit") {
+        std::process::exit(archive::watch_exit(&args[2..]));
+    }
     // Steer: `steer statusline <agent>` (the status line command of the sessions
     // Steer starts), first: the CLIs run it every few seconds.
     if args.get(1).map(String::as_str) == Some("statusline") {
