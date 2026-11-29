@@ -2,7 +2,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, theme, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, mono, repoStatus, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, mono, repoStatus, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
 
 const PAGE = "files";
 const CHEVRON = 12; // the folder chevron's box; a child row indents by it and the gap
@@ -281,7 +281,7 @@ export default class Files extends View {
       .when(Boolean(this.file), el => el.child(this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(Math.min(font.font_size ?? T.md.size, T.mono_md.size)).flex_1().min_h(0)
         : div().p(S.md).text_color(t.dim).child(this.fileError || "正在读取文件…"))
-        .child(h_flex().flex_none().h(Z.header).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+        .child(h_flex().flex_none().h(FOOTER).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
           .child(div().flex_1())
           .child(button(t, "open-editor", "在编辑器中打开", { iconName: "external-link", onClick: (_e, cx) => this.openInEditor(cx) }))));
   }

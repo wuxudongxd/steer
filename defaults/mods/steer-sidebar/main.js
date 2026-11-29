@@ -13,6 +13,8 @@ import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, se
 import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox } from "./kit.js";
 
 const WEEK = 7 * 86400000;
+// Settings fill the whole window (size "fill"); a host without "fill" ignores it and uses width / height.
+const SETTINGS = (page) => ({ mod: "steer-settings", kind: "window", key: "steer-settings", size: "fill", width: 960, height: 640, props: { page } });
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
 // The repo a git folder belongs to (worktrees share the main checkout's).
 function repoName(common) {
@@ -72,7 +74,7 @@ export default class Sidebar extends View {
     else if (c === "delegate" && terminal) openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal, cwd: pane.cwd } });
     else if (c === "settings" || c.startsWith("settings:")) {
       const page = c.split(":")[1] ?? "general";
-      openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640, props: { page } });
+      openOverlay(SETTINGS(page));
       if (c.includes(":")) run(`steer-settings.page:${page}`); // already open: turn to that page
     }
   }
@@ -339,6 +341,6 @@ export default class Sidebar extends View {
           .when(!searching && this.view() !== "inbox", (el) => el.child(button(t, "empty-new", "新建会话", { iconName: "plus",
             onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) })))]))
       .child(h_flex().h(Z.header).px(S.sm).items_center()
-        .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640 }) })));
+        .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay(SETTINGS("general")) })));
   }
 }

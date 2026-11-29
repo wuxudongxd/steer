@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, terminals, exec, readTextFile, theme, settings } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
 
 const PAGE = "changes";
 
@@ -391,7 +391,7 @@ export default class Changes extends View {
       .when(tab === "uncommitted" && this.files.length > 0, (el) => el.child(h_flex().flex_none().px(S.md).py(S.sm).gap(S.sm)
         .child(div().id("commit-message").flex_1().min_w(0).h(Z.control).px(S.sm + S.xxs).flex().items_center().rounded(RAD.md).bg(t.hover).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Input.new(this.input).h_full().text_size(T.sm.size).text_color(t.foreground)))))
-      .child(h_flex().flex_none().h(Z.header).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+      .child(h_flex().flex_none().h(FOOTER).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
         .child(h_flex().flex_1().min_w(0).gap(S.xs).text_size(T.sm.size).text_color(t.muted)
           .when(Boolean(this.root), (el) => el
             .child(div().flex_none().max_w(Z.drawer / 2).truncate().font_family(mono()).child(where ?? ""))

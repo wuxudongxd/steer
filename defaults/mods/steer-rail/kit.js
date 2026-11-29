@@ -12,6 +12,9 @@ export const S = tokens.spacing;
 export const R = tokens.radius;
 export const Z = tokens.size;
 export const T = tokens.type;
+/** A drawer footer's height: a button with 10 px above and below (artboard steer-workbench-ia .d-foot).
+ *  DESIGN.md has no token for it, so it is made of the button and spacing tokens. */
+export const FOOTER = Z.button + 2 * (S.sm + S.xxs);
 /** The monospace face: the person's terminal font (font_family takes one name). */
 export const mono = () => settings().font_family ?? "Menlo";
 

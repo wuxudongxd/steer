@@ -402,8 +402,8 @@ export default class Settings extends View {
       if (p.id === "agent" && !checking()) this.probe(cx);
       title = p.name; sub = p.sub; groups = this.loaded ? this.groups(t, p.id) : [];
     }
-    // The window's corners are rounded (radius.lg); its two halves round their outer corners to match.
-    const nav = v_flex().w(Z.sidebar - S.lg).flex_none().h_full().pt(S.lg).px(S.sm + S.xxs).pb(S.md).gap(S.xxs).bg(t.canvas ?? t.background).rounded_l(R.lg)
+    // The column sits on the window's own background; the top 40 px stay empty for macOS's window buttons.
+    const nav = v_flex().w(Z.sidebar - S.lg).flex_none().h_full().pt(S.xxl + S.sm).px(S.sm + S.xxs).pb(S.md).gap(S.xxs)
       .child(h_flex().id("back").h(Z.control).px(S.sm).gap(S.sm).items_center().rounded(R.md).cursor_pointer().text_size(T.md.size).text_color(t.muted)
         .hover((s) => s.text_color(t.foreground)).on_click(() => closeOverlay(props().overlay))
         .child(icon("arrow-left", 14, t.muted)).child("返回会话"))
@@ -419,7 +419,8 @@ export default class Settings extends View {
       .child(div().flex_1())
       .child(div().px(S.sm).text_size(T.sm.size).font_family(mono()).text_color(t.dim).child(this.version ? `Steer · herdr-app ${this.version.replace(/^steer\s*/, "")}` : ""));
     const empty = q && !groups.length ? div().text_size(T.md.size).text_color(t.dim).child("没有匹配的设置项") : null;
-    const body = v_flex().flex_1().min_w(0).h_full().bg(t.surface ?? t.background).rounded_r(R.lg)
+    // The page is a floating card (DESIGN 4: window_gap from the edges, radius.lg, a 1px border).
+    const body = v_flex().flex_1().min_w(0).h_full().bg(t.surface ?? t.background).rounded(R.lg).border_1().border_color(t.border).overflow_hidden()
       .child(v_flex().px(S.xl).pt(S.xl).pb(S.md).border_b_1().border_color(t.border)
         .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child(title))
         .child(div().text_size(T.md.size).text_color(t.muted).child(sub)))
@@ -429,8 +430,11 @@ export default class Settings extends View {
         .when(!this.loaded, (el) => el.child(div().text_size(T.sm.size).text_color(t.dim).child("正在读取设置…")))
         .children(groups.map((g, i) => this.group(t, g, i)))
         .when(Boolean(empty), (el) => el.child(empty)));
-    return h_flex().size_full().track_focus(this.handle)
+    // A full-window overlay has no frame of its own: paint the window's background. The corners
+    // stay just inside a framed window's radius, for a host that shows it as a framed window.
+    return h_flex().size_full().bg(t.canvas ?? t.background).rounded(R.lg - 1).track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(props().overlay); } })
-      .child(nav).child(body);
+      .child(nav)
+      .child(v_flex().flex_1().min_w(0).h_full().py(Z.window_gap).pr(Z.window_gap).child(body));
   }
 }

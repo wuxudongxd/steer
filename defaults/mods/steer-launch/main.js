@@ -99,7 +99,8 @@ export default class Launch extends View {
   render(cx) {
     const t = theme();
     const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
-    return v_flex().w_full().bg(t.popover).rounded(R.lg)
+    // No background of its own: the dialog frame paints `popover` with its rounded corners.
+    return v_flex().w_full()
       .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_center().justify_between()
         .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("新建会话"))
         .child(div().id("close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child(icon("x", 14, t.muted))))

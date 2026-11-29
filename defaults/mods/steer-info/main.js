@@ -17,7 +17,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { focused, panes, agents, terminals, spaces, shared, exec, hc, run, theme, appHome, readTextFile, openOverlay, checking } from "herdr";
 import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
-  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde } from "./kit.js";
+  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER } from "./kit.js";
 
 const PARTS = ["status", "segs", "git", "rules"];
 const hm = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 5) : "");
@@ -307,7 +307,7 @@ export default class Info extends View {
   }
 
   footer(t, children) {
-    return h_flex().flex_none().h(Z.header).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border).children(children);
+    return h_flex().flex_none().h(FOOTER).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border).children(children);
   }
 
   closeMenu(cx) { if (this.menu) { this.menu = false; this.menuClosedAt = Date.now(); cx.notify(); } }
@@ -385,7 +385,7 @@ export default class Info extends View {
           onClick: () => openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal: ctx.address, pane: ctx.pane?.pane } }) }),
       ]);
     }
-    const menu = this.menu && !ctx.child ? v_flex().id("menu").absolute().left(S.md).bottom(Z.header + S.xs).w(220).p(S.xs).rounded(R.md).bg(t.popover).border_1().border_color(t.input).shadow_md()
+    const menu = this.menu && !ctx.child ? v_flex().id("menu").absolute().left(S.md).bottom(FOOTER + S.xs).w(220).p(S.xs).rounded(R.md).bg(t.popover).border_1().border_color(t.input).shadow_md()
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .children([
         ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],

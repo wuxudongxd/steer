@@ -106,7 +106,8 @@ export default class Handoff extends View {
       : this.historyState === "failed" ? "无法统计历史" : "正在统计…";
     const steer = `${appHome()}/bin/steer`;
     const waiting = this.goWhenReady && this.historyState === "loading";
-    return v_flex().w_full().bg(t.popover).rounded(R.lg)
+    // No background of its own: the dialog frame paints `popover` with its rounded corners.
+    return v_flex().w_full()
       .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_start().justify_between()
         .child(v_flex()
           .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("交接给另一个 Agent"))

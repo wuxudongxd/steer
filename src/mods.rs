@@ -313,11 +313,15 @@ fn as_shipped(dir: &Path, files: &Files) -> bool {
             }
         }
     }
+    // gpui-shell writes these editor helpers when it loads a mod, and rewrites
+    // gpui-kit.d.ts for each build: they never say a mod was edited, even when
+    // an older install recorded them as shipped files.
+    let helper = |f: &str| matches!(f, "gpui-kit.d.ts" | "jsconfig.json");
     let mut found = Vec::new();
     walk(dir, dir, &mut found);
-    // gpui-shell writes these editor helpers when it loads a mod.
-    found.retain(|f| !matches!(f.as_str(), "gpui-kit.d.ts" | "jsconfig.json") || files.contains_key(f));
-    found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, files)
+    found.retain(|f| !helper(f));
+    let files: Files = files.iter().filter(|(f, _)| !helper(f)).map(|(f, h)| (f.clone(), h.clone())).collect();
+    found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, &files)
 }
 
 /// File path (inside the mod) to content fingerprint.
@@ -2095,6 +2099,13 @@ mod tests {
         std::fs::create_dir(dir.join(".vscode")).unwrap();
         std::fs::write(dir.join(".vscode/settings.json"), "{}").unwrap();
         assert!(as_shipped(&dir, &files));
+        // An install that recorded the helpers as shipped: rewritten ones are still as shipped.
+        let mut recorded = files.clone();
+        recorded.insert("gpui-kit.d.ts".into(), fingerprint(b"older build"));
+        recorded.insert("jsconfig.json".into(), fingerprint(b"older"));
+        assert!(as_shipped(&dir, &recorded));
+        std::fs::remove_file(dir.join("jsconfig.json")).unwrap();
+        assert!(as_shipped(&dir, &recorded));
         std::fs::write(dir.join("mine.js"), "c").unwrap();
         assert!(!as_shipped(&dir, &files));
         std::fs::remove_dir_all(&dir).unwrap();

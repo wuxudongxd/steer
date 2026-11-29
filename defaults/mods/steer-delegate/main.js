@@ -137,7 +137,8 @@ export default class Delegate extends View {
     const conflict = this.writable && !this.newWorktree;
     const task = this.task.value().trim();
     const preview = `hc run --bg --parent ${tid(this.terminal)}${this.inWorktree() ? " --cwd .worktrees/…" : ""} -- steer run ${this.agent} --child --task ${task ? "…" : "<子任务>"}`;
-    return v_flex().w_full().bg(t.popover).rounded(R.lg)
+    // No background of its own: the dialog frame paints `popover` with its rounded corners.
+    return v_flex().w_full()
       .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_start().justify_between()
         .child(v_flex()
           .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("委派子任务"))
