@@ -8138,7 +8138,7 @@ export default class Probe extends View {
         if !running_alone("corner_pixels") {
             return;
         }
-        let fill = r#"import { View, div } from "gpui-kit";
+        let fill = r##"import { View, div } from "gpui-kit";
 import { props } from "herdr";
 export default class Fill extends View {
   render() {
@@ -8146,7 +8146,7 @@ export default class Fill extends View {
     return div().id("fill").size_full().flex_1().rounded(p.radius ?? 0).bg(p.overlay ? "#ffff00" : "#00000000");
   }
 }
-"#;
+"##;
         let layout = json!({ "id": "root", "type": "row", "background": "#0000ff", "padding": 20, "children": [
             { "id": "card", "type": "column", "radius": 12, "background": "#ff0000", "border": { "width": 1, "color": "#ff0000" }, "children": [
                 { "id": "inner", "type": "block", "background": "#00ff00", "content": { "mod": "corner-fill" } },
