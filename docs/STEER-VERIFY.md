@@ -75,6 +75,7 @@ herdr-shell 的 2 个失败与 Steer 无关：
 - 本机装了 herdr 的 Revive mod，它通过各 CLI 的全局 hook 和 `~/.zshrc` 在新 shell 里恢复会话。为免同一终端恢复两次，`steer run` 给自己的终端打上 Revive 自带的 `revive.auto=off` 标签：这些终端由 Steer 恢复，Revive 里手动恢复仍可用，Revive 的文件不动。`steer resume` 也会给已有 Steer 存档的旧终端补上这个标签。
 - 11-29 PinGate 报告「agy 未走代理」：Antigravity CLI 安装器在 `~/.zshrc` 末尾加了 `export PATH="/opt/homebrew/bin:$PATH"`，把 `/opt/homebrew/bin/agy` 排到 PinGate 的 `~/.local/bin/agy` 前面；core 重建后 Revive 在两个没打标签的旧终端里用裸 `agy --conversation` 恢复，绕过了 PinGate。已停掉这两个进程，在那一行后面把 `~/.local/bin` 放回最前（备份 `~/.zshrc.bak-20261129-pingate`）。Steer 自己始终用 `~/.local/bin/agy`，缺失时拒绝启动。
 - 本机 oh-my-zsh 的「Would you like to update? [Y/n]」曾挡住新终端里的第一条命令。11-29 经使用者同意，在 `~/.zshrc` 里加了 `zstyle ':omz:update' mode disabled`（备份 `~/.zshrc.bak-20261129-omz`），需要时手动 `omz update`。
+- droid 每 60 秒无条件轮询两次：页脚 PR 状态 `gh pr view --json url,number,baseRefName`（gh 再跑 `git remote -v`、`git config --get-regexp`），以及自动化调度器探测暗唤醒的 `pmset -g systemstate`；droid 没有对应设置、参数或环境变量。Steer 启动的 droid 会话（新建、恢复、子 Agent 都走 `steer run`）只给该 droid 进程设置 `PATH=$STEER_HOME/run/droid-bin:$PATH`，目录里两个 0700 的 sh 脚本 `gh`、`pmset` 只按参数完全一致地应答这两条调用（gh 回「no pull requests found」退出 1，pmset 回 Power State 4），其余调用把自己的目录从 PATH 去掉（纯 sh 参数展开，不起额外进程）后原样交给真正的 gh / pmset；没装 gh 时照常报 `gh: command not found`、退出 127。其他 Agent、全局配置都不动。代价：droid 页脚不再显示 PR；droid 里的 Agent 自己执行的命令也继承这个 PATH，若恰好跑完全相同的 `gh pr view --json url,number,baseRefName` 也会得到「无 PR」。开关是 steer.json 的 `agents.droid.quiet_polls`（默认 true，写 false 则不放脚本）；设置页暂无对应行，需要时手改 steer.json。
 
 ## 6. GitHub Actions
 
