@@ -127,11 +127,19 @@ impl Drop for Staged {
     }
 }
 
+/// A test's own answers for exec, hc, readTextFile and writeTextFile: (name,
+/// first, second, third argument) -> Some(reply), or None for the shared fixture's.
+type Fake = Rc<dyn Fn(&str, &Value, &Value, &Value) -> Option<Result<Value, String>>>;
+
 #[derive(Default)]
 struct Calls {
     unexpected: Vec<String>,
+    /// Effects (run, openOverlay, ...) and every exec / hc / file call, in order.
     effects: Vec<(String, Vec<Value>)>,
     shared: BTreeMap<String, Value>,
+    /// What nextCommand() hands out, one per call; then it waits for ever.
+    commands: std::collections::VecDeque<String>,
+    fake: Option<Fake>,
 }
 
 fn updates(app: &str, core: &str) -> Value {
@@ -225,16 +233,34 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
-    module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+    let queue = calls.clone();
+    module = module.async_function("nextCommand", move |_| {
+        let next = queue.borrow_mut().commands.pop_front();
+        Ok(async move {
+            match next {
+                Some(command) => Ok(HostValue::from(command)),
+                None => std::future::pending().await,
+            }
+        })
+    });
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
         module = module.async_function(name, move |a| {
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
+            let second = a.get(1).map(from_host).unwrap_or(Value::Null);
+            let third = a.get(2).map(from_host).unwrap_or(Value::Null);
+            calls.borrow_mut().effects.push((name.into(), vec![first.clone(), second.clone(), third.clone()]));
+            let fake = calls.borrow().fake.clone();
+            if let Some(answer) = fake.and_then(|f| f(name, &first, &second, &third)) {
+                return Ok(std::future::ready(answer.map(|v| to_host(&v)).map_err(|e: String| HostError::new(e))));
+            }
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
                 // Steer's mods read their settings and the status lines' facts at start.
                 "readTextFile" if first == "/fixture/app/steer.json" || first.as_str().is_some_and(|p| p.starts_with("/fixture/app/run/status/") || p.starts_with("/fixture/app/sessions/")) => Some(Value::Null),
+                // Steer reads a folder's git directory from git's own files (steer-kit gitDirs).
+                "readTextFile" if first.as_str().is_some_and(|p| p.ends_with("/.git") || p.ends_with("/.git/HEAD")) => Some(Value::Null),
                 "readTextFile" => first
                     .as_str()
                     .and_then(|p| p.strip_prefix("/fixture/app/layouts/"))
@@ -251,6 +277,14 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                // The delegate card lists role templates once.
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("templates")) => {
+                    Some(json!({"code":0,"stdout":"","stderr":""}))
+                }
+                // The handoff card sizes the history.
+                "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host).and_then(|v| v.get(0).cloned()) == Some(json!("history")) => {
+                    Some(json!({"code":1,"stdout":"","stderr":"fixture: no history"}))
+                }
                 // The sidebar brings back agents lost with their shell.
                 "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host) == Some(json!(["resume", "--auto"])) => {
                     Some(json!({"code":0,"stdout":"{\"resumed\":[]}","stderr":""}))
@@ -260,6 +294,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                         && [
                             json!(["rev-parse", "--show-toplevel"]),
                             json!(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+                            json!(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]),
+                            json!(["status", "--porcelain"]),
                             json!(["status", "--porcelain=v2", "--branch"]),
                             json!(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"]),
                             json!(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"]),
@@ -1721,4 +1757,209 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
+}
+
+/// Loads a shipped mod with `commands` queued for its nextCommand() loop and
+/// `fake` answering its exec / hc / file calls, lets everything it started
+/// finish, then describes it once.
+fn drive(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    entry: &str,
+    values: BTreeMap<String, Value>,
+    commands: &[&str],
+    fake: Fake,
+) -> (String, Rc<RefCell<Calls>>) {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    {
+        let mut c = calls.borrow_mut();
+        c.commands = commands.iter().map(|c| c.to_string()).collect();
+        c.fake = Some(fake);
+    }
+    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), staged.0.join(entry), policy, window, cx).unwrap()
+    }).unwrap();
+    cx.run_until_parked();
+    let tree = window.update(cx, |_, window, cx| {
+        let tree = session.describe(window, cx).unwrap();
+        window.remove_window();
+        tree
+    }).unwrap();
+    cx.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{entry}: {:?}", calls.borrow().unexpected);
+    (tree, calls)
+}
+
+/// Wraps a test's answers (the bound gives the closure its argument types).
+fn fake(f: impl Fn(&str, &Value, &Value, &Value) -> Option<Result<Value, String>> + 'static) -> Fake {
+    Rc::new(f)
+}
+
+fn ran(code: i64, stdout: &str) -> Option<Result<Value, String>> {
+    Some(Ok(json!({"code": code, "stdout": stdout, "stderr": ""})))
+}
+
+/// The calls of one kind (exec, hc, writeTextFile, run, ...), in order.
+fn calls_of(calls: &Rc<RefCell<Calls>>, name: &str) -> Vec<Vec<Value>> {
+    calls.borrow().effects.iter().filter(|(n, _)| n == name).map(|(_, a)| a.clone()).collect()
+}
+
+#[gpui::test]
+fn steer_settings_write_keeps_unknown_keys(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    const ORIGINAL: &str = r#"{"custom":{"keep":1},"collab":{"max":3,"note":"mine"}}"#;
+    const ELSEWHERE: &str = r#"{"custom":{"keep":1},"collab":{"max":3,"note":"mine"},"added":"elsewhere"}"#;
+    for conflict in [false, true] {
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let (r, w) = (reads.clone(), writes.clone());
+        let fake = fake(move |name, first, _, _| match name {
+            "readTextFile" if first == "/fixture/app/steer.json" => {
+                r.set(r.get() + 1);
+                Some(Ok(json!(if conflict && r.get() > 1 { ELSEWHERE } else { ORIGINAL })))
+            }
+            "readTextFile" => Some(Ok(Value::Null)),
+            "writeTextFile" => {
+                w.set(w.get() + 1);
+                // Changed on disk since it was read: the first write is refused.
+                if conflict && w.get() == 1 { Some(Err("changed on disk".into())) } else { Some(Ok(Value::Null)) }
+            }
+            "exec" => ran(1, ""),
+            _ => None,
+        });
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("props".into(), json!({"overlay":"o1","page":"collab"}));
+        let (_, calls) = drive(cx, &staged, "mods/steer-settings", values, &["set:steer:collab.max=5"], fake);
+        let written = calls_of(&calls, "writeTextFile");
+        assert_eq!(written.len(), if conflict { 2 } else { 1 }, "{written:?}");
+        let last = written.last().unwrap();
+        assert_eq!(last[0], "/fixture/app/steer.json");
+        let saved: Value = serde_json::from_str(last[1].as_str().unwrap()).unwrap();
+        assert_eq!(saved["collab"]["max"], 5, "{saved}");
+        assert_eq!(saved["collab"]["note"], "mine", "unknown keys stay: {saved}");
+        assert_eq!(saved["custom"]["keep"], 1, "unknown keys stay: {saved}");
+        if conflict {
+            assert_eq!(saved["added"], "elsewhere", "the re-read keeps what changed on disk: {saved}");
+            assert_eq!(last[2], ELSEWHERE, "the second write expects the re-read text");
+        } else {
+            assert_eq!(last[2], ORIGINAL, "a write expects the text it read");
+        }
+    }
+}
+
+#[gpui::test]
+fn steer_launch_worktree_excludes_then_adds(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let fake = fake(|name, first, args, _| match name {
+        "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+        "exec" => ran(0, ""),
+        "readTextFile" => Some(Ok(Value::Null)),
+        _ => None,
+    });
+    let (tree, calls) = drive(cx, &staged, "mods/steer-launch", fixture(true, props(), updates("current", "current")), &["worktree", "go"], fake);
+    let effects = calls.borrow().effects.clone();
+    let at = |what: &str, f: &dyn Fn(&(String, Vec<Value>)) -> bool| effects.iter().position(f).unwrap_or_else(|| panic!("no {what}: {effects:?}\n{tree}"));
+    let exclude = at("exclude", &|(n, a)| n == "exec" && a[0] == "sh" && a[1][3] == "/fixture/project" && a[1][1].as_str().is_some_and(|s| s.contains("info/exclude")));
+    let add = at("worktree add", &|(n, a)| n == "exec" && a[0] == "git" && a[1][0] == "worktree" && a[1][1] == "add");
+    let space = at("space.new", &|(n, a)| n == "run" && a[0] == "space.new");
+    assert!(exclude < add && add < space, "exclude, then add, then start: {effects:?}");
+    let argv = &effects[add].1[1];
+    let dir = argv[2].as_str().unwrap();
+    let branch = argv[4].as_str().unwrap();
+    assert!(dir.starts_with("/fixture/project/.worktrees/steer-") && argv[3] == "-b", "{argv}");
+    assert!(branch.len() == "steer/1129-153012".len() && branch.starts_with("steer/"), "a branch to the second: {branch}");
+    let args = &effects[space].1[1];
+    assert_eq!(args["folder"], dir);
+    assert_eq!(args["argv"], json!(["/fixture/app/bin/steer", "run", "claude"]));
+    assert!(calls_of(&calls, "closeOverlay").len() == 1, "{effects:?}");
+}
+
+#[gpui::test]
+fn steer_delegate_respects_max_and_readonly(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let case = |config: &'static str, child: bool| {
+        let fake = fake(move |name, first, args, _| match name {
+            "readTextFile" if first == "/fixture/app/steer.json" => Some(Ok(json!(config))),
+            "readTextFile" => Some(Ok(Value::Null)),
+            "hc" if first[0] == "machine" => ran(0, r#"{"machines":[]}"#),
+            "hc" => ran(0, ""),
+            "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+            "exec" => ran(0, ""),
+            _ => None,
+        });
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("props".into(), json!({"overlay":"o1","terminal":"t1","cwd":"/fixture/project"}));
+        if child {
+            let mut ts = values["terminals"].as_array().unwrap().clone();
+            ts.push(json!({"address":"t3","name":"helper","title":"helper","argv":["codex"],"parent":"t1","labels":{},"state":"running","status":"working","report":{},"program":{"key":"codex","name":"Codex","icon":null,"tint":false,"tile":null,"color":null,"shell":false,"agent":true},"cwd":"/fixture/project"}));
+            values.insert("terminals".into(), Value::Array(ts));
+        }
+        (values, fake)
+    };
+    let runs = |calls: &Rc<RefCell<Calls>>| calls_of(calls, "hc").into_iter().filter(|a| a[0][0] == "run").collect::<Vec<_>>();
+    let worktree_adds = |calls: &Rc<RefCell<Calls>>| calls_of(calls, "exec").into_iter().filter(|a| a[0] == "git" && a[1][0] == "worktree").count();
+
+    // At the limit: nothing starts.
+    let (values, fake) = case(r#"{"collab":{"max":1}}"#, true);
+    let (tree, calls) = drive(cx, &staged, "mods/steer-delegate", values, &["task:补测试", "go"], fake);
+    assert!(runs(&calls).is_empty(), "{:?}", calls.borrow().effects);
+    assert!(tree.contains("协作规则最多 1 个"), "{tree}");
+
+    // Read-only by default: in the session's own folder, told not to change files, asked to report.
+    let (values, fake) = case("{}", false);
+    let (_, calls) = drive(cx, &staged, "mods/steer-delegate", values, &["task:看看对比度", "go"], fake);
+    let run = runs(&calls);
+    assert_eq!(run.len(), 1, "{:?}", calls.borrow().effects);
+    let argv: Vec<String> = run[0][0].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let cwd = argv.iter().position(|a| a == "--cwd").map(|i| argv[i + 1].clone());
+    assert_eq!(cwd.as_deref(), Some("/fixture/project"), "{argv:?}");
+    let task = argv.last().unwrap();
+    assert!(task.contains("只读") && task.contains("hc send t1"), "{task}");
+    assert_eq!(&argv[argv.iter().position(|a| a == "--").unwrap() + 1..argv.len() - 1], ["/fixture/app/bin/steer", "run", "codex", "--child", "--task"]);
+    assert_eq!(worktree_adds(&calls), 0);
+
+    // Writable, but the rules say no new worktree and no report: the current folder, no report sentence.
+    let (values, fake) = case(r#"{"collab":{"default_permission":"write","new_worktree":false,"report":false}}"#, false);
+    let (_, calls) = drive(cx, &staged, "mods/steer-delegate", values, &["task:改样式", "go"], fake);
+    let run = runs(&calls);
+    assert_eq!(run.len(), 1, "{:?}", calls.borrow().effects);
+    let argv: Vec<String> = run[0][0].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let cwd = argv.iter().position(|a| a == "--cwd").map(|i| argv[i + 1].clone());
+    assert_eq!(cwd.as_deref(), Some("/fixture/project"), "{argv:?}");
+    let task = argv.last().unwrap();
+    assert!(!task.contains("只读") && !task.contains("汇报"), "{task}");
+    assert_eq!(worktree_adds(&calls), 0);
+
+    // Writable with the default rules: a new worktree first.
+    let (values, fake) = case(r#"{"collab":{"default_permission":"write"}}"#, false);
+    let (_, calls) = drive(cx, &staged, "mods/steer-delegate", values, &["task:改样式", "go"], fake);
+    assert_eq!(worktree_adds(&calls), 1, "{:?}", calls.borrow().effects);
+    let run = runs(&calls);
+    let argv: Vec<String> = run[0][0].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let cwd = argv.iter().position(|a| a == "--cwd").map(|i| argv[i + 1].clone()).unwrap();
+    assert!(cwd.starts_with("/fixture/project/.worktrees/codex-"), "{argv:?}");
+}
+
+#[gpui::test]
+fn steer_handoff_go_calls_steer_handoff(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let fake = fake(|name, first, args, _| match name {
+        "readTextFile" if first.as_str().is_some_and(|p| p.ends_with("/sessions/t1/segments.json")) => Some(Ok(json!(r#"[{"agent":"claude","started":1700000000000}]"#))),
+        "readTextFile" => Some(Ok(Value::Null)),
+        "exec" if first == "/fixture/app/bin/steer" && args[0] == "history" => ran(0, r#"{"turns":3,"tokens":1200}"#),
+        "exec" => ran(0, ""),
+        _ => None,
+    });
+    let (tree, calls) = drive(cx, &staged, "mods/steer-handoff", fixture(true, props(), updates("current", "current")), &["to:codex", "go"], fake);
+    let handoffs: Vec<_> = calls_of(&calls, "exec").into_iter().filter(|a| a[0] == "/fixture/app/bin/steer" && a[1][0] == "handoff").collect();
+    assert_eq!(handoffs.len(), 1, "{:?}\n{tree}", calls.borrow().effects);
+    assert_eq!(handoffs[0][1], json!(["handoff", "t1", "codex"]));
+    assert_eq!(calls_of(&calls, "notify").len(), 1);
+    assert_eq!(calls_of(&calls, "closeOverlay").len(), 1);
 }

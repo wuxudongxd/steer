@@ -2,69 +2,155 @@
 // - a main session: its agent and model, sub-agents at a glance with the
 //   current rules, the collaboration log, its branch; footer "…" and 交接….
 // - a sub-agent (shown in its parent's pane): its parent, task, how it
-//   reports, agent, branch; footer 关闭 and 中断当前轮.
+//   reports, its permission, agent, branch; footer 关闭 and 中断当前轮.
 // Model, effort, context and quota come from the CLI's own status line JSON,
 // which `steer statusline` leaves in run/status/<terminal>.json. Nothing else.
+//
+// Nothing here runs on a timer. What the panel shows is re-read when it
+// changes: the status line file and the session's segments when their folder
+// changes, the branch and how far ahead it is when the git HEAD or refs
+// change, steer.json when Settings saves it, everything when another session
+// is shown. While the panel is hidden or the window is behind, changes are
+// only noted, and read once it is on screen again.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { focused, panes, agents, terminals, spaces, shared, exec, hc, run, theme, appHome, readTextFile, openOverlay, closeOverlay, checking } from "herdr";
-import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, ago } from "./kit.js";
+import { focused, panes, agents, terminals, spaces, shared, exec, hc, run, theme, appHome, readTextFile, openOverlay, checking } from "herdr";
+import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
+  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde } from "./kit.js";
 
-const NAMES = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", droid: "droid", devin: "Devin" };
+const PARTS = ["status", "segs", "git", "rules"];
 const hm = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 5) : "");
+const day = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}-${d.getDate()} ${hm(ms)}`; };
+const fileOf = (address) => address.replace("/", "_");
+
+// The branch a worktree branch came from, from git's own files (no git process):
+// its upstream (the repo config), else the main checkout's branch, else main / master.
+async function baseOf(dirs, branch) {
+  const config = await readTextFile(`${dirs.commonDir}/config`).catch(() => null);
+  const section = config?.split(/^\s*\[/m).find((s) => s.startsWith(`branch "${branch}"]`));
+  const remote = section?.match(/^\s*remote\s*=\s*(.+)$/m)?.[1]?.trim();
+  const merge = section?.match(/^\s*merge\s*=\s*refs\/heads\/(.+)$/m)?.[1]?.trim();
+  if (remote && merge) return remote === "." ? merge : `${remote}/${merge}`;
+  const main = dirs.commonDir !== dirs.gitDir ? await headBranch(dirs.commonDir) : null;
+  if (main && main !== branch) return main;
+  const packed = await readTextFile(`${dirs.commonDir}/packed-refs`).catch(() => null);
+  for (const line of ["main", "master"]) {
+    if (line === branch) continue;
+    if (await readTextFile(`${dirs.commonDir}/refs/heads/${line}`).catch(() => null)) return line;
+    if (packed?.includes(` refs/heads/${line}\n`)) return line;
+  }
+  return null;
+}
 
 export default class Info extends View {
   init(_props, cx) {
     this.status = {}; // terminal -> its last status-line facts
     this.git = {};    // cwd -> { branch, base, ahead }
-    this.rules = null;
+    this.bases = new Map(); // cwd \0 branch -> base | null
+    this.rules = null; this.rulesText = undefined; this.rulesBroken = false;
     this.segs = {};   // terminal -> its agent segments (sessions/<t>/segments.json)
-    this.menu = false;
-    if (checking()) return;
-    this.refresh(cx);
-    cx.timer.every(4000, (cx) => this.refresh(cx));
+    this.menu = false; this.menuClosedAt = 0;
+    this.confirmKill = null;
+    this.key = null; this.rev = undefined;
+    this.stale = new Set();
+    this.inflight = new Set(); this.again = new Set();
+    this.watches = [];
+    this.handle = cx.focus_handle();
   }
 
-  refresh(cx) {
+  visible() { return windowActive() && panelShown("info"); }
+
+  refresh(cx, parts) {
     const ctx = this.context();
-    if (!ctx.address) return;
+    if (!ctx.address || checking()) return;
+    if (!this.visible()) { for (const p of parts) this.stale.add(p); return; }
+    for (const part of parts) this.load(cx, ctx, part);
+  }
+
+  // One read of a part at a time; a change while it runs asks for one more.
+  load(cx, ctx, part) {
+    const key = `${part}\0${ctx.address}\0${ctx.cwd}`;
+    if (this.inflight.has(key)) { this.again.add(key); return; }
+    this.inflight.add(key);
     cx.spawn(async (cx) => {
-      let changed = false;
-      const text = await readTextFile(`${appHome()}/run/status/${ctx.address.replace("/", "_")}.json`).catch(() => null);
-      const info = text ? JSON.parse(text) : null;
-      if (JSON.stringify(info) !== JSON.stringify(this.status[ctx.address])) { this.status[ctx.address] = info; changed = true; }
-      if (ctx.cwd) {
-        const g = await this.gitOf(ctx.cwd);
-        if (JSON.stringify(g) !== JSON.stringify(this.git[ctx.cwd])) { this.git[ctx.cwd] = g; changed = true; }
-      }
-      const segText = await readTextFile(`${appHome()}/sessions/${ctx.address.replace("/", "_")}/segments.json`).catch(() => null);
-      const segs = segText ? JSON.parse(segText) : [];
-      if (JSON.stringify(segs) !== JSON.stringify(this.segs[ctx.address])) { this.segs[ctx.address] = segs; changed = true; }
-      if (!this.rules) {
-        const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
-        const c = cfg.collab ?? {};
-        const allowed = (c.allowed?.length ? c.allowed : ["codex", "claude"]).map((k) => NAMES[k] ?? k).join(" / ");
-        this.rules = `规则：${allowed} · 最多 ${c.max ?? 3} 个 · ${c.new_worktree === false ? "可写不限目录" : "可写须新建 worktree"}`;
-        changed = true;
-      }
-      if (changed) cx.notify();
+      try {
+        do {
+          this.again.delete(key);
+          if (await this.read(part, ctx)) cx.notify();
+        } while (this.again.has(key));
+      } finally { this.inflight.delete(key); }
     });
   }
 
+  async read(part, ctx) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    if (part === "status") {
+      const { value } = await readJson(`${appHome()}/run/status/${fileOf(ctx.address)}.json`, null);
+      if (same(value, this.status[ctx.address])) return false;
+      this.status[ctx.address] = value; return true;
+    }
+    if (part === "segs") {
+      const { value } = await readJson(`${appHome()}/sessions/${fileOf(ctx.address)}/segments.json`, []);
+      const segs = Array.isArray(value) ? value : [];
+      if (same(segs, this.segs[ctx.address])) return false;
+      this.segs[ctx.address] = segs; return true;
+    }
+    if (part === "git") {
+      if (!ctx.cwd) return false;
+      const g = await this.gitOf(ctx.cwd);
+      if (same(g, this.git[ctx.cwd])) return false;
+      this.git[ctx.cwd] = g; return true;
+    }
+    // rules: steer.json, re-read when it may have changed (compare the text).
+    const { value: cfg, broken, text } = await readJson(steerJson(), {});
+    if (text === this.rulesText && this.rules !== null) return false;
+    this.rulesText = text; this.rulesBroken = broken;
+    const c = cfg?.collab ?? {};
+    const allowed = (Array.isArray(c.allowed) && c.allowed.length ? c.allowed : ["codex", "claude"]).map((k) => agentByKey(k)?.name ?? k).join(" / ");
+    this.rules = `规则：${allowed} · 最多 ${c.max ?? 3} 个 · ${c.new_worktree === false ? "可写不限目录" : "可写须新建 worktree"}`;
+    return true;
+  }
+
+  // Branch from HEAD; base from git's files (cached per branch); ahead is the one git process.
   async gitOf(cwd) {
-    const g = async (args) => (await exec("git", args, { cwd }).catch(() => null))?.stdout?.trim() || null;
-    const branch = await g(["branch", "--show-current"]);
+    const dirs = await gitDirs(cwd);
+    const branch = dirs ? await headBranch(dirs.gitDir) : null;
     if (!branch) return { branch: null };
-    const up = await g(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
-    // Where a worktree branch came from: its upstream, else the main checkout's branch.
-    const main = await g(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    const mainBranch = main ? (await exec("git", ["branch", "--show-current"], { cwd: main.replace(/\/\.git$/, "") }).catch(() => null))?.stdout?.trim() : null;
-    // Else the repo's main line: main or master, whichever it has.
-    const line = (await g(["rev-parse", "--verify", "--quiet", "main"])) ? "main" : (await g(["rev-parse", "--verify", "--quiet", "master"])) ? "master" : null;
-    const base = up || (mainBranch && mainBranch !== branch ? mainBranch : (line && line !== branch ? line : null));
-    const ahead = base ? await g(["rev-list", "--count", `${base}..HEAD`]) : null;
-    return { branch, base, ahead: ahead ? Number(ahead) : null };
+    const key = `${cwd}\0${branch}`;
+    if (!this.bases.has(key)) this.bases.set(key, await baseOf(dirs, branch));
+    const base = this.bases.get(key);
+    const r = base ? await exec("git", ["--no-optional-locks", "rev-list", "--count", `${base}..HEAD`], { cwd }).catch(() => null) : null;
+    const ahead = r?.code === 0 ? Number(r.stdout.trim()) : null;
+    return { branch, base, ahead };
+  }
+
+  // Follows the shown session's files and git folder until another one is shown.
+  watchContext(ctx, cx) {
+    for (const w of this.watches) w.stop();
+    this.watches = [];
+    if (!ctx.address || checking()) return;
+    const key = this.key;
+    const mine = (paths, f) => paths.some(f);
+    const statusFile = `/${fileOf(ctx.address)}.json`;
+    this.watches.push(watchLoop(cx, `${appHome()}/run/status`, (paths, cx) => {
+      if (this.key === key && mine(paths, (p) => p.endsWith(statusFile) || p.endsWith("/run/status"))) this.refresh(cx, ["status"]);
+    }));
+    this.watches.push(watchLoop(cx, `${appHome()}/sessions/${fileOf(ctx.address)}`, (paths, cx) => {
+      if (this.key === key && mine(paths, (p) => p.endsWith("/segments.json") || p.endsWith(`/${fileOf(ctx.address)}`))) this.refresh(cx, ["segs"]);
+    }));
+    if (!ctx.cwd) return;
+    cx.spawn(async (cx) => {
+      const dirs = await gitDirs(ctx.cwd);
+      if (!dirs || this.key !== key) return;
+      const onGit = (root) => (paths, cx) => {
+        if (this.key !== key || !touchesRefs(paths, root)) return;
+        for (const k of [...this.bases.keys()]) if (k.startsWith(`${ctx.cwd}\0`)) this.bases.delete(k);
+        this.refresh(cx, ["git"]);
+      };
+      this.watches.push(watchLoop(cx, dirs.gitDir, onGit(dirs.gitDir)));
+      if (dirs.commonDir !== dirs.gitDir) this.watches.push(watchLoop(cx, `${dirs.commonDir}/refs`, onGit(`${dirs.commonDir}/refs`)));
+    });
   }
 
   // Which session the panel describes: the shown one, or the sub-agent shown in its pane.
@@ -81,11 +167,11 @@ export default class Info extends View {
   }
 
   card(t, children) {
-    return v_flex().mx(S.md).mb(S.sm + 2).px(S.md + 2).py(S.xs + 2).rounded(R.lg).border_1().border_color(t.input).children(children);
+    return v_flex().mx(S.md).mb(S.sm + S.xxs).px(S.md + S.xxs).py(S.xs + S.xxs).rounded(R.lg).border_1().border_color(t.input).children(children);
   }
 
   kv(t, k, v, { mono: isMono = false, last = false, link = null } = {}) {
-    return h_flex().h(34).items_center().justify_between().gap(S.md).text_size(T.md.size)
+    return h_flex().h(Z.row - S.xxs).items_center().justify_between().gap(S.md).text_size(T.md.size)
       .when(!last, (el) => el.border_b_1().border_color(t.border))
       .child(div().flex_none().text_color(t.muted).child(k))
       .child(v === null || v === undefined || v === ""
@@ -98,7 +184,7 @@ export default class Info extends View {
 
   // "Codex · 可写 · ui-kit-badge": only what is known (an agent Steer knows, a worktree).
   detail(e) {
-    const agent = agentOf({ key: e.program }, null)?.name;
+    const agent = agentByKey(e.program)?.name;
     const wt = e.cwd?.includes("/.worktrees/") ? `可写 · ${e.cwd.split("/").pop()}` : null;
     return [agent, wt].filter(Boolean).join(" · ");
   }
@@ -110,35 +196,48 @@ export default class Info extends View {
   basic(t, ctx, agent) {
     const st = this.status[ctx.address];
     const status = agent?.status ?? ctx.term?.status;
+    const segs = this.segs[ctx.address] ?? [];
+    const seg = segs[segs.length - 1];
     const ctxLine = st?.context_used != null
       ? `${st.context_used}%${st.context_size ? ` · ${Math.round(st.context_size * st.context_used / 100000)}K / ${Math.round(st.context_size / 1000).toLocaleString()}K` : ""}`
       : null;
     return this.card(t, [
-      this.kv(t, "Agent", h_flex().gap(S.xs + 2).items_center().child(tag(t, agent?.program ?? ctx.term?.program, agent?.app)).child(div().text_color(t.foreground).child(this.agentName(agent?.program ?? ctx.term?.program, agent?.app)))),
+      this.kv(t, "Agent", h_flex().gap(S.xs + S.xxs).items_center().child(tag(t, agent?.program ?? ctx.term?.program, agent?.app)).child(div().text_color(t.foreground).child(this.agentName(agent?.program ?? ctx.term?.program, agent?.app)))),
       this.kv(t, "模型", st?.model ?? null),
       this.kv(t, "状态", status && status !== "unknown" ? (() => {
         // Looking turns herdr's done into idle; the turn still finished, as the status line says.
         const shown = status === "idle" && st?.state === "done" ? "done" : status;
-        return h_flex().gap(S.xs + 2).items_center().child(statusMark(t, shown)).child(div().text_color(t.foreground).child(WORD[shown] ?? shown));
+        return h_flex().gap(S.xs + S.xxs).items_center().child(statusMark(t, shown)).child(div().text_color(t.foreground).child(WORD[shown] ?? shown));
       })() : null),
       this.kv(t, "上下文", ctxLine, { mono: true }),
       ...(st?.quota?.length ? [this.kv(t, "额度", st.quota.join(" · "), { mono: true })] : []),
+      this.kv(t, "开始时间", seg?.started ? day(seg.started) : null, { mono: true }),
+      this.kv(t, "会话 ID", seg?.native ?? null, { mono: true }),
       this.kv(t, "终端", tid(ctx.address), { mono: true, last: true }),
     ]);
   }
 
-  summary(t, kids) {
+  summary(t, address, kids) {
     const n = (s) => kids.filter((k) => k.status === s).length;
-    const item = (s, label) => h_flex().gap(S.xs + 2).items_center().text_size(T.md.size).text_color(t.foreground).child(statusMark(t, s)).child(label);
+    const item = (s, label) => h_flex().gap(S.xs + S.xxs).items_center().text_size(T.md.size).text_color(t.foreground).child(statusMark(t, s)).child(label);
+    // Every child this session delegated (the log keeps the ended ones), and
     // 已汇报: a child that finished (its done in the log, or ended), not one still starting.
-    const reported = new Set(((shared("steer.log") ?? {})[this.context().address] ?? []).filter((e) => e.kind === "done").map((e) => e.child));
-    const done = kids.filter((k) => k.status === "done" || k.state === "finished" || (k.status !== "working" && k.status !== "blocked" && reported.has(k.address))).length;
+    const log = (shared("steer.log") ?? {})[address] ?? [];
+    const reported = new Set(log.filter((e) => e.kind === "done").map((e) => e.child));
+    const ever = new Set([...log.filter((e) => e.kind === "delegate" && e.parent === address).map((e) => e.child), ...kids.map((k) => k.address)]);
+    const live = new Map(kids.map((k) => [k.address, k]));
+    const done = [...ever].filter((a) => {
+      const k = live.get(a);
+      if (!k) return true; // ended: done with its work either way
+      return k.status === "done" || k.state === "finished" || (k.status !== "working" && k.status !== "blocked" && reported.has(a));
+    }).length;
     return this.card(t, [
-      h_flex().h(34).items_center().justify_between().text_size(T.md.size)
-        .child(div().text_color(t.muted).child("子 Agent")).child(div().font_family(mono()).text_color(t.muted).child(String(kids.length))),
-      h_flex().gap(S.md + 2).pb(S.xs + 2)
+      h_flex().h(Z.row - S.xxs).items_center().justify_between().text_size(T.md.size)
+        .child(div().text_color(t.muted).child("子 Agent")).child(div().font_family(mono()).text_color(t.muted).child(String(ever.size))),
+      h_flex().gap(S.md + S.xxs).pb(S.xs + S.xxs)
         .child(item("working", `运行中 ${n("working")}`)).child(item("blocked", `待确认 ${n("blocked")}`)).child(item("done", `已汇报 ${done}`)),
-      div().pb(S.sm).text_size(T.sm.size).font_family(mono()).text_color(t.dim).child(this.rules ?? ""),
+      div().pb(S.sm).text_size(T.sm.size).text_color(this.rulesBroken ? t.blocked : t.dim)
+        .child(this.rulesBroken ? `${tilde(steerJson())} 不是有效的 JSON，这里按默认设置` : (this.rules ?? "")),
     ]);
   }
 
@@ -157,24 +256,26 @@ export default class Info extends View {
       return true;
     });
     const entries = [...raw, ...handoffs].sort((a, b) => a.at - b.at);
+    const name = (k) => agentByKey(k)?.name ?? k;
+    const id = (a) => div().font_family(mono()).text_color(t.dim).child(` ${tid(a)}`);
     const rows = entries.slice(-12).map((e, i) => {
-      const who = `${tid(e.parent)}`;
-      const text = e.kind === "delegate" ? [div().child(`${who} 委派 `), div().font_semibold().child(e.name), div().font_family(mono()).text_color(t.dim).child(` ${tid(e.child)}`)]
-        : e.kind === "handoff" ? [div().child(`${tid(e.child)} 交接：${NAMES[e.from] ?? "Agent"} → `), div().font_semibold().child(NAMES[e.to] ?? e.to)]
-        : e.kind === "blocked" ? [div().child(`${tid(e.child)} 待确认：${e.name}`)]
-        : [div().child(`${tid(e.child)} 已完成：${e.name}`)];
+      const text = e.kind === "delegate" ? [div().font_family(mono()).child(tid(e.parent)), div().child(" 委派 "), div().font_semibold().child(e.name), id(e.child)]
+        : e.kind === "handoff" ? [div().font_family(mono()).child(tid(e.child)), div().child(` 交接：${name(e.from) ?? "Agent"} → `), div().font_semibold().child(name(e.to))]
+        : e.kind === "blocked" ? [div().font_family(mono()).child(tid(e.child)), div().child(` 待确认：${e.name}`)]
+        : [div().font_family(mono()).child(tid(e.child)), div().child(` 已完成：${e.name}`)];
       const mark = e.kind === "delegate" || e.kind === "handoff" ? "working" : e.kind;
-      return h_flex().id(`log-${i}`).py(S.xs + 2).gap(S.sm + 2).items_start().text_size(T.md.size)
+      return h_flex().id(`log-${i}`).py(S.xs + S.xxs).gap(S.sm + S.xxs).items_start().text_size(T.md.size)
         .when(i < Math.min(entries.length, 12) - 1, (el) => el.border_b_1().border_color(t.border))
-        .child(div().flex_none().w(40).font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(hm(e.at)))
-        .child(div().pt(3).child(statusMark(t, mark)))
+        .child(div().flex_none().w(S.xxl + S.sm).font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(hm(e.at)))
+        .child(div().pt(S.xxs + 1).child(statusMark(t, mark)))
         .child(v_flex().min_w(0).flex_1()
           .child(h_flex().flex_wrap().text_color(t.foreground).children(text))
           .when(e.kind === "delegate" && Boolean(this.detail(e)), (el) => el.child(div().text_size(T.sm.size).text_color(t.muted).truncate().child(this.detail(e)))));
     });
     return this.card(t, [
-      h_flex().h(34).items_center().justify_between().text_size(T.md.size)
-        .child(div().text_color(t.muted).child("协作记录")).child(div().font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(`由 ${tid(address)} 调度`)),
+      h_flex().h(Z.row - S.xxs).items_center().justify_between().text_size(T.md.size)
+        .child(div().text_color(t.muted).child("协作记录"))
+        .child(h_flex().text_size(T.sm.size).text_color(t.dim).child(div().child("由 ")).child(div().font_family(mono()).child(tid(address))).child(div().child(" 调度"))),
       ...(rows.length ? rows : [div().pb(S.sm).text_size(T.sm.size).text_color(t.dim).child("还没有子 Agent")]),
     ]);
   }
@@ -183,37 +284,52 @@ export default class Info extends View {
   history(t, address) {
     const segs = this.segs[address] ?? [];
     if (segs.length < 2) return null;
-    const day = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}-${d.getDate()} ${hm(ms)}`; };
     return this.card(t, [
-      h_flex().h(34).items_center().justify_between().text_size(T.md.size)
-        .child(div().text_color(t.muted).child("历史")).child(div().font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(`${segs.length} 段`)),
-      ...segs.map((s, i) => h_flex().h(30).gap(S.sm + 2).items_center().text_size(T.md.size)
+      h_flex().h(Z.row - S.xxs).items_center().justify_between().text_size(T.md.size)
+        .child(div().text_color(t.muted).child("历史")).child(div().text_size(T.sm.size).text_color(t.dim).child(`${segs.length} 段`)),
+      ...segs.map((s, i) => h_flex().h(Z.control).gap(S.sm + S.xxs).items_center().text_size(T.md.size)
         .when(i < segs.length - 1, (el) => el.border_b_1().border_color(t.border))
-        .child(tag(t, { key: s.agent === "agy" ? "antigravity" : s.agent }, null))
-        .child(div().flex_1().text_color(t.foreground).child(NAMES[s.agent] ?? s.agent))
+        .child(tag(t, { key: s.agent }, null))
+        .child(div().flex_1().text_color(t.foreground).child(agentByKey(s.agent)?.name ?? s.agent))
         .child(div().font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(`${day(s.started)} – ${s.ended ? hm(s.ended) : "现在"}`))),
     ]);
   }
 
   branch(t, ctx) {
     const g = this.git[ctx.cwd] ?? {};
-    const home = ctx.cwd?.replace(/^\/Users\/[^/]+/, "~");
+    const space = spaces().find((s) => s.tabs.some((c) => c.id === ctx.pane?.tab));
     return this.card(t, [
       this.kv(t, "分支", g.branch ?? ctx.pane?.branch ?? null, { mono: true }),
       this.kv(t, "基于", g.base ? `${g.base}${g.ahead ? ` · 领先 ${g.ahead}` : ""}` : null, { mono: true }),
-      this.kv(t, "目录", home ?? null, { mono: true }),
-      this.kv(t, "机器", "本机", { last: true }),
+      this.kv(t, "目录", tilde(ctx.cwd) ?? null, { mono: true }),
+      this.kv(t, "机器", space?.machine ?? "本机", { last: true }),
     ]);
   }
 
   footer(t, children) {
-    return h_flex().h(52).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border).children(children);
+    return h_flex().flex_none().h(Z.header).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border).children(children);
   }
+
+  closeMenu(cx) { if (this.menu) { this.menu = false; this.menuClosedAt = Date.now(); cx.notify(); } }
 
   render(cx) {
     const t = theme();
     const ctx = this.context();
-    const head = h_flex().h(Z.header).px(S.lg).gap(S.sm).items_center().border_b_1().border_color(t.border)
+    // Another session shown: follow it and read it now, not at some later tick.
+    const key = `${ctx.address}|${ctx.cwd}`;
+    if (key !== this.key) {
+      this.key = key; this.menu = false; this.confirmKill = null;
+      this.watchContext(ctx, cx);
+      for (const p of PARTS) this.stale.add(p);
+    }
+    const rev = shared(CONFIG_REV);
+    if (rev !== this.rev) { this.rev = rev; this.stale.add("rules"); }
+    if (this.stale.size && ctx.address && !checking() && this.visible()) {
+      const parts = [...this.stale];
+      this.stale.clear();
+      this.refresh(cx, parts);
+    }
+    const head = h_flex().flex_none().h(Z.header).px(S.lg).gap(S.sm).items_center().border_b_1().border_color(t.border)
       .child(icon("info", 14, t.foreground)).child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("会话信息"));
     if (!ctx.address) {
       return v_flex().size_full().child(head).child(div().p(S.lg).text_size(T.sm.size).text_color(t.dim).child("还没有会话"));
@@ -225,41 +341,67 @@ export default class Info extends View {
       const parentTerm = terminals().find((x) => x.address === parent);
       const parentPane = panes().find((p) => p.terminal === parent);
       const ptab = spaces().flatMap((s) => s.tabs).find((c) => c.id === parentPane?.tab);
+      const readOnly = (ctx.term?.argv ?? []).some((a) => String(a).includes("（只读"));
       body = [
         this.card(t, [
           this.kv(t, "父会话", `${tid(parent)} ${ptab?.named && ptab.name !== "steer" ? ptab.name : (parentTerm?.name ?? "")}`.trim(), { link: () => parentPane && run("terminal.show", { terminal: parent, pane: parentPane.pane }) }),
           this.kv(t, "任务", ctx.term?.name || ctx.term?.template || null),
+          this.kv(t, "权限", readOnly ? "只读" : "可写"),
           this.kv(t, "汇报方式", `hc send ${tid(parent)}`, { mono: true, last: true }),
         ]),
         this.basic(t, ctx, agent),
         this.branch(t, ctx),
       ];
+      const arming = this.confirmKill === ctx.address;
       foot = this.footer(t, [
         div().flex_1(),
-        button(t, "child-close", "关闭", { iconName: "x", onClick: () => run("terminal.kill", { terminal: ctx.address }) }),
+        button(t, "child-close", arming ? "再点一次关闭" : "关闭", { iconName: "x", onClick: (_e, cx) => {
+          if (!arming) {
+            // 关闭 ends the agent: ask once more, and forget the ask after a moment.
+            const address = ctx.address;
+            this.confirmKill = address;
+            cx.timer.after(3000, (cx) => { if (this.confirmKill === address) { this.confirmKill = null; cx.notify(); } });
+          } else {
+            this.confirmKill = null;
+            run("terminal.kill", { terminal: ctx.address });
+          }
+          cx.notify();
+        } }),
         button(t, "child-interrupt", "中断当前轮", { primary: true, iconName: "square-stop", onClick: (_e, cx) => cx.spawn(async () => { await hc(["interrupt", ctx.address]).catch(() => null); }) }),
       ]);
     } else {
       const kids = terminals().filter((x) => x.parent === ctx.address).map((x) => ({ ...x, status: x.status === "unknown" ? null : x.status }));
-      body = [this.basic(t, ctx, agent), this.summary(t, kids), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
+      body = [this.basic(t, ctx, agent), this.summary(t, ctx.address, kids), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
       foot = this.footer(t, [
-        iconButton(t, "more", "ellipsis", { size: Z.button, active: this.menu, onClick: (_e, cx) => { this.menu = !this.menu; cx.notify(); } }),
+        iconButton(t, "more", "ellipsis", { size: Z.button, active: this.menu, tooltip: "更多", onClick: (_e, cx) => {
+          // The press that closed the menu (outside it) is not a press to reopen it.
+          if (!this.menu && Date.now() - this.menuClosedAt < 300) return;
+          this.menu = !this.menu;
+          if (this.menu) this.handle.focus();
+          cx.notify();
+        } }),
         div().flex_1(),
         button(t, "handoff", "交接…", { primary: true, iconName: "arrow-right-left",
           onClick: () => openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal: ctx.address, pane: ctx.pane?.pane } }) }),
       ]);
     }
-    const menu = this.menu && !ctx.child ? v_flex().absolute().left(S.md).bottom(56).w(220).p(S.xs).rounded(R.md + 2).bg(t.popover).border_1().border_color(t.input).shadow_md()
+    const menu = this.menu && !ctx.child ? v_flex().id("menu").absolute().left(S.md).bottom(Z.header + S.xs).w(220).p(S.xs).rounded(R.md).bg(t.popover).border_1().border_color(t.input).shadow_md()
+      .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .children([
         ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],
         ["rules", "协作规则…", () => run("steer-sidebar.settings:collab")],
-        ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `printf %s ${JSON.stringify(`hc attach ${tid(ctx.address)}`)} | pbcopy`]).catch(() => null); })],
+        ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", `hc attach ${tid(ctx.address)}`]).catch(() => null); })],
         ["finder", "在 Finder 中显示", (_e, cx) => cx.spawn(async () => { if (ctx.cwd) await exec("open", [ctx.cwd]).catch(() => null); })],
-      ].map(([id, label, act]) => h_flex().id(`menu-${id}`).h(30).px(S.sm + 2).rounded(R.md - 2).items_center().text_size(T.md.size).text_color(t.foreground)
+      ].map(([id, label, act]) => h_flex().id(`menu-${id}`).h(Z.control).px(S.sm + S.xxs).rounded(R.md - S.xxs).items_center().text_size(T.md.size).text_color(t.foreground)
         .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((e, cx) => { this.menu = false; act(e, cx); cx.notify(); }).child(label))) : null;
-    return v_flex().size_full().relative()
+    return v_flex().id("info").size_full().relative().track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        if (this.menu) { this.closeMenu(cx); cx.stop_propagation(); }
+        else if (this.confirmKill) { this.confirmKill = null; cx.notify(); cx.stop_propagation(); }
+      })
       .child(head)
-      .child(v_flex().id("info-body").flex_1().min_h(0).pt(S.md).overflow_y_scrollbar().children(body))
+      .child(scrollY("info-body", v_flex().w_full().pt(S.md).children(body)))
       .child(foot)
       .when(Boolean(menu), (el) => el.child(menu));
   }

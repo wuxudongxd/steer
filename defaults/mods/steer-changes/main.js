@@ -1,51 +1,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, terminals, exec, hc, readTextFile, watchFolder, theme, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono, ago } from "./kit.js";
+import { spaces, panes, focused, terminals, exec, readTextFile, theme, settings } from "herdr";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive } from "./kit.js";
 
-// The panels share data in one VM, but their host tasks belong to separate copies.
-const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
-
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
-  const repo = JSON.stringify([on, root]), now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
-  }
-  while (current()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
-      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      if (!allowInactive && window()?.active === false) return null;
-      const next = {};
-      next.task = cx.spawn(async cx => {
-        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
-        try {
-          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now(), duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
-          next.pollAt = finished + Math.max(10000, delay);
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
-    if (!current()) return null;
-    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
-    return scan;
-  }
-  return null;
-}
+const PAGE = "changes";
 
 // Steer (DESIGN 7.2 变更范围): the shown session, or one of its writable
 // sub-agents' worktrees picked above the list. A sub-agent shown in its
@@ -122,6 +80,8 @@ export default class Changes extends View {
     this.input = InputState.new({ placeholder: "提交说明" });
     this.backInput = InputState.new({ placeholder: "要 Agent 怎么改" });
     this.backInput.on("submit", (_e, cx) => this.sendBack(cx));
+    this.backInput.on("focus", (_e, cx) => { this.typingBack = true; });
+    this.backInput.on("blur", (_e, cx) => { this.typingBack = false; });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
       this.message = this.input.value();
@@ -131,40 +91,9 @@ export default class Changes extends View {
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.refresh(cx);
-    cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
-  refreshIfDue(cx) {
-    const active = window()?.active !== false, context = this.context;
-    const refocused = active && this.windowActive === false;
-    this.windowActive = active;
-    if (!context) return;
-    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || this.loading || this.busy) return;
-    const now = Date.now();
-    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
-  }
-
-  watch(root, context, cx) {
-    if (context.on || context.watch?.root === root) return;
-    context.watch?.pending?.cancel();
-    const watch = { root };
-    context.watch = watch;
-    cx.spawn(async cx => {
-      try {
-        while (this.context === context && context.watch === watch) {
-          watch.pending = watchFolder(root);
-          const paths = await watch.pending;
-          if (paths.length && context.watch === watch && this.current(context)) {
-            context.dirtyAt = Date.now() + 1;
-            this.refreshIfDue(cx);
-          }
-        }
-      } catch {
-        if (context.watch === watch) context.watch = null;
-      }
-    });
-  }
+  refreshIfDue(cx) { refreshIfDue(this, PAGE, cx); }
 
   // One visit to a folder: results from an earlier visit to the same folder are stale too.
   current(context) {
@@ -186,7 +115,7 @@ export default class Changes extends View {
     if (!cwd) {
       context.catchUp = false;
       context.dirtyAt = 0;
-      context.pollAt = now + 10000;
+      context.pollAt = Infinity; // nothing to read until another folder is shown
       return;
     }
     if (this.loading || this.busy) return;
@@ -204,9 +133,9 @@ export default class Changes extends View {
       try {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
         if (!this.current(context)) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "这里不是 git 仓库"; return; }
+        if (top.code !== 0) { this.root = null; this.files = []; this.staged = 0; this.setLines([]); this.open = null; this.error = "这里不是 git 仓库"; context.pollAt = Infinity; return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-        this.watch(root, context, cx);
+        watchRepo(this, PAGE, root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);
         if (!scan || !this.current(context)) return;
         const { status, started, pollAt, watchAt } = scan;
@@ -233,6 +162,8 @@ export default class Changes extends View {
           }
         }
         const files = [];
+        // Staged: git status's first column (the index) says so.
+        this.staged = entries.filter((entry) => entry[0] !== " " && entry[0] !== "?").length;
         for (const entry of shown) {
           const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
           const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
@@ -249,7 +180,7 @@ export default class Changes extends View {
           try { await this.load(this.open, context); }
           catch { if (this.current(context)) this.setLines(["无法预览这个改动（太大或无法读取）"]); }
         }
-      } catch (e) { if (this.current(context)) this.error = String(e); }
+      } catch (e) { if (this.current(context)) this.error = String(e?.message ?? e).trim() || "无法读取改动"; }
       finally {
         if (this.context === context) this.loading = false;
         cx.notify();
@@ -317,10 +248,10 @@ export default class Changes extends View {
 
   diffRow({ kind, number, text }, t, size) {
     const height = rowHeight(size);
-    if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.hover).text_color(t.dim).child(text);
-    return h_flex().w_full().h(height).flex_none().gap(10)
-      .when(kind === "+", (e) => e.bg(t.diff_add_bg ?? t.ansi2 + "18").text_color(t.diff_add ?? t.foreground))
-      .when(kind === "-", (e) => e.bg(t.diff_del_bg ?? t.ansi1 + "18").text_color(t.diff_del ?? t.foreground))
+    if (kind === "@") return div().w_full().px(S.md).h(height).flex_none().truncate().bg(t.hover).text_color(t.dim).child(text);
+    return h_flex().w_full().h(height).flex_none().gap(S.sm)
+      .when(kind === "+", (e) => e.bg(t.diff_add_bg).text_color(t.diff_add))
+      .when(kind === "-", (e) => e.bg(t.diff_del_bg).text_color(t.diff_del))
       .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
@@ -334,45 +265,63 @@ export default class Changes extends View {
     });
   }
 
+  // The scope's last commits. this.log: null (not asked), "loading", { error } or the list.
   loadLog(cx) {
     const root = this.root, on = this.on;
     if (!root) return;
+    this.log = "loading";
     cx.spawn(async (cx) => {
-      const r = await exec("git", [...READ, "log", "-30", "--format=%h%x09%s%x09%an%x09%at"], { cwd: root, on }).catch(() => null);
-      this.log = (r?.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [hash, subject, author, when] = l.split("\t"); return { hash, subject, author, when: ago(Number(when) * 1000) }; });
+      const r = await exec("git", [...READ, "log", "-30", "--format=%h%x09%s%x09%an%x09%at"], { cwd: root, on }).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+      if (this.root !== root) return; // another scope is shown now: its own log loads
+      // A repo with no commits yet has no log, and that is not an error.
+      const empty = r.code !== 0 && /does not have any commits|unknown revision|bad default revision/.test(r.stderr ?? "");
+      this.log = r.code === 0 || empty
+        ? (r.stdout ?? "").split("\n").filter(Boolean).map((l) => { const [hash, subject, author, when] = l.split("\t"); return { hash, subject, author, when: ago(Number(when) * 1000) }; })
+        : { error: (r.stderr || "无法读取提交记录").trim() };
       cx.notify();
     });
   }
 
   // 退回修改: the note goes to the agent working in this scope, as text it reads.
+  // Only to an agent: a file name sent to a bare shell would run as a command (sendToAgent checks).
   sendBack(cx) {
     const note = this.backInput?.value().trim();
     const target = this.backTarget;
-    if (!note || !target) return;
+    if (this.sending || !note || !target) return;
     const scope = scopes().find((s) => s.cwd === location().cwd);
     const terminal = scope?.terminal;
-    if (!terminal) return;
+    if (!terminal) { this.note = "这里没有可以退回的会话"; cx.notify(); return; }
     const text = `请修改 ${target}：${note}`;
+    this.sending = true;
     cx.spawn(async (cx) => {
-      const r = await hc(["send", terminal, text]).catch((e) => ({ code: 1, stderr: String(e) }));
-      this.note = r?.code === 0 ? `已发给 ${tid(terminal)}` : `发送失败：${r?.stderr ?? ""}`;
-      this.backTarget = null; this.backInput.set_value("");
-      cx.notify();
+      try {
+        const r = await sendToAgent(terminal, text);
+        this.note = r.ok ? `已发给 ${tid(terminal)}` : `发送失败：${r.error}`;
+        if (r.ok) { this.backTarget = null; this.backInput.set_value(""); this.handle.focus(); }
+      } finally { this.sending = false; cx.notify(); }
     });
+    cx.notify();
+  }
+
+  leaveBack(cx) {
+    this.backTarget = null; this.backInput.set_value(""); this.typingBack = false;
+    this.handle.focus(); cx.notify();
   }
 
   render(cx) {
-    if (key() !== this.context?.key) { this.refresh(cx); this.log = null; }
+    // Read a folder only while the panel is on screen; a hidden panel catches up when shown.
+    const shown = windowActive() && panelShown(PAGE);
+    if (key() !== this.context?.key) { if (shown || !this.context) { this.refresh(cx); this.log = null; } }
     else this.refreshIfDue(cx);
     const t = theme(), size = Math.min(settings().font_size ?? 13, 12.5);
     const tab = this.tab ?? "uncommitted";
     // The log belongs to the scope shown: switching scope loads that one's.
     if (this.root !== this.logRoot) { this.logRoot = this.root; this.log = null; this.branchHere = null; this.loadBranch(cx); }
-    if (tab === "commits" && this.log == null && this.root) { this.log = []; this.loadLog(cx); }
+    if (tab === "commits" && this.log == null && this.root) this.loadLog(cx);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const all = scopes(), here = location().cwd;
     const branch = this.branchHere ?? (spaces().find((x) => x.active)?.branch) ?? null;
-    const seg = (id, label) => h_flex().id(`ctab-${id}`).flex_1().h(26).rounded(RAD.md - 2).justify_center().items_center().gap(S.xs + 2).cursor_pointer().text_size(T.sm.size)
+    const seg = (id, label) => h_flex().id(`ctab-${id}`).flex_1().h(Z.control - 2 * S.xxs).rounded(RAD.md - S.xxs).justify_center().items_center().gap(S.xs + S.xxs).cursor_pointer().text_size(T.sm.size)
       .when(tab === id, (el) => el.bg(t.surface).border_1().border_color(t.input).text_color(t.foreground))
       .when(tab !== id, (el) => el.text_color(t.muted))
       .on_click((_e, cx) => { this.tab = id; cx.notify(); })
@@ -380,59 +329,73 @@ export default class Changes extends View {
     const fileCard = (f) => {
       const open = this.open === f.path;
       return v_flex().id(`card-${f.path}`).flex_none().mx(S.md).mb(S.sm).rounded(RAD.lg).border_1().border_color(t.input).overflow_hidden()
-        .child(h_flex().id(`change-${f.path}`).h(34).px(S.md).gap(S.sm).items_center().cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
-          .child(div().w(12).text_size(T.xs.size).text_color(f.status === "A" ? t.diff_add : f.status === "D" || f.status === "U" ? t.diff_del : t.blocked).child(f.status))
+        .child(h_flex().id(`change-${f.path}`).h(Z.row - S.xxs).px(S.md).gap(S.sm).items_center().cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
+          .child(div().w(S.md).text_size(T.xs.size).text_color(f.status === "A" ? t.diff_add : f.status === "D" || f.status === "U" ? t.diff_del : t.blocked).child(f.status))
           .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(T.sm.size).text_color(t.foreground).child(f.path))
           .when(f.add > 0, (e) => e.child(div().font_family(mono()).text_size(T.sm.size).text_color(t.diff_add).child(`+${f.add}`)))
           .when(f.del > 0, (e) => e.child(div().font_family(mono()).text_size(T.sm.size).text_color(t.diff_del).child(`−${f.del}`))))
-        .when(open, (el) => el.child(div().h(Math.min(320, Math.max(1, this.rows.length) * rowHeight(size))).relative().border_t_1().border_color(t.border).font_family(mono()).text_size(size)
+        .when(open, (el) => el.child(div().h(Math.min(Z.drawer, Math.max(1, this.rows.length) * rowHeight(size))).relative().border_t_1().border_color(t.border).font_family(mono()).text_size(size)
             .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
               .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
                 (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
             .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0()))
-          .child(h_flex().h(40).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+          .child(h_flex().h(Z.header - S.xs).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
             .when(this.backTarget === f.path, (el) => el
-              .child(h_flex().id("back-note").flex_1().h(28).px(S.sm).rounded(RAD.md).bg(t.hover).items_center().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(h_flex().id("back-note").flex_1().h(Z.button).px(S.sm).rounded(RAD.md).bg(t.hover).items_center().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                 .child(Input.new(this.backInput).flex_1().h_full().text_size(T.sm.size).text_color(t.foreground)))
-              .child(button(t, "back-send", "发送", { primary: true, onClick: (_e, cx) => this.sendBack(cx) })))
+              .child(button(t, "back-send", this.sending ? "正在发送…" : "发送", { primary: true, disabled: this.sending, onClick: (_e, cx) => this.sendBack(cx) })))
             .when(this.backTarget !== f.path, (el) => el.child(div().flex_1())
               .child(button(t, `back-${f.path}`, "退回修改", { iconName: "undo-2", onClick: (_e, cx) => { this.backTarget = f.path; this.backInput.focus(); cx.notify(); } })))));
     };
+    const hint = (text, tone = t.dim) => div().px(S.lg).py(S.md).text_size(T.sm.size).text_color(tone).child(text);
+    const errorLine = this.error ? hint(this.error, this.root ? t.blocked : t.dim) : null;
+    const log = this.log;
     const list = tab === "uncommitted"
-      ? (this.files.length ? this.files.map(fileCard) : [div().px(S.lg).py(S.md).text_size(T.sm.size).text_color(t.dim)
-          .child(this.error ? "这里不是 git 仓库" : this.loading ? "正在读取改动…" : this.root ? "没有未提交的改动" : "没有文件夹")])
-      : (this.log ?? []).map((c, i) => h_flex().id(`commit-${c.hash}`).flex_none().h(44).mx(S.md).px(S.sm).gap(S.sm + 2).items_center()
+      ? (this.files.length ? [...(errorLine ? [errorLine] : []), ...this.files.map(fileCard)]
+        : [errorLine ?? hint(this.loading ? "正在读取改动…" : this.root ? "没有未提交的改动" : "没有文件夹")])
+      : !this.root ? [errorLine ?? hint(this.loading ? "正在读取改动…" : "没有文件夹")]
+      : log === null || log === "loading" ? [hint("正在读取提交记录…")]
+      : !Array.isArray(log) ? [hint(log.error, t.blocked)]
+      : !log.length ? [hint("还没有提交")]
+      : log.map((c, i) => h_flex().id(`commit-${c.hash}`).flex_none().h(Z.header).mx(S.md).px(S.sm).gap(S.sm + S.xxs).items_center()
           .when(i > 0, (el) => el.border_t_1().border_color(t.border))
-          .child(div().w(8).h(8).rounded(4).when(i === 0, (el) => el.bg(t.foreground)).when(i > 0, (el) => el.border_1().border_color(t.dim)))
+          .child(div().w(S.sm).h(S.sm).rounded(RAD.full).when(i === 0, (el) => el.bg(t.foreground)).when(i > 0, (el) => el.border_1().border_color(t.dim)))
           .child(v_flex().flex_1().min_w(0)
             .child(div().truncate().text_size(T.md.size).text_color(t.foreground).child(c.subject))
-            .child(div().truncate().text_size(T.sm.size).text_color(t.dim).child(`${c.hash} · ${c.author} · ${c.when}`))));
+            .child(h_flex().min_w(0).gap(S.xs).text_size(T.sm.size).text_color(t.dim)
+              .child(div().flex_none().font_family(mono()).text_size(T.xs.size).child(c.hash))
+              .child(div().min_w(0).truncate().child(`· ${c.author} · ${c.when}`)))));
+    const where = this.root ? (here?.split("/").pop() === this.root.split("/").pop() && branch ? branch : here?.split("/").pop()) : "";
     return v_flex().id("changes").size_full().min_h(0).text_color(t.foreground).text_size(T.md.size).track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        if (e.key !== "escape") return;
+        if (this.backTarget) { this.leaveBack(cx); cx.stop_propagation(); }
+        else if (this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(h_flex().h(Z.header).flex_none().px(S.lg).gap(S.sm).items_center().border_b_1().border_color(t.border)
         .child(icon("git-compare-arrows", 14, t.foreground)).child(div().text_size(T.lg.size).font_semibold().child("变更")))
-      .child(h_flex().mx(S.md).mt(S.md).p(2).gap(2).rounded(RAD.md).bg(t.hover)
-        .child(seg("uncommitted", h_flex().gap(S.xs + 2).child("未提交").child(div().font_family(mono()).text_color(t.dim).child(String(this.files.length)))))
+      .child(h_flex().flex_none().mx(S.md).mt(S.md).p(S.xxs).gap(S.xxs).rounded(RAD.md).bg(t.hover)
+        .child(seg("uncommitted", h_flex().gap(S.xs + S.xxs).child("未提交").child(div().font_family(mono()).text_color(t.dim).child(String(this.files.length)))))
         .child(seg("commits", "提交记录")))
-      .when(all.length > 1, (el) => el.child(h_flex().mx(S.md).mt(S.sm).gap(S.xs + 2).flex_wrap().children(all.map((sc, i) => {
+      .when(all.length > 1, (el) => el.child(h_flex().flex_none().mx(S.md).mt(S.sm).gap(S.xs + S.xxs).flex_wrap().children(all.map((sc, i) => {
         const on = sc.cwd === here;
-        return h_flex().id(`scope-${i}`).h(28).px(S.sm + 2).gap(S.xs + 2).rounded(RAD.md).items_center().cursor_pointer().font_family(mono()).text_size(T.sm.size)
+        return h_flex().id(`scope-${i}`).h(Z.button).px(S.sm + S.xxs).gap(S.xs + S.xxs).rounded(RAD.md).items_center().cursor_pointer().font_family(mono()).text_size(T.sm.size)
           .when(on, (e) => e.border_1().border_color(t.input).text_color(t.foreground)).when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover)))
           .on_click((_e, cx) => { scopePick = { owner: session().owner, cwd: sc.cwd }; this.refresh(cx); cx.notify(); })
           .child(sc.label ?? (branch || sc.cwd.split("/").pop()))
           .when(Boolean(sc.label), (e) => e.child(div().text_color(t.dim).child(tid(sc.terminal))));
       }))))
-      .child(v_flex().id("changes-list").flex_1().min_h(0).pt(S.md).overflow_y_scrollbar().children(list))
-      .when(this.limited, el => el.child(div().px(S.md).py(S.xs).text_size(T.xs.size).text_color(t.dim).child("只显示前 1,000 个改动的文件")))
+      .child(scrollY("changes-list", v_flex().w_full().pt(S.md).children(list)))
+      .when(this.limited, el => el.child(div().px(S.md).py(S.xs).text_size(T.sm.size).text_color(t.dim).child("只显示前 1,000 个改动的文件")))
       .when(Boolean(this.note), (e) => e.child(div().px(S.md).pb(S.sm).text_size(T.sm.size).text_color(t.muted).child(this.note)))
-      .when(tab === "uncommitted" && this.files.length > 0, (el) => el.child(h_flex().flex_none().px(S.md).pt(S.sm).gap(S.sm)
-        .child(div().id("commit-message").flex_1().min_w(0).h(Z.control).px(S.sm + 2).flex().items_center().rounded(RAD.md).bg(t.hover).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .when(tab === "uncommitted" && this.files.length > 0, (el) => el.child(h_flex().flex_none().px(S.md).py(S.sm).gap(S.sm)
+        .child(div().id("commit-message").flex_1().min_w(0).h(Z.control).px(S.sm + S.xxs).flex().items_center().rounded(RAD.md).bg(t.hover).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Input.new(this.input).h_full().text_size(T.sm.size).text_color(t.foreground)))))
-      .child(h_flex().flex_none().h(52).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
-        .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(T.sm.size).text_color(t.muted)
-          .child(this.root ? `${here?.split("/").pop() === this.root.split("/").pop() && branch ? branch : here?.split("/").pop()} · ${this.files.length} 个未暂存` : ""))
-        .child(button(t, "commit", this.busy ? "正在提交…" : "暂存并提交", { primary: enabled, onClick: (_e, cx) => this.commit(cx) })));
+      .child(h_flex().flex_none().h(Z.header).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).gap(S.xs).text_size(T.sm.size).text_color(t.muted)
+          .when(Boolean(this.root), (el) => el
+            .child(div().flex_none().max_w(Z.drawer / 2).truncate().font_family(mono()).child(where ?? ""))
+            .child(div().min_w(0).truncate().child(`· ${this.files.length} 个未提交${this.staged ? ` · ${this.staged} 个已暂存` : ""}`))))
+        .child(button(t, "commit", this.busy ? "正在提交…" : "暂存并提交", { primary: true, disabled: !enabled, onClick: (_e, cx) => this.commit(cx) })));
   }
 }

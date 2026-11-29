@@ -10,9 +10,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand, appHome } from "herdr";
-import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf } from "./kit.js";
+import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox } from "./kit.js";
 
-const REFRESH = 30000;
+const WEEK = 7 * 86400000;
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
 // The repo a git folder belongs to (worktrees share the main checkout's).
 function repoName(common) {
@@ -29,18 +29,38 @@ export default class Sidebar extends View {
     this.query = "";
     this.search = InputState.new({ placeholder: "搜索会话" });
     this.search.on("change", (_e, cx) => { this.query = this.search.value().trim(); cx.notify(); });
-    this.refresh(cx);
-    cx.timer.every(REFRESH, (cx) => this.refresh(cx));
+    this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    // Nothing here runs on a timer. Repo names are looked up once per folder;
+    // `steer resume --auto` runs at start and when the set of terminals changes.
+    this.resumeSig = null; this.resuming = false; this.resumeAgain = false;
     if (checking()) return;
-    // Agents lost with their shell (reboot, core crash) come back on their own
-    // conversation: at start, and when the terminals change (a core restarting).
-    this.resume(cx);
     // steer-sidebar.<command>: Steer's dialogs for the palette, keys and `steer do`.
-    cx.spawn(async () => { for (;;) this.command(await nextCommand()); });
+    cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); this.command(c); cx.notify(); } });
   }
 
+  // Agents lost with their shell (reboot, core crash) come back on their own
+  // conversation: at start, and when the terminals change (a core restarting).
+  // One at a time; a change while one runs asks for one more afterwards.
   resume(cx) {
-    cx.spawn(async () => { await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null); });
+    if (this.resuming) { this.resumeAgain = true; return; }
+    this.resuming = true;
+    cx.spawn(async (cx) => {
+      try {
+        do {
+          this.resumeAgain = false;
+          await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null);
+        } while (this.resumeAgain);
+      } finally { this.resuming = false; }
+    });
+  }
+
+  resumeIfChanged(ts, cx) {
+    if (checking()) return;
+    const sig = ts.map((x) => x.address).sort().join(" ");
+    if (sig === this.resumeSig) return;
+    this.resumeSig = sig;
+    this.resume(cx);
   }
 
   command(c) {
@@ -63,11 +83,13 @@ export default class Sidebar extends View {
     return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder || "";
   }
 
-  refresh(cx) {
-    if (checking()) return;
-    this.resume(cx);
+  // The repo each folder belongs to, asked once per folder (a folder doesn't change repo).
+  lookupRepos(cx) {
     const ps = panes();
-    const places = [...new Set(spaces().filter((s) => !s.machine).map((s) => this.place(s, ps)).filter(Boolean))];
+    const places = [...new Set(spaces().filter((s) => !s.machine).map((s) => this.place(s, ps)).filter(Boolean))]
+      .filter((p) => !(p in this.repos));
+    if (!places.length) return;
+    for (const place of places) this.repos[place] = null;
     cx.spawn(async (cx) => {
       let changed = false;
       for (const place of places) {
@@ -97,7 +119,8 @@ export default class Sidebar extends View {
         const address = agent?.address ?? pane?.terminal ?? null;
         const program = agent?.program ?? pane?.program;
         const children = address ? this.children(ts, address) : [];
-        groups.get(key).rows.push({
+        const labels = ts.find((x) => x.address === address)?.labels ?? {};
+        groups.get(key).rows.push({ labels,
           space: s, tab, agent, pane, address, program, app: agent?.app ?? pane?.app,
           title: tab.named && tab.name !== "steer" ? tab.name : ([agent?.pane_name, pane?.name].find((n) => n && n !== "steer") || agentOf(program, agent?.app ?? pane?.app)?.name || program?.name || tab.name),
           status: tab.status, changed: tab.changed_at,
@@ -113,7 +136,7 @@ export default class Sidebar extends View {
     if (depth > 3) return [];
     const f = focused();
     return ts.filter((t) => t.parent === parent).map((t) => ({
-      address: t.address, program: t.program, app: t.report?.app ?? null,
+      address: t.address, program: t.program, app: t.report?.app ?? null, labels: t.labels ?? {},
       title: t.name || t.template || t.program?.name || tid(t.address),
       status: t.status === "unknown" ? null : t.status, parent,
       selected: f?.shown === t.address,
@@ -124,9 +147,10 @@ export default class Sidebar extends View {
   matches(row) {
     if (!this.query) return true;
     const q = this.query.toLowerCase();
-    // Its title, the agent it runs, its terminal id and folder.
+    // Its title, the agent it runs, its terminal id, folder and labels (hc label).
     const agent = agentOf(row.program, row.app)?.name ?? row.program?.name;
-    return [row.title, row.tab?.name, tid(row.address), agent, row.pane?.cwd?.split("/").pop()].some((s) => s && s.toLowerCase().includes(q))
+    const labels = Object.entries(row.labels ?? {}).flatMap(([k, v]) => [k, `${k}=${v}`]);
+    return [row.title, row.tab?.name, tid(row.address), agent, row.pane?.cwd?.split("/").pop(), ...labels].some((s) => s && String(s).toLowerCase().includes(q))
       || row.children.some((c) => this.matches(c));
   }
 
@@ -153,7 +177,8 @@ export default class Sidebar extends View {
   // DESIGN 7.2: 待确认 > 已完成 > terminal id (a live terminal) > time (ended).
   meta(t, row) {
     if (row.status === "blocked") return div().flex_none().text_size(T.sm.size).text_color(t.blocked).child(WORD.blocked);
-    if (row.status === "done") return div().flex_none().text_size(T.sm.size).text_color(t.muted).child(WORD.done);
+    // A sub-agent that finished has reported to its parent (DESIGN 8).
+    if (row.status === "done") return div().flex_none().text_size(T.sm.size).text_color(t.muted).child(row.parent ? WORD.reported : WORD.done);
     if (row.address) {
       return div().flex_none().font_family(mono()).text_size(T.xs.size).text_color(t.dim).child(tid(row.address));
     }
@@ -161,13 +186,13 @@ export default class Sidebar extends View {
   }
 
   row(t, id, row, depth, onClick) {
-    return h_flex().id(id).h(Z.row).pl(S.sm + depth * 16).pr(S.sm).gap(S.sm).rounded(R.md).items_center()
+    return h_flex().id(id).h(Z.row).pl(S.sm + depth * S.lg).pr(S.sm).gap(S.sm).rounded(R.md).items_center()
       .cursor_pointer().when(row.selected, (el) => el.bg(t.selected)).hover((s) => s.bg(row.selected ? t.selected : t.hover))
       .on_click((_e, cx) => onClick(cx))
-      .when(depth > 0, (el) => el.child(div().flex_none().w(1).h(Z.row).bg(t.border).ml(-10).mr(1)))
+      .when(depth > 0, (el) => el.child(div().flex_none().w(1).h(Z.row).bg(t.border).ml(-(S.sm + S.xxs)).mr(1)))
       .child(statusMark(t, row.status ?? "idle"))
       .child(tag(t, row.program, row.app))
-      .child(div().flex_1().min_w(0).truncate().text_size(T.md.size).text_color(t.foreground).child(row.title))
+      .child(h_flex().flex_1().min_w(0).text_size(T.md.size).text_color(t.foreground).child(highlight(t, row.title, this.query)))
       .child(this.meta(t, row));
   }
 
@@ -184,7 +209,7 @@ export default class Sidebar extends View {
     for (const g of groups) {
       const rows = g.rows.filter((r) => this.matches(r));
       if (!rows.length) continue;
-      out.push(h_flex().h(28).px(S.sm).mt(S.sm).items_center().gap(S.xs + 2).text_size(T.sm.size).text_color(t.dim)
+      out.push(h_flex().h(Z.button).px(S.sm).mt(S.sm).items_center().gap(S.xs + S.xxs).text_size(T.sm.size).text_color(t.dim)
         .child(div().truncate().child(g.name))
         .when(Boolean(g.machine), (el) => el.child(icon("server", 12, t.dim)).child(div().child(g.machine)))
         .child(div().flex_1())
@@ -211,16 +236,16 @@ export default class Sidebar extends View {
 
   segment(t, count) {
     const view = this.view();
-    const seg = (id, label, extra) => h_flex().id(`seg-${id}`).flex_1().h(26).rounded(R.md - 2).gap(S.xs + 2).justify_center().items_center()
+    const seg = (id, label, extra) => h_flex().id(`seg-${id}`).flex_1().h(Z.control - 2 * S.xxs).rounded(R.md - S.xxs).gap(S.xs + S.xxs).justify_center().items_center()
       .cursor_pointer().text_size(T.sm.size)
       .when(view === id, (el) => el.bg(t.surface).border_1().border_color(t.input).text_color(t.foreground))
       .when(view !== id, (el) => el.text_color(t.muted))
       .on_click(() => setShared("steer.sidebar.view", id))
       .child(icon(id === "inbox" ? "inbox" : "folder", 13, view === id ? t.foreground : t.muted))
       .child(label).when(Boolean(extra), (el) => el.child(extra));
-    const badge = count ? div().px(5).h(16).rounded(R.sm).bg(t.badge_bg ?? t.accent).text_color(t.badge_fg ?? t.accent_foreground)
+    const badge = count ? div().px(S.xs).h(Z.icon).rounded(R.sm).bg(t.badge_bg ?? t.accent).text_color(t.badge_fg ?? t.accent_foreground)
       .text_size(T.xs.size).font_family(mono()).flex().items_center().child(String(count)) : null;
-    return h_flex().mx(S.sm).p(2).gap(2).rounded(R.md).bg(t.hover)
+    return h_flex().mx(S.sm).p(S.xxs).gap(S.xxs).rounded(R.md).bg(t.hover)
       .child(seg("inbox", "收件箱", badge)).child(seg("workspace", "工作区", null));
   }
 
@@ -241,6 +266,9 @@ export default class Sidebar extends View {
         a = p;
       }
     };
+    const live = new Set(ts.map((x) => x.address));
+    // Keep what was seen only for terminals that still exist.
+    for (const a of [...seen.keys()]) if (!live.has(a)) seen.delete(a);
     const events = [];
     for (const term of ts) {
       if (!term.parent) continue;
@@ -253,51 +281,64 @@ export default class Sidebar extends View {
       if (before === undefined) events.push({ ...base, kind: "delegate" });
       else if (status !== before && (status === "blocked" || status === "done")) events.push({ ...base, kind: status });
     }
-    if (!events.length) return;
     const log = { ...(shared("steer.log") ?? {}) };
+    // A session that is gone, with nothing new for a week, leaves the log (once per start, then with each write).
+    let pruned = false;
+    if (first || events.length) {
+      const now = Date.now();
+      for (const [root, entries] of Object.entries(log)) {
+        const newest = Math.max(0, ...(entries ?? []).map((e) => e.at ?? 0));
+        if (!live.has(root) && now - newest > WEEK) { delete log[root]; pruned = true; }
+      }
+    }
+    if (!events.length) { if (pruned) setShared("steer.log", log); return; }
     // Seen before a restart: a child already in the log is not a new delegation,
     // and a state it last had is not news.
     const last = (e) => (log[e.root] ?? []).filter((x) => x.child === e.child).pop();
     const fresh = events.filter((e) => (e.kind === "delegate" ? !last(e) : last(e)?.kind !== e.kind));
-    if (!fresh.length) return;
+    if (!fresh.length) { if (pruned) setShared("steer.log", log); return; }
     for (const e of fresh) log[e.root] = [...(log[e.root] ?? []), e].slice(-60);
     setShared("steer.log", log);
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (this.top) {
       return h_flex().size_full().pr(S.sm).items_center()
         .child(div().flex_1())
-        .child(iconButton(t, "new-session", "plus", { size: 26, onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) }));
+        .child(iconButton(t, "new-session", "plus", { size: Z.button, tooltip: "新建会话", onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) }));
     }
-    this.record(terminals());
+    const ts = terminals();
+    this.record(ts);
+    this.resumeIfChanged(ts, cx);
+    if (!checking()) this.lookupRepos(cx);
     const groups = this.sessions();
     const all = groups.flatMap((g) => g.rows);
-    let inboxCount = 0;
-    const count = (r) => { if (r.status === "blocked" || r.status === "done") inboxCount++; r.children.forEach(count); };
+    // The inbox and the Dock badge count the same rows: sessions and sub-agents alike.
+    let inboxCount = 0, blocked = 0;
+    const count = (r) => {
+      if (r.status === "blocked" || r.status === "done") inboxCount++;
+      if (r.status === "blocked") blocked++;
+      r.children.forEach(count);
+    };
     all.forEach(count);
-    const blocked = all.filter((r) => r.status === "blocked").length;
     if (this.lastBadge !== blocked) { this.lastBadge = blocked; setBadge(blocked ? String(blocked) : null); }
 
     const searching = Boolean(this.query);
     const list = searching || this.view() === "workspace" ? this.tree(t, groups) : this.inbox(t, groups);
 
     return v_flex().size_full()
-      .child(h_flex().id("search").mx(S.sm).mb(S.sm).h(Z.control).px(S.sm + 2).gap(S.sm).rounded(R.md).bg(t.hover).items_center()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(icon("search", 14, t.dim))
-        .child(Input.new(this.search).flex_1().h_full().text_size(T.md.size).text_color(t.foreground)))
+      .child(searchBox(t, "search", this.search, this.searchFocused).mx(S.sm).mb(S.sm))
       .child(searching
-        ? h_flex().mx(S.sm).h(30).px(S.sm).items_center().text_size(T.sm.size).text_color(t.dim)
+        ? h_flex().mx(S.sm).h(Z.control).px(S.sm).items_center().text_size(T.sm.size).text_color(t.dim)
           .child(`搜索结果 · ${all.filter((r) => this.matches(r)).length} 个会话`)
         : this.segment(t, inboxCount))
-      .child(v_flex().id("tree").flex_1().min_h(0).px(S.xs).pt(S.xs).overflow_y_scrollbar()
-        .children(list.length ? list : [v_flex().px(S.md).py(S.lg).gap(S.sm + 2).items_start().text_size(T.sm.size).text_color(t.dim)
-          .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "没有待确认的会话" : "还没有会话")
+      .child(v_flex().id("tree").flex_1().min_h(0).px(S.sm).pt(S.xs).overflow_y_scrollbar()
+        .children(list.length ? list : [v_flex().px(S.md).py(S.lg).gap(S.sm + S.xxs).items_start().text_size(T.sm.size).text_color(t.dim)
+          .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "收件箱是空的" : "还没有会话")
           .when(!searching && this.view() !== "inbox", (el) => el.child(button(t, "empty-new", "新建会话", { iconName: "plus",
             onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) })))]))
-      .child(h_flex().h(44).px(S.sm).items_center()
-        .child(iconButton(t, "settings", "settings", { size: 28, onClick: () => openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640 }) })));
+      .child(h_flex().h(Z.header).px(S.sm).items_center()
+        .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay({ mod: "steer-settings", kind: "window", key: "steer-settings", width: 960, height: 640 }) })));
   }
 }

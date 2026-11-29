@@ -1,26 +1,42 @@
 // Steer's top bar (DESIGN 4): only the breadcrumb. branch · task · t4; in a
 // child agent's view the parent's id comes first and goes back to it:
 // t4 › branch · task · t8. No project name (the sidebar group says it), no buttons.
+//
+// Nothing here polls. A pane's branch comes with panes(); a child agent has
+// no pane, so its branch is read from its git HEAD file (no git process) when
+// it is first shown and again whenever that HEAD changes on disk.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, panes, terminals, spaces, agents, exec, run, theme } from "herdr";
-import { S, R, T, icon, mono, tid, tidChip, agentOf } from "./kit.js";
+import { focused, panes, terminals, spaces, agents, run, theme } from "herdr";
+import { S, R, T, Z, icon, mono, tid, tidChip, agentOf, gitDirs, headBranch, watchLoop } from "./kit.js";
 
 export default class Crumb extends View {
   init(_props, cx) {
-    this.branches = {};
-    cx.timer.every(5000, (cx) => this.refreshChild(cx));
+    this.branches = {}; // child address -> branch | null
+    this.watched = null; // { address, handle }
   }
 
-  // A child agent has no pane, so nothing reports its branch: ask git where it is.
-  refreshChild(cx) {
-    const child = this.child();
+  // Shows a child's branch, and follows it while that child is the one shown.
+  follow(child, cx) {
+    if (this.watched?.address === child?.address) return;
+    this.watched?.handle?.stop();
+    this.watched = child ? { address: child.address, handle: null } : null;
     if (!child?.cwd) return;
+    const mine = this.watched;
     cx.spawn(async (cx) => {
-      const r = await exec("git", ["branch", "--show-current"], { cwd: child.cwd }).catch(() => null);
-      const b = r?.stdout?.trim() || null;
-      if (this.branches[child.address] !== b) { this.branches[child.address] = b; cx.notify(); }
+      const dirs = await gitDirs(child.cwd);
+      if (this.watched !== mine) return;
+      const read = async (cx) => {
+        const b = await headBranch(dirs?.gitDir);
+        if (this.branches[child.address] !== b) { this.branches[child.address] = b; cx.notify(); }
+      };
+      await read(cx);
+      if (dirs && this.watched === mine) {
+        mine.handle = watchLoop(cx, dirs.gitDir, (paths, cx) => {
+          if (paths.some((p) => p.endsWith("/HEAD") || p === dirs.gitDir)) read(cx);
+        });
+      }
     });
   }
 
@@ -37,7 +53,7 @@ export default class Crumb extends View {
     const pane = panes().find((p) => p.pane === f?.pane);
     const tab = spaces().flatMap((s) => s.tabs).find((c) => c.id === f?.tab);
     const child = this.child();
-    if (child && !(child.address in this.branches)) { this.branches[child.address] = null; this.refreshChild(cx); }
+    this.follow(child, cx);
 
     const branch = child ? this.branches[child.address] : pane?.branch;
     const task = child ? (child.name || child.template || child.program?.name || "") : (tab?.named && tab.name !== "steer" ? tab.name : (agentOf(pane?.program, agents().find((a) => a.address === pane?.terminal)?.app ?? pane?.app)?.name || pane?.name || tab?.name || ""));
@@ -52,7 +68,7 @@ export default class Crumb extends View {
         .child(tid(pane.terminal))).child(sep("›"));
     }
     if (branch) {
-      row = row.child(h_flex().flex_none().gap(S.xs + 2).px(S.sm).h(22).rounded(R.sm + 2).bg(t.hover).items_center()
+      row = row.child(h_flex().flex_none().gap(S.xs + S.xxs).px(S.sm).h(Z.button - S.xs - S.xxs).rounded(R.sm).bg(t.hover).items_center()
         .child(icon("git-branch", 12, t.muted))
         .child(div().font_family(mono()).text_size(T.sm.size).text_color(t.muted).child(branch)))
         .child(sep("·"));
