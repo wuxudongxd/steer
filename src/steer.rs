@@ -212,7 +212,8 @@ pub fn line(j: &Value, state: Option<&str>) -> String {
     if !quota.is_empty() {
         parts.push(quota.join(" · "));
     }
-    parts.join(SEP)
+    // Whatever field a CLI puts an account in, the line never shows an email.
+    scrub_emails(&parts.join(SEP))
 }
 
 fn state_part(state: &str) -> Option<String> {
@@ -1028,6 +1029,12 @@ mod tests {
             "context_window": {"used_percentage": 43.2},
             "rate_limits": {"five_hour": {"used_percentage": 28}, "seven_day": {"used_percentage": 59}}});
         assert_eq!(plain(&line(&j, Some("blocked"))), "◆ 待确认 │ Opus 5.5 · high │ Context 43% │ 5h 72% · 7d 41%");
+    }
+
+    #[test]
+    fn the_status_line_never_shows_an_email() {
+        let j = json!({"model": {"display_name": "Signed in as e2e.user@example.com"}, "context_window": {"used_percentage": 5}});
+        assert_eq!(plain(&line(&j, None)), "Signed in as … │ Context 5%");
     }
 
     #[test]

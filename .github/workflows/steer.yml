@@ -136,9 +136,17 @@ jobs:
           fi
       # herdr-app's tests on macOS too, in the release profile so they reuse the
       # package build's dependencies (herdr-shell's fail on macOS upstream too).
+      # gpui records element bounds (debug_bounds) only with debug assertions:
+      # the five tests that click by them run on Linux only.
       - name: Tests (herdr-app, release)
         if: ${{ !cancelled() }}
-        run: cargo test --locked --release -p herdr-app --no-fail-fast -- --test-threads 4
+        run: |
+          cargo test --locked --release -p herdr-app --no-fail-fast -- --test-threads 4 \
+            --skip each_terminal_keeps_its_find_bar_inside_its_own_pane \
+            --skip find_bar_chevrons_step_older_up_and_newer_down \
+            --skip shipped_find_binding_opens_search_but_ctrl_f_reaches_the_program \
+            --skip fitted_popups_use_their_rendered_size_at_the_window_edge \
+            --skip popup_at_right_edge_snaps_inside
       - name: Note the sources the cache was built from
         run: scripts/ci-sources record
 

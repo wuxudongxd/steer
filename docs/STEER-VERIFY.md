@@ -82,7 +82,7 @@ herdr-shell 的 2 个失败与 Steer 无关：
 
 - 每次推送 main、提交 PR 或手动触发（workflow_dispatch，任意分支）时：
   - Linux（ubuntu-22.04）：令牌校验（`bun scripts/steer-tokens.ts --check`）、herdr-app 测试（`--no-fail-fast`，一次跑完报出全部失败）；
-  - macOS 15：`scripts/package` 打出 Steer.app 并上传构建产物 `steer-macos-aarch64`；用同一个 release 二进制 `steer check` 全部 steer-* mod（逐个检查，最后列出所有失败的 mod 再判失败）；再跑 `cargo test --release -p herdr-app --no-fail-fast`，复用打包的 release 缓存。
+  - macOS 15：`scripts/package` 打出 Steer.app 并上传构建产物 `steer-macos-aarch64`；用同一个 release 二进制 `steer check` 全部 steer-* mod（逐个检查，最后列出所有失败的 mod 再判失败）；再跑 `cargo test --release -p herdr-app --no-fail-fast`，复用打包的 release 缓存（gpui 只在 debug assertions 下记录元素位置 `debug_bounds`，靠它点击的 5 个界面测试在 macOS release 下跳过，Linux 照常跑）。
   - mod 只在 macOS 上检查；herdr-shell 的测试两边都不跑（上游已知在 macOS 上失败，见第 1 节）。
 - 打 `steer-v*` 标签时，再用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。
 - 不需要额外密钥，不设 `HERDR_APP_RELEASE`；所用 action 的固定版本都与上游一致。
