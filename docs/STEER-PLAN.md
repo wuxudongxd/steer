@@ -16,15 +16,15 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 
 | # | 内容 | 验收 | 状态 |
 |---|---|---|---|
-| M0 | fork、改名、关闭 Herdr 更新与遥测、令牌层（主题 + tokens.js）、能编译 | `cargo build`、`cargo test` 通过；`--check` 通过 | 完成（debug 全量测试复核中） |
-| M1 | Steer 布局骨架：侧栏（搜索、收件箱/工作区、按项目分组的会话树与子 Agent 行）、顶栏面包屑、终端卡片、右侧图标栏 + 抽屉 | 隔离环境截图与画板对照（深浅两套） | 骨架完成，深色已截图 |
-| M2 | 三个面板：变更（按分支范围、退回修改、暂存并提交）、文件（搜索、树、预览）、会话信息（汇总卡、协作记录、子会话视图） | 截图对照；对真实 git 仓库操作 | |
-| M3 | 启动：自动发现 CLI、启动卡片、按会话注入（状态栏、协作规则、`hc --skill` 提示）；agy 走 PinGate | 隔离环境实际启动 5 家 CLI | steer run 完成；Claude Code 实测通过 |
+| M0 | fork、改名、关闭 Herdr 更新与遥测、令牌层（主题 + tokens.js）、能编译 | `cargo build`、`cargo test` 通过；`--check` 通过 | 完成 |
+| M1 | Steer 布局骨架：侧栏（搜索、收件箱/工作区、按项目分组的会话树与子 Agent 行）、顶栏面包屑、终端卡片、右侧图标栏 + 抽屉 | 隔离环境截图与画板对照（深浅两套） | 完成：深浅两套已截图对照 |
+| M2 | 三个面板：变更（按分支范围、退回修改、暂存并提交）、文件（搜索、树、预览）、会话信息（汇总卡、协作记录、子会话视图） | 截图对照；对真实 git 仓库操作 | 完成 |
+| M3 | 启动：自动发现 CLI、启动卡片、按会话注入（状态栏、协作规则、`hc --skill` 提示）；agy 走 PinGate | 隔离环境实际启动 5 家 CLI | 完成：5 家实测，启动卡片 + worktree 实测 |
 | M4 | 统一状态栏：claude / agy / droid 命令型、codex 内置条目、devin 原生 | 各 CLI 实测一轮，状态栏格式符合 DESIGN 7.2 | 完成：5 家实测 |
 | M5 | 协作：父子会话树、协作记录、收件箱「待确认」与通知、协作规则、手动委派（「…」菜单） | 主 Agent 实际并行调用子 Agent 一次 | 完成：droid 主会话并行调 droid + Devin |
 | M6 | 会话存档与交接：5 家导入器、导出 history.md、同会话换 Agent、复述后等确认 | 实测 Claude Code → Codex 交接一次 | 完成：Claude Code → Codex → Antigravity 实测 |
 | M7 | 设置：通用 / Agent / 协作规则 / 交接 / 项目与 worktree / 终端 / 会话存档 | 截图对照画板 | 完成（只放生效的项，见 STEER-VERIFY 偏差表） |
-| M8 | 总验收：测试、截图逐张对照、端到端流程、文档 | 验收记录写入 docs/STEER-VERIFY.md | |
+| M8 | 总验收：测试、截图逐张对照、端到端流程、文档 | 验收记录写入 docs/STEER-VERIFY.md | 完成 |
 
 ## 进度记录
 
@@ -36,3 +36,4 @@ DESIGN.md（v0.4.0）定界面与行为；本文件只记顺序、进度和验�
 - 2026-11-29：M4 完成。droid：`✓ 已完成 │ Opus 5.5 · medium │ Context 2%`（droid 不给额度字段，不显示）；Devin 原生 `SWE-2 Flash Medium · Context 7%`；agy、Codex、Claude 已在 M6 中实测。状态栏原始 JSON（去掉 email）存 run/status/<t>.raw.json 供排查。
 - 2026-11-29：M5 完成。t5（droid）按注入规则用 `hc run --bg … steer run <agent> --child` 并行启动 t6（droid）与 t7（Devin），侧栏子行、协作记录、收件箱角标、待确认（t7 等 hc send 权限）均正确，主 Agent 收到两份 hc send 汇报并汇总。手动委派卡片：只读（t8）与可写（t9，新建 .worktrees/droid-l7os 并提交）均通过。修正：规则里直接写主会话终端 ID；新建 worktree 时把 /.worktrees/ 写入 .git/info/exclude；侧栏会话名优先用识别出的 Agent 名；handoff 第二次 ctrl+d 前先确认还没回到 shell。
 - 已知：Devin 每次启动都问一次主题（选「不再询问」会改它的全局配置，未选）；Devin 在问主题时不上报状态，herdr 不把它算作待确认。
+- 2026-11-29：M1 浅色截图与画板对照；M3 启动卡片「新建 worktree」实测（分支名改用本地时间）；打包产物改名 `dist/steer-<target>.tar.gz`。M8 验收记录见 docs/STEER-VERIFY.md（含偏差表与已知问题）。

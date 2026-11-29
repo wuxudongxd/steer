@@ -1,0 +1,72 @@
+# Steer 验收记录
+
+2026-11-29，本机 macOS（Apple Silicon）。全部在隔离环境中进行：`HC_SESSION=steer-dev`、`STEER_HOME=/var/tmp/steer-dev/home`，开发包 `/var/tmp/steer-dev/SteerDev.app`。使用者自己的 Herdr 与 core（default 会话）全程未停止、未连接。
+
+## 1. 自动测试
+
+| 范围 | 结果 |
+|---|---|
+| herdr-app（含 Steer 的 steer / archive / 渲染测试） | 589 通过，0 失败，2 忽略 |
+| herdr-app 集成测试（commands / notices / skill / colrv1 / shot_pixels） | 全部通过 |
+| herdr-shell（上游，未改动） | 734 通过，2 失败 |
+| `bun scripts/steer-tokens.ts --check` | 通过（主题与 tokens.js 与 DESIGN.md 一致） |
+| `steer check <mod>`（10 个 steer-* mod） | 全部通过 |
+
+herdr-shell 的 2 个失败与 Steer 无关：
+
+- `a_readonly_script_editor_remains_selectable`：在上游 fork 点 4c14b47 的原始代码上同样失败（render.rs:5796 断言），fork 之后 `crates/` 没有任何改动。
+- `websocket_sends_ordinary_and_custom_protocol_headers`：单独运行通过，只在整套并行运行时偶发失败。
+
+## 2. 端到端流程（真实 CLI）
+
+| 流程 | 做法 | 结果 |
+|---|---|---|
+| 启动（M3） | 启动卡片：选 Devin、ho-test、任务、勾「新建独立 worktree」 | 新建 `.worktrees/steer-…` 与分支 `steer/…`，Devin 在新 space 中带任务启动 |
+| 统一状态栏（M4） | 5 家各跑一轮 | Claude Code：`○ 空闲 │ DeepSeek-V4.1-Flash · WorkBuddy · high`；Codex：内置条目 `Working · 模型 high · Context · 额度`；Antigravity（PinGate）：`✓ 已完成 │ Gemini 4 Neon · high │ Context 3% │ 5h 99% · 7d 80%`；droid：`✓ 已完成 │ Opus 5.5 · medium │ Context 2%`；Devin 原生：`SWE-2 Flash Medium · Context 7%` |
+| 并行委派（M5） | droid 主会话 t5 收到「并行做两件只读小事」 | 按注入规则用 `hc run --bg … steer run <agent> --child` 同时启动 t6（droid）、t7（Devin）；侧栏子行、协作记录、收件箱角标、t7「待确认」都正确；两份 `hc send` 汇报回到 t5 并汇总 |
+| 手动委派（M5） | 「…」→ 委派子任务：只读一次、可写一次 | 只读 t8 汇报文件列表；可写 t9 在新 `.worktrees/droid-l7os` 中提交 `add colors`，主目录不变 |
+| 交接（M6） | t1：Claude Code（WorkBuddy 429）→ 卡片交接 Codex → 命令行交接 Antigravity | 同一终端、同一会话；Antigravity 读完 5 段完整历史，复述目标 / 决定 / 纠正 / 已完成 / 未完成（含补充说明），停下等确认；确认后完成任务 |
+| 设置（M7） | 7 页逐页打开；改协作上限、允许的 Agent、默认接手、终端字号 | steer.json / settings.json 正确写入且保留未知键；`steer rules` 立即变化；终端字号实时变化；测试值已恢复 |
+| 打包 | `scripts/package` | `dist/steer-macos-aarch64.tar.gz`，内含 `Steer.app`（`io.github.wuxudongxd.steer`，ad hoc 签名） |
+
+安全核对：
+
+- Antigravity 进程带 PinGate 的代理变量，外连全部到 127.0.0.1:17899（`lsof` 核对）。
+- 状态栏原始 JSON 去掉 email 后才落盘。
+- 未设置 `HERDR_APP_RELEASE`，因此 herdr 的更新、遥测、反馈发送在编译期关闭。
+
+## 3. 截图
+
+`docs/verify/`：
+
+- 01 深色 · 会话信息（历史 5 段、交接记录）
+- 02 深色 · 并行委派中（子 Agent 树、待确认、协作记录）
+- 03 浅色 · 变更面板按范围切换（master / 子 Agent worktree）
+- 04 浅色 · 协作记录
+- 05 交接卡片
+- 06 委派卡片
+- 07 启动卡片
+- 10–16 设置 7 页
+
+## 4. 与画板 / DESIGN 的偏差
+
+设置页只放真正生效的项。下列画板中的项，herdr 当前不支持或 Steer 一期不做，未做成假开关：
+
+| 项 | 原因 |
+|---|---|
+| 终端回滚行数、光标样式、光标闪烁 | herdr 的 settings.json 没有对应字段 |
+| 界面字号（不影响终端） | herdr 只有整体缩放（影响终端）或布局级 ui_font_size |
+| 分项系统通知（待确认 / 完成 / 子 Agent 汇报）、通知声音选择 | herdr 自己发通知，只提供提示音总开关（已做） |
+| 启动时恢复上次会话 | core 本就保留终端；没有可切换的选项 |
+| worktree 会话关闭后清理、合并工具 | 未实现清理；Steer 不做合并 |
+| 会话存档保留时长 | 未实现自动删除，目前永久保留 |
+| 额度用尽时提示交接 | 未实现（只能靠状态栏额度与 CLI 报错判断，留作后续） |
+
+浅色收件箱角标是红色实底，提交按钮在写了提交说明后才变成实色。这两处按 DESIGN v0.4.0 的令牌和状态规则走，和早期画板不同。
+
+## 5. 已知问题
+
+- Devin 每次启动都询问主题。选「不再询问」会改它的全局配置，所以没选；它在询问时不上报状态，herdr 不把它算作待确认。
+- Claude Code 和 Codex 本机走 WorkBuddy，测试当天被限流（429）。Codex 交接这一跳只验证到「收到交接提示并开始工作」，没有拿到模型回复，后半程改用 Antigravity 验证。
+- 首次在新目录启动时，各 CLI 会问一次是否信任该目录，这是 CLI 自己的行为。
+- 会话名在命令行直接 `steer run` 时取 Agent 名；经启动卡片且填写了任务时取任务名。

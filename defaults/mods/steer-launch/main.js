@@ -5,7 +5,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, knownAgents, pickFolder, exec, run, theme, props, closeOverlay, appHome, readTextFile, checking } from "herdr";
+import { spaces, panes, knownAgents, pickFolder, exec, run, theme, props, closeOverlay, appHome, readTextFile, checking, nextCommand } from "herdr";
 import { S, R, Z, T, icon, button, agentOf, excludeWorktrees } from "./kit.js";
 
 const AGENTS = [
@@ -34,6 +34,17 @@ export default class Launch extends View {
     this.task.on("submit", (_e, cx) => this.start(cx));
     if (checking()) return;
     this.task.focus();
+    // steer-launch.agent:<key> / .task:<text> / .folder:<path> / .worktree / .go: the same as the controls.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "go") this.start(cx);
+        else if (c === "worktree") { this.worktree = !this.worktree; cx.notify(); }
+        else if (c.startsWith("agent:") && AGENTS.some((a) => a.key === c.slice(6))) { this.agent = c.slice(6); cx.notify(); }
+        else if (c.startsWith("task:")) { this.task.set_value(c.slice(5)); cx.notify(); }
+        else if (c.startsWith("folder:")) { const f = c.slice(7); if (!this.folders.includes(f)) this.folders.push(f); this.folder = f; cx.notify(); }
+      }
+    });
     cx.spawn(async (cx) => {
       const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
       if (cfg?.agents?.default) this.agent = cfg.agents.default;
@@ -55,7 +66,8 @@ export default class Launch extends View {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder });
         if (top.code !== 0) throw new Error("这个文件夹不是 git 仓库，不能新建 worktree");
         const repo = top.stdout.trim();
-        const branch = `steer/${new Date().toISOString().slice(5, 16).replace(/[-T:]/g, "")}`;
+        const d = new Date(), two = (n) => String(n).padStart(2, "0");
+        const branch = `steer/${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
         const dir = `${repo}/.worktrees/${branch.replace("/", "-")}`;
         await excludeWorktrees(exec, repo);
         const r = await exec("git", ["worktree", "add", dir, "-b", branch], { cwd: repo });
