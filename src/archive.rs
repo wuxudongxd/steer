@@ -930,6 +930,7 @@ fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Val
         _ => {}
     }
     // Another terminal now has this address: the segment's terminal is gone.
+    // (Assumes core keeps a terminal's created_ms across its own restart.)
     if let (Some(was), Some(is)) = (last.get("terminal_created").and_then(Value::as_u64), d.get("created_ms").and_then(Value::as_u64))
         && was != is
     {
@@ -941,6 +942,8 @@ fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Val
     let shell_alive = (cx.alive)(shell as u32, last.get("shell_start").and_then(Value::as_u64));
     let agent_alive = last.get("agent_pid").and_then(Value::as_u64).and_then(|p| (cx.alive)(p as u32, last.get("agent_start").and_then(Value::as_u64)));
     if !at_shell(d) {
+        // (Assumes the CLI runs in the process `steer run` exec'd into, or waits
+        // for what it starts: a launcher that forks and exits would look quit.)
         // Something runs there: the agent (or an editor it opened), or what the
         // person ran in the shell after quitting it (vim, ssh). The agent's own
         // process gone and its shell still there tells the second.
