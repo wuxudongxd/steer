@@ -8181,7 +8181,11 @@ export default class Fill extends View {
         let shot = |cx: &mut HeadlessAppContext| {
             for _ in 0..3 {
                 cx.run_until_parked();
-                cx.update_window(window.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+                cx.update_window(window.into(), |view, window, cx| {
+                    // The offline core's update error card would cover the window.
+                    view.downcast::<super::AppWindow>().unwrap().update(cx, |this, _| this.core_update_error_dismissed = crate::update::core().error);
+                    let _ = window.draw(cx);
+                }).unwrap();
             }
             cx.update_window(window.into(), |_, window, _| {
                 let (image, scale) = (window.render_to_image().unwrap(), window.scale_factor());
@@ -8193,11 +8197,14 @@ export default class Fill extends View {
         let green = |p: [u8; 4]| p[1] > 200 && p[0] < 80 && p[2] < 80;
         let yellow = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
 
-        // Whatever the app opened itself (What's new) is out of the way.
+        // Whatever the app shows itself (What's new, the offline core's
+        // update error card) is out of the way.
         cx.run_until_parked();
         cx.update_window(window.into(), |view, window, cx| {
             let view = view.downcast::<super::AppWindow>().unwrap();
             view.update(cx, |this, cx| {
+                this.core_update_error_dismissed = crate::update::core().error;
+                this.update_ready = None;
                 for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
                     this.remove_overlay(&id, window, cx);
                 }
