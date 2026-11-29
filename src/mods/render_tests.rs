@@ -251,6 +251,10 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                // The sidebar brings back agents lost with their shell.
+                "exec" if first == "/fixture/app/bin/steer" && a.get(1).map(from_host) == Some(json!(["resume", "--auto"])) => {
+                    Some(json!({"code":0,"stdout":"{\"resumed\":[]}","stderr":""}))
+                }
                 "exec"
                     if first == "git"
                         && [
