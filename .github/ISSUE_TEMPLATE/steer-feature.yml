@@ -1,0 +1,22 @@
+name: Steer 功能建议
+description: 希望 Steer 增加或改变的行为。
+labels: [enhancement, steer]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决的问题
+      description: 现在哪里不方便，在什么场景下遇到
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的做法
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的其他做法
+  - type: markdown
+    attributes:
+      value: Steer 只使用各 CLI 自己提供的数据，不为显示信息额外请求任何服务，也不改 CLI 的全局配置；需要打破这些约束的建议请说明理由。

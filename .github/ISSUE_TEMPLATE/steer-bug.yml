@@ -1,0 +1,44 @@
+name: Steer 问题反馈
+description: Steer 的界面、steer 命令、委派、交接、存档或自动恢复出了问题。
+labels: [bug, steer]
+body:
+  - type: markdown
+    attributes:
+      value: 提交前请从日志和截图里去掉密钥、邮箱和其他个人信息。
+  - type: textarea
+    id: happened
+    attributes:
+      label: 发生了什么
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望的结果
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 新建会话，选 Codex
+        2. ...
+  - type: dropdown
+    id: agent
+    attributes:
+      label: 涉及的 Agent
+      multiple: true
+      options: [Claude Code, Codex, Antigravity, Factory droid, Devin, 与 Agent 无关]
+  - type: input
+    id: version
+    attributes:
+      label: Steer 版本
+      description: "`steer --version` 的输出，或设置页左下角的版本号"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 系统与 herdr-core 版本
+      placeholder: macOS 26.1（Apple Silicon），hc 0.1.11
