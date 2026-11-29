@@ -3,3 +3,7 @@
 /.brain
 /AGENTS.local.md
 /target-test
+
+# gpui-shell writes these into a mod folder when it loads it (herdr-app check, editors).
+/defaults/mods/*/gpui-kit.d.ts
+/defaults/mods/*/jsconfig.json

@@ -1,52 +1,11 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
-import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, appHome } from "herdr";
-import { S, R as RAD, Z, T, icon, button, mono } from "./kit.js";
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, Editor, EditorState, InputState } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, settings, window } from "herdr";
+import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, gitNoise, inIgnored, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
 
-// The panels share data in one VM, but their host tasks belong to separate copies.
-const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
-
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
-  const repo = JSON.stringify([on, root]), now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
-  }
-  while (current()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
-      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      if (!allowInactive && window()?.active === false) return null;
-      const next = {};
-      next.task = cx.spawn(async cx => {
-        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
-        try {
-          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now(), duration = finished - next.started;
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
-          next.pollAt = finished + Math.max(10000, delay);
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
-    if (!current()) return null;
-    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
-    return scan;
-  }
-  return null;
-}
+const PAGE = "files";
+const CHEVRON = 12; // the folder chevron's box; a child row indents by it and the gap
 
 function location() {
   const space = spaces().find(s => s.active), f = focused();
@@ -87,43 +46,59 @@ export default class Files extends View {
   init(_props, cx) {
     this.query = ""; this.results = null;
     this.searchInput = InputState.new({ placeholder: "搜索文件名或内容" });
-    this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value().trim(); this.search(cx); });
+    // Search as you type, once typing pauses (each search runs git twice).
+    this.searchInput.on("change", (_e, cx) => {
+      this.query = this.searchInput.value().trim();
+      this.searchTimer?.cancel();
+      if (!this.query) { this.asked = (this.asked ?? 0) + 1; this.results = null; cx.notify(); return; }
+      this.searchTimer = cx.timer.after(250, (cx) => this.search(cx));
+    });
+    this.searchInput.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
+    this.searchInput.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    this.names = null; // { key, list }: git ls-files for a root, until its folder changes
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
-    cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
-  refreshIfDue(cx) {
-    const active = window()?.active !== false, context = this.context;
-    const refocused = active && this.windowActive === false;
-    this.windowActive = active;
-    if (!context) return;
-    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || this.loading) return;
-    const now = Date.now();
-    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
-  }
+  refreshIfDue(cx) { refreshIfDue(this, PAGE, cx); }
 
-  watch(root, context, cx) {
-    if (context.on || context.watch?.root === root) return;
-    context.watch?.pending?.cancel();
-    const watch = { root };
-    context.watch = watch;
-    cx.spawn(async cx => {
-      try {
-        while (this.context === context && context.watch === watch) {
-          watch.pending = watchFolder(root);
-          const paths = await watch.pending;
-          if (paths.length && context.watch === watch && this.current(context)) {
-            context.dirtyAt = Date.now() + 1;
-            this.refreshIfDue(cx);
+  // The folder changed on disk: the file list for search is stale.
+  dirty() { this.names = null; }
+
+  // A file browser shows ignored folders too (dist/, target/, an opened node_modules/x).
+  // Git's own churn is dropped. A change inside an ignored folder re-lists only the open
+  // folder it is in (no git: its status can't change), at most once a second; anything
+  // else reloads the panel. Returns whether to reload.
+  watchBatch(paths, repo, ignored, cx) {
+    const cwd = this.root;
+    let reload = false;
+    for (const p of paths) {
+      if (p === cwd || p === repo) { reload = true; continue; }
+      if (gitNoise(p, repo)) continue;
+      if (!inIgnored(p, repo, ignored)) { reload = true; continue; }
+      const rel = p.startsWith(`${cwd}/`) ? p.slice(cwd.length + 1) : null;
+      if (rel === null) continue;
+      const parent = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+      if (parent === "" || this.folders.has(parent)) (this.relist ??= new Set()).add(parent);
+    }
+    if (!reload && this.relist?.size && !this.relistTimer) {
+      const context = this.context;
+      this.relistTimer = cx.timer.after(1000, (cx) => {
+        this.relistTimer = null;
+        const folders = [...(this.relist ?? [])];
+        this.relist = null;
+        if (!this.current(context) || this.loading) return;
+        cx.spawn(async (cx) => {
+          for (const f of folders) {
+            if (!this.current(context)) return;
+            await this.loadFolder(f, context).catch(() => null);
           }
-        }
-      } catch {
-        if (context.watch === watch) context.watch = null;
-      }
-    });
+          cx.notify();
+        });
+      });
+    }
+    return reload;
   }
 
   current(context) {
@@ -151,6 +126,10 @@ export default class Files extends View {
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
       this.loading = false;
+      // Another session's folder: its search starts empty.
+      this.searchTimer?.cancel(); this.asked = (this.asked ?? 0) + 1;
+      if (this.query) { this.query = ""; this.searchInput.set_value(""); }
+      this.results = null; this.names = null;
       if (saved?.file) this.show(saved.file, cx);
     }
     const context = this.context;
@@ -158,7 +137,7 @@ export default class Files extends View {
     if (!cwd) {
       context.catchUp = false;
       context.dirtyAt = 0;
-      context.pollAt = now + 10000;
+      context.pollAt = Infinity; // nothing to read until another folder is shown
       return;
     }
     if (this.loading) return;
@@ -175,18 +154,22 @@ export default class Files extends View {
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        this.watch(cwd, context, cx);
+        const root = await repoRoot(cwd, on).catch(() => null);
+        if (!this.current(context)) return;
+        // A repo's folder is watched (noise dropped). Any other folder is not: a home folder
+        // never stops changing (~/Library). It is read again when the panel is shown again,
+        // another session is shown, or a folder is opened.
+        if (root) watchRepo(this, PAGE, cwd, context, cx, root);
+        else context.pollAt = Infinity;
         const dirtyAtListing = context.dirtyAt;
         for (const path of ["", ...this.folders]) {
           if (!this.current(context)) return;
           await this.loadFolder(path, context);
         }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
         const marks = {};
         let covered = dirtyAtListing;
-        if (top?.code === 0) {
-          const root = top.stdout.trim();
+        if (root) {
           const scan = await repoStatus(root, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;
@@ -244,7 +227,7 @@ export default class Files extends View {
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "这个文件已不存在"; return; }
         if (text.includes("\0")) { this.fileError = "二进制文件，无法预览"; return; }
-        const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
+        const t = steerTheme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
@@ -258,12 +241,13 @@ export default class Files extends View {
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
-      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
+      out.push(h_flex().id(`file-${path}`).h(Z.button).flex_none().pl(S.sm + depth * (CHEVRON + S.sm)).pr(S.sm).gap(S.sm).items_center().rounded(RAD.md).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
-        .child(entry.dir ? svg(`mods/steer-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
-        .child(svg(`mods/steer-files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
+        .child(entry.dir ? icon(`chevron-${open ? "down" : "right"}`, CHEVRON, t.dim) : div().w(CHEVRON).flex_none())
+        .child(icon(entry.dir ? "folder" : "file", 14, t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
-        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
+        // A fixed-width mark slot (DESIGN 7.2 文件树), colored as the changes panel colors it.
+        .child(div().flex_none().w(S.md).text_size(T.xs.size).text_color(mark === "A" ? t.diff_add : mark === "D" || mark === "U" ? t.diff_del : t.blocked).child(mark ?? "")));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
@@ -274,12 +258,20 @@ export default class Files extends View {
     const q = this.query, root = this.root, on = this.context?.on ?? null;
     if (!q || !root) { this.results = null; cx.notify(); return; }
     const ask = (this.asked = (this.asked ?? 0) + 1);
+    const namesKey = JSON.stringify([on, root]);
     cx.spawn(async (cx) => {
-      const names = await exec("git", ["ls-files", "-co", "--exclude-standard"], { cwd: root, on }).catch(() => null);
+      // The file list is read once per folder and kept until the folder changes (dirty()).
+      let list = this.names?.key === namesKey ? this.names.list : null;
+      if (!list) {
+        const names = await exec("git", ["ls-files", "-co", "--exclude-standard"], { cwd: root, on }).catch(() => null);
+        list = names?.code === 0 ? names.stdout.split("\n").filter(Boolean) : [];
+        if (ask === this.asked && names?.code === 0) this.names = { key: namesKey, list };
+      }
+      if (ask !== this.asked) return;
       const hits = await exec("git", ["grep", "-I", "-i", "-n", "--max-count", "1", "-F", "--", q], { cwd: root, on }).catch(() => null);
       if (ask !== this.asked) return;
       const lower = q.toLowerCase();
-      const byName = (names?.stdout ?? "").split("\n").filter((f) => f && f.toLowerCase().includes(lower)).slice(0, 30).map((path) => ({ path }));
+      const byName = list.filter((f) => f.toLowerCase().includes(lower)).slice(0, 30).map((path) => ({ path }));
       const byText = (hits?.stdout ?? "").split("\n").filter(Boolean).slice(0, 30).map((l) => {
         const m = l.match(/^(.*?):(\d+):(.*)$/);
         return m ? { path: m[1], line: Number(m[2]), text: m[3].trim() } : null;
@@ -293,19 +285,21 @@ export default class Files extends View {
     const path = this.file && this.root ? `${this.root}/${this.file}` : null;
     if (!path) return;
     cx.spawn(async () => {
-      const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
+      const { value: cfg } = await readSteerConfig();
       const app = cfg?.projects?.editor || "Visual Studio Code";
       await exec("open", ["-a", app, path]).catch(() => null);
     });
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
+    // Read a folder only while the panel is on screen; a hidden panel catches up when shown.
+    const shown = windowActive() && panelShown(PAGE);
+    if (key() !== this.context?.key) { if (shown || !this.context) this.refresh(cx); }
     else this.refreshIfDue(cx);
-    const t = theme();
+    const t = steerTheme();
     const font = this.code ? settings() : null;
     if (!this.searchInput) return div();
-    const results = this.query && this.results ? this.results.map((r, i) => h_flex().id(`hit-${i}`).flex_none().min_h(30).px(S.sm).gap(S.sm).items_center().rounded(RAD.md - 2)
+    const results = this.query && this.results ? this.results.map((r, i) => h_flex().id(`hit-${i}`).flex_none().min_h(Z.control).px(S.sm).gap(S.sm).items_center().rounded(RAD.md)
       .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.show(r.path, cx); cx.notify(); })
       .child(icon("file", 13, t.muted))
       .child(v_flex().min_w(0).flex_1()
@@ -318,17 +312,15 @@ export default class Files extends View {
         .child(div().text_size(T.lg.size).font_semibold().child("文件"))
         .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono()).text_size(T.sm.size).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
       .when(!this.file, el => el
-        .child(h_flex().id("files-search").mx(S.md).mt(S.md).h(Z.control).px(S.sm + 2).gap(S.sm).rounded(RAD.md).bg(t.hover).items_center()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(icon("search", 14, t.dim)).child(Input.new(this.searchInput).flex_1().h_full().text_size(T.md.size).text_color(t.foreground)))
-        .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(S.sm).children(results ?? this.rows("", 0, [], t))
+        .child(searchBox(t, "files-search", this.searchInput, this.searchFocused).flex_none().mx(S.md).mt(S.md))
+        .child(scrollY("files-tree", v_flex().w_full().p(S.sm).children(results ?? this.rows("", 0, [], t))
           .when(Boolean(results) && !results.length, (el) => el.child(div().p(S.sm).text_size(T.sm.size).text_color(t.dim).child("没有匹配的文件")))
           .when(!results && (Boolean(this.error) || !this.entries.get("")?.length), el => el.child(div().p(S.sm).text_size(T.sm.size).text_color(t.dim).child(this.error || (this.loading ? "正在读取文件…" : this.root ? "没有文件" : "没有文件夹"))))
-          .when(this.limited, el => el.child(div().p(S.sm).text_size(T.xs.size).text_color(t.dim).child("每个文件夹最多显示 500 项，共 5,000 项")))))
+          .when(this.limited, el => el.child(div().p(S.sm).text_size(T.sm.size).text_color(t.dim).child("每个文件夹最多显示 500 项，共 5,000 项"))))))
       .when(Boolean(this.file), el => el.child(this.code
-        ? Editor.new(this.code).font_family(font.font_family).text_size(Math.min(font.font_size ?? 13, 12.5)).flex_1().min_h(0)
+        ? Editor.new(this.code).font_family(font.font_family).text_size(Math.min(font.font_size ?? T.md.size, T.mono_md.size)).flex_1().min_h(0)
         : div().p(S.md).text_color(t.dim).child(this.fileError || "正在读取文件…"))
-        .child(h_flex().flex_none().h(52).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
+        .child(h_flex().flex_none().h(FOOTER).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
           .child(div().flex_1())
           .child(button(t, "open-editor", "在编辑器中打开", { iconName: "external-link", onClick: (_e, cx) => this.openInEditor(cx) }))));
   }

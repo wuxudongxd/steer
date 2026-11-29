@@ -5,25 +5,23 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, knownAgents, pickFolder, exec, run, theme, props, closeOverlay, appHome, readTextFile, checking, nextCommand } from "herdr";
-import { S, R, Z, T, icon, button, agentOf, excludeWorktrees } from "./kit.js";
-
-const AGENTS = [
-  { key: "claude", program: "claude", name: "Claude Code", letter: "C" },
-  { key: "codex", program: "codex", name: "Codex", letter: "X" },
-  { key: "agy", program: "antigravity", name: "Antigravity", letter: "A" },
-  { key: "droid", program: "droid", name: "droid", letter: "D" },
-  { key: "devin", program: "devin", name: "Devin", letter: "V" },
-];
+import { spaces, panes, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
+const two = (n) => String(n).padStart(2, "0");
+/** steer/1129-153012: a new worktree's branch, unique to the second. */
+export function worktreeBranch(d = new Date()) {
+  return `steer/${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
+}
 
 export default class Launch extends View {
   init(_props, cx) {
     this.agent = "claude";
-    this.installed = {};
+    this.known = null;
     this.worktree = false;
     this.error = null;
+    this.broken = false;
     this.busy = false;
     const ps = panes();
     const shown = spaces().find((s) => s.active);
@@ -34,103 +32,99 @@ export default class Launch extends View {
     this.task.on("submit", (_e, cx) => this.start(cx));
     if (checking()) return;
     this.task.focus();
+    let loaded;
+    this.ready = new Promise((r) => { loaded = r; });
+    cx.spawn(async (cx) => {
+      try {
+        const { value: cfg, broken } = await readSteerConfig();
+        this.broken = broken;
+        if (AGENTS.some((a) => a.key === cfg?.agents?.default)) this.agent = cfg.agents.default;
+        cx.notify();
+      } finally { loaded(); }
+      this.known = await knownAgents().catch(() => []);
+      cx.notify();
+    });
     // steer-launch.agent:<key> / .task:<text> / .folder:<path> / .worktree / .go: the same as the controls.
     cx.spawn(async (cx) => {
+      await this.ready; // the default agent from steer.json must not override a command
       for (;;) {
         const c = await nextCommand();
         if (c === "go") this.start(cx);
-        else if (c === "worktree") { this.worktree = !this.worktree; cx.notify(); }
-        else if (c.startsWith("agent:") && AGENTS.some((a) => a.key === c.slice(6))) { this.agent = c.slice(6); cx.notify(); }
-        else if (c.startsWith("task:")) { this.task.set_value(c.slice(5)); cx.notify(); }
-        else if (c.startsWith("folder:")) { const f = c.slice(7); if (!this.folders.includes(f)) this.folders.push(f); this.folder = f; cx.notify(); }
+        else if (c === "worktree") this.worktree = !this.worktree;
+        else if (c.startsWith("agent:") && AGENTS.some((a) => a.key === c.slice(6))) this.agent = c.slice(6);
+        else if (c.startsWith("task:")) this.task.set_value(c.slice(5));
+        else if (c.startsWith("folder:")) { const f = c.slice(7); if (!this.folders.includes(f)) this.folders.push(f); this.folder = f; }
+        cx.notify();
       }
-    });
-    cx.spawn(async (cx) => {
-      const cfg = JSON.parse((await readTextFile(`${appHome()}/steer.json`).catch(() => null)) || "{}");
-      if (cfg?.agents?.default) this.agent = cfg.agents.default;
-      const known = await knownAgents().catch(() => []);
-      for (const a of AGENTS) this.installed[a.key] = known.some((k) => k.key === a.program && k.installed);
-      cx.notify();
     });
   }
 
-  async start(cx) {
+  // Synchronous on purpose: a click's cx is gone once the handler returns,
+  // so the work and its error report run in a task of their own.
+  start(cx) {
     if (this.busy || !this.folder) return;
-    this.busy = true; this.error = null; cx.notify();
+    this.busy = true; this.error = null;
     const task = this.task.value().trim();
     const argv = [`${appHome()}/bin/steer`, "run", this.agent, ...(task ? ["--task", task] : [])];
     const name = task ? [...task].slice(0, 24).join("") : undefined;
-    try {
-      let folder = this.folder;
-      if (this.worktree) {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder });
-        if (top.code !== 0) throw new Error("这个文件夹不是 git 仓库，不能新建 worktree");
-        const repo = top.stdout.trim();
-        const d = new Date(), two = (n) => String(n).padStart(2, "0");
-        const branch = `steer/${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
-        const dir = `${repo}/.worktrees/${branch.replace("/", "-")}`;
-        await excludeWorktrees(exec, repo);
-        const r = await exec("git", ["worktree", "add", dir, "-b", branch], { cwd: repo });
-        if (r.code !== 0) throw new Error(r.stderr.trim() || "git worktree add 失败");
-        folder = dir;
-        run("space.new", { folder, argv, ...(name ? { tab: name } : {}) });
-      } else {
-        const ps = panes();
-        const space = spaces().find((s) => !s.machine && (ps.find((p) => s.tabs.some((c) => c.id === p.tab) && p.cwd)?.cwd || s.folder) === folder);
-        if (space) run("tab.new", { space: space.id, folder, argv, ...(name ? { name } : {}) });
-        else run("space.new", { folder, argv, ...(name ? { tab: name } : {}) });
+    const folder = this.folder, worktree = this.worktree;
+    cx.spawn(async (cx) => {
+      try {
+        if (worktree) {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder });
+          if (top.code !== 0) throw new Error("这个文件夹不是 git 仓库，不能新建 worktree");
+          const repo = top.stdout.trim();
+          const branch = worktreeBranch();
+          const dir = `${repo}/.worktrees/${branch.replace("/", "-")}`;
+          await excludeWorktrees(exec, repo);
+          const r = await exec("git", ["worktree", "add", dir, "-b", branch], { cwd: repo });
+          if (r.code !== 0) throw new Error(r.stderr.trim() || "git worktree add 失败");
+          run("space.new", { folder: dir, argv, ...(name ? { tab: name } : {}) });
+        } else {
+          const ps = panes();
+          const space = spaces().find((s) => !s.machine && (ps.find((p) => s.tabs.some((c) => c.id === p.tab) && p.cwd)?.cwd || s.folder) === folder);
+          if (space) run("tab.new", { space: space.id, folder, argv, ...(name ? { name } : {}) });
+          else run("space.new", { folder, argv, ...(name ? { tab: name } : {}) });
+        }
+        closeOverlay(props().overlay);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+        this.busy = false;
+        cx.notify();
       }
-      closeOverlay(props().overlay);
-    } catch (e) {
-      this.error = String(e?.message ?? e);
-      this.busy = false;
-      cx.notify();
-    }
-  }
-
-  chip(t, id, on, children, onClick, disabled = false) {
-    return h_flex().id(id).h(28).px(S.md - 2).gap(S.xs + 2).rounded(R.md).items_center().text_size(T.sm.size)
-      .border_1().border_color(on ? t.foreground : t.input).when(on, (el) => el.bg(t.selected))
-      .when(disabled, (el) => el.opacity(0.45))
-      .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
-      .on_click((e, cx) => { if (!disabled) onClick(e, cx); })
-      .children(children);
+    });
+    cx.notify();
   }
 
   render(cx) {
-    const t = theme();
-    const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + 2).child(s);
-    const letter = (l) => div().w(18).h(18).rounded(5).border_1().border_color(t.input).flex().items_center().justify_center()
-      .text_size(10).font_semibold().text_color(t.muted).child(l);
-    return v_flex().w_full().bg(t.popover).rounded(R.lg)
+    const t = steerTheme();
+    const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
+    // No background of its own: the dialog frame paints `popover` with its rounded corners.
+    return v_flex().w_full()
       .child(h_flex().px(S.lg).pt(S.lg).pb(S.sm).items_center().justify_between()
         .child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("新建会话"))
         .child(div().id("close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child(icon("x", 14, t.muted))))
       .child(v_flex().px(S.lg).pb(S.md).gap(S.md)
-        .child(v_flex().child(label("Agent")).child(h_flex().gap(S.xs + 2).flex_wrap().children(AGENTS.map((a) =>
-          this.chip(t, `agent-${a.key}`, this.agent === a.key, [letter(a.letter), div().child(a.name)],
-            (_e, cx) => { this.agent = a.key; cx.notify(); }, this.installed[a.key] === false)))))
-        .child(v_flex().child(label("项目")).child(h_flex().gap(S.xs + 2).flex_wrap()
-          .children(this.folders.map((f, i) => this.chip(t, `folder-${i}`, this.folder === f, [icon("folder", 12, t.muted), div().child(base(f))],
-            (_e, cx) => { this.folder = f; cx.notify(); })))
-          .child(this.chip(t, "folder-pick", false, [icon("folder-open", 12, t.muted), div().child("选择文件夹…")], (_e, cx) => {
+        .when(this.broken, (el) => el.child(brokenHint(t, steerJson())))
+        .child(v_flex().child(label("Agent")).child(h_flex().gap(S.xs + S.xxs).flex_wrap().children(AGENTS.map((a) =>
+          agentChip(t, `agent-${a.key}`, a, { on: this.agent === a.key, disabled: installedIn(this.known, a) === false,
+            onClick: (_e, cx) => { this.agent = a.key; cx.notify(); } })))))
+        .child(v_flex().child(label("项目")).child(h_flex().gap(S.xs + S.xxs).flex_wrap()
+          .children(this.folders.map((f, i) => chip(t, `folder-${i}`, this.folder === f, [icon("folder", 12, t.muted), div().child(base(f))],
+            { tooltip: f, onClick: (_e, cx) => { this.folder = f; cx.notify(); } })))
+          .child(chip(t, "folder-pick", false, [icon("folder-open", 12, t.muted), div().child("选择文件夹…")], { onClick: (_e, cx) => {
             cx.spawn(async (cx) => {
               const f = await pickFolder({ prompt: "选择项目文件夹" });
               if (f) { if (!this.folders.includes(f)) this.folders.push(f); this.folder = f; cx.notify(); }
             });
-          }))))
-        .child(v_flex().child(label("任务")).child(h_flex().id("task").h(Z.control + 6).px(S.md - 2).rounded(R.md).bg(t.hover).items_center()
+          } }))))
+        .child(v_flex().child(label("任务")).child(h_flex().id("task").h(Z.control + S.xs + S.xxs).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
           .child(Input.new(this.task).flex_1().h_full().text_size(T.md.size).text_color(t.foreground))))
-        .child(h_flex().id("worktree").gap(S.sm).items_center().cursor_pointer().text_size(T.sm.size).text_color(t.foreground)
-          .on_click((_e, cx) => { this.worktree = !this.worktree; cx.notify(); })
-          .child(div().w(14).h(14).rounded(4).border_1().border_color(this.worktree ? t.foreground : t.input)
-            .when(this.worktree, (el) => el.bg(t.foreground)).flex().items_center().justify_center()
-            .when(this.worktree, (el) => el.child(icon("check", 10, t.background))))
-          .child("新建独立 worktree 隔离运行"))
-        .when(Boolean(this.error), (el) => el.child(h_flex().gap(S.xs + 2).items_center().text_size(T.sm.size).text_color(t.blocked)
+        .child(checkbox(t, "worktree", this.worktree, "新建独立 worktree 隔离运行", (_e, cx) => { this.worktree = !this.worktree; cx.notify(); }))
+        .when(Boolean(this.error), (el) => el.child(h_flex().gap(S.xs + S.xxs).items_center().text_size(T.sm.size).text_color(t.blocked)
           .child(icon("triangle-alert", 12, t.blocked)).child(this.error))))
-      .child(h_flex().px(S.lg).py(S.md - 2).gap(S.sm).justify_end().border_t_1().border_color(t.border)
+      .child(h_flex().px(S.lg).py(S.sm + S.xxs).gap(S.sm).justify_end().border_t_1().border_color(t.border)
         .child(button(t, "cancel", "取消", { onClick: () => closeOverlay(props().overlay) }))
-        .child(button(t, "start", this.busy ? "正在启动…" : "开始", { primary: true, onClick: (_e, cx) => this.start(cx) })));
+        .child(button(t, "start", this.busy ? "正在启动…" : "开始", { primary: true, disabled: this.busy || !this.folder, onClick: (_e, cx) => this.start(cx) })));
   }
 }
