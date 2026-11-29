@@ -202,6 +202,8 @@ fn main() {
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
     steer::install_shim();
+    // The agent states this app keeps for `steer statusline` are its own (run/status/app.pid).
+    steer::note_app_started();
     if let Ok(core) = &core {
         update::after_update(core.clone());
     }

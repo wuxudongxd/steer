@@ -66,7 +66,7 @@ fn record(dir: &Path, terminal: &str, agent: &str, j: &Value, state: Option<&str
         status_dir(dir);
         let mut info = info;
         info["at"] = crate::archive::now_ms().into();
-        write_atomic(&path, info.to_string().as_bytes());
+        let _ = write_atomic(&path, info.to_string().as_bytes());
     }
     // The raw JSON the CLI gave (conversation titles, paths) is not kept.
     let _ = std::fs::remove_file(dir.join(format!("{name}.raw.json")));
@@ -79,13 +79,17 @@ fn file_name(terminal: &str) -> String {
 /// Writes through a temporary file of its own and a rename, so a reader (or
 /// another status line call at the same moment) never sees half a file. Only
 /// the user can read it (0600).
-fn write_atomic(path: &Path, bytes: &[u8]) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("not a file path"));
+    };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = dir.join(format!(".{}.{}.{nanos}.tmp", name.to_string_lossy(), std::process::id()));
-    if write_private(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    let result = write_private(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    result
 }
 
 /// A file only the user can read (0600 on Unix), written whole.
@@ -142,51 +146,112 @@ pub fn scrub_emails(s: &str) -> String {
 
 /// The agent status herdr-core reports for a terminal (working, blocked,
 /// done, idle), as the app last saw it: run/status/<terminal>.state, which the
-/// app keeps from the core's events. A status line call starts nothing: with
-/// the app closed there is no file and no state shown.
+/// app keeps from the core's events. A status line call starts nothing. Only
+/// while the app that wrote them runs (run/status/app.pid): after it quit or
+/// crashed nobody keeps them, and no state is shown.
 fn state_of(dir: &Path, terminal: &str) -> Option<String> {
+    let pid = std::fs::read_to_string(dir.join("app.pid")).ok()?.trim().parse::<u32>().ok()?;
+    if !alive(pid) {
+        return None;
+    }
     std::fs::read_to_string(dir.join(format!("{}.state", file_name(terminal)))).ok().filter(|s| !s.is_empty())
 }
 
-/// The terminals' states the app has written, so only changes touch the disk.
-static WRITTEN: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Whether a process of this user with this id runs. (An id the system gave
+/// again to another of the user's processes after a crash still counts.)
+fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        i32::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+type StateMap = std::collections::BTreeMap<String, String>;
+
+/// What the app has written of the terminals' states, so only changes touch
+/// the disk. `written` is None once the app quits: nothing more is written.
+struct States {
+    written: Option<StateMap>,
+    swept: bool,
+}
+
+static STATES: std::sync::Mutex<States> = std::sync::Mutex::new(States { written: Some(StateMap::new()), swept: false });
+
+/// At the app's start: the state files are this app's (run/status/app.pid).
+pub fn note_app_started() {
+    if cfg!(test) {
+        return; // the app's own tests leave the real home alone
+    }
+    let dir = crate::mods::app_dir().join("run/status");
+    status_dir(&dir);
+    let _ = write_atomic(&dir.join("app.pid"), std::process::id().to_string().as_bytes());
+}
 
 /// Called by the app whenever the core's events change its terminals
 /// (`EventLines::live()`): each terminal's agent state for `steer statusline`.
 pub fn note_states(live: &Value) {
     if cfg!(test) {
-        return; // the app's own tests leave the real home alone
+        return;
     }
-    if let Ok(mut written) = WRITTEN.lock() {
-        note_states_in(&crate::mods::app_dir().join("run/status"), &mut written, live);
+    if let Ok(mut states) = STATES.lock() {
+        note_states_in(&crate::mods::app_dir().join("run/status"), &mut states, live);
     }
 }
 
-/// When the app quits: no state stays behind that nobody keeps up to date.
+/// When the app quits: no state stays behind that nobody keeps up to date,
+/// and a last event handled after this writes nothing.
 pub fn forget_states() {
     if cfg!(test) {
         return;
     }
-    if let Ok(mut written) = WRITTEN.lock() {
-        note_states_in(&crate::mods::app_dir().join("run/status"), &mut written, &Value::Null);
+    if let Ok(mut states) = STATES.lock() {
+        forget_in(&crate::mods::app_dir().join("run/status"), &mut states);
     }
 }
 
-fn note_states_in(dir: &Path, written: &mut std::collections::BTreeMap<String, String>, live: &Value) {
-    let now: std::collections::BTreeMap<String, String> = live["terminals"].as_array().into_iter().flatten()
+fn forget_in(dir: &Path, states: &mut States) {
+    note_states_in(dir, states, &Value::Null);
+    states.written = None;
+    let _ = std::fs::remove_file(dir.join("app.pid"));
+}
+
+fn note_states_in(dir: &Path, states: &mut States, live: &Value) {
+    if states.written.is_none() {
+        return;
+    }
+    let now: StateMap = live["terminals"].as_array().into_iter().flatten()
         .filter_map(|t| {
             let state = crate::hc::status_word(&t["status"]).as_str().unwrap_or("");
             Some((t["address"].as_str()?.to_owned(), state.to_owned()))
         })
         .collect();
+    let file = |a: &str| dir.join(format!("{}.state", file_name(a)));
+    if !states.swept {
+        // The first snapshot after a start: files an earlier app left (it
+        // crashed, or terminals went while it was away) go; all are written anew.
+        states.swept = true;
+        states.written = Some(StateMap::new());
+        let keep: std::collections::BTreeSet<String> = now.keys().map(|a| format!("{}.state", file_name(a))).collect();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".state") && !keep.contains(&name) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let Some(written) = states.written.as_mut() else { return };
     if now == *written {
         return;
     }
-    let file = |a: &str| dir.join(format!("{}.state", file_name(a)));
     status_dir(dir);
     for (a, s) in &now {
         if written.get(a) != Some(s) {
-            write_atomic(&file(a), s.as_bytes());
+            let _ = write_atomic(&file(a), s.as_bytes());
         }
     }
     for a in written.keys().filter(|a| !now.contains_key(*a)) {
@@ -473,7 +538,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         None => rules.clone(),
     });
     let user_args = match a.get("args").and_then(Value::as_str) {
-        Some(s) => shlex::split(s).ok_or_else(|| format!("agents.{agent}.args: unbalanced quotes in {s:?}"))?,
+        Some(s) => split_args(s).map_err(|e| format!("agents.{agent}.args: {e}"))?,
         None => Vec::new(),
     };
     let mut args: Vec<String> = Vec::new();
@@ -506,7 +571,8 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
             }
             let file = home.join("run/droid-statusline.json");
             private_dir(&home.join("run"));
-            write_private(&file, settings.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            // Shared by every droid session: a rename, so one starting meanwhile never reads half of it.
+            write_atomic(&file, settings.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
             args.extend(["--settings".into(), file.to_string_lossy().into_owned()]);
             args.extend(["--append-system-prompt".into(), rules.clone()]);
             match resume {
@@ -546,7 +612,8 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
             }
             args.extend(["-c".into(), "tui.status_line=[\"run-state\",\"model-with-reasoning\",\"context-used\",\"five-hour-limit\",\"weekly-limit\"]".into()]);
             // Codex's developer instructions, for this session only; a resumed
-            // conversation has them already.
+            // conversation has them already. This replaces (for this run) any
+            // developer_instructions the user set in their own Codex config.
             if new {
                 args.extend(["-c".into(), format!("developer_instructions={}", toml_string(&rules))]);
             }
@@ -611,6 +678,28 @@ fn new_uuid() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// `agents.<x>.args`, split like a shell does. A word starting with an
+/// unquoted `#` would start a comment there and drop the rest: an error
+/// instead (quote it: '#x').
+fn split_args(s: &str) -> Result<Vec<String>, String> {
+    let (mut quote, mut escaped, mut word_start) = (None, false, true);
+    for c in s.chars() {
+        if escaped {
+            (escaped, word_start) = (false, false);
+            continue;
+        }
+        match (quote, c) {
+            (None | Some('"'), '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, '#') if word_start => return Err(format!("{s:?}: a word starts with #, which a shell reads as a comment; quote it")),
+            _ => {}
+        }
+        word_start = quote.is_none() && !escaped && c.is_whitespace();
+    }
+    shlex::split(s).ok_or_else(|| format!("unbalanced quotes in {s:?}"))
 }
 
 /// The task (or first message), after `--`, so one that starts with "-" is not read as a flag.
@@ -866,28 +955,66 @@ mod tests {
         assert!(has(&x.args, ["-c", r#"model_reasoning_effort="hi\"gh\\""#]), "{:?}", x.args);
     }
 
+    fn fresh_states() -> States {
+        States { written: Some(StateMap::new()), swept: false }
+    }
+
     #[test]
     fn the_app_keeps_each_terminals_state_for_the_status_line() {
         let root = scratch("states");
         let dir = root.join("run/status");
-        let mut written = Default::default();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.pid"), std::process::id().to_string()).unwrap();
+        // Left by an earlier app that crashed: t7 went meanwhile.
+        std::fs::write(dir.join("t7.state"), "working").unwrap();
+        std::fs::write(dir.join("t1.state"), "blocked").unwrap();
+        let mut states = fresh_states();
         let live = json!({"terminals": [{"address": "t1", "status": {"state": "working"}}, {"address": "t2", "status": null}]});
-        note_states_in(&dir, &mut written, &live);
+        note_states_in(&dir, &mut states, &live);
+        assert!(!dir.join("t7.state").exists(), "the first snapshot sweeps what an earlier app left");
         assert_eq!(state_of(&dir, "t1").as_deref(), Some("working"));
         assert_eq!(state_of(&dir, "t2"), None);
         // Nothing changed: nothing written (a stray edit stays).
         std::fs::write(dir.join("t1.state"), "x").unwrap();
-        note_states_in(&dir, &mut written, &live);
+        note_states_in(&dir, &mut states, &live);
         assert_eq!(state_of(&dir, "t1").as_deref(), Some("x"));
         // t1 done, t2 gone.
-        note_states_in(&dir, &mut written, &json!({"terminals": [{"address": "t1", "status": "done"}]}));
+        note_states_in(&dir, &mut states, &json!({"terminals": [{"address": "t1", "status": "done"}]}));
         assert_eq!(state_of(&dir, "t1").as_deref(), Some("done"));
         assert!(!dir.join("t2.state").exists());
-        // The app quits.
-        note_states_in(&dir, &mut written, &Value::Null);
-        assert!(!dir.join("t1.state").exists());
-        assert_eq!(state_of(&dir, "t1"), None);
+        // The app quits; an event handled after that writes nothing.
+        forget_in(&dir, &mut states);
+        assert!(!dir.join("t1.state").exists() && !dir.join("app.pid").exists());
+        note_states_in(&dir, &mut states, &live);
+        assert!(!dir.join("t1.state").exists(), "nothing written after the quit");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn states_of_an_app_that_is_gone_are_not_shown() {
+        let root = scratch("states-dead");
+        let dir = root.join("run/status");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t1.state"), "working").unwrap();
+        assert_eq!(state_of(&dir, "t1"), None, "no app.pid: no app keeps it");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        std::fs::write(dir.join("app.pid"), pid.to_string()).unwrap();
+        assert_eq!(state_of(&dir, "t1"), None, "its app crashed");
+        std::fs::write(dir.join("app.pid"), std::process::id().to_string()).unwrap();
+        assert_eq!(state_of(&dir, "t1").as_deref(), Some("working"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn args_split_like_a_shell_but_never_drop_a_comment() {
+        assert_eq!(split_args("--a 'b c' \"d e\" f\\ g x#y").unwrap(), ["--a", "b c", "d e", "f g", "x#y"]);
+        assert_eq!(split_args("--tag '#x' \"#y\" \\#z").unwrap(), ["--tag", "#x", "#y", "#z"]);
+        assert!(split_args("--tag #x --y").unwrap_err().contains("comment"));
+        assert!(split_args("#x").is_err());
+        assert!(split_args("'open").unwrap_err().contains("unbalanced"));
     }
 
     #[test]
