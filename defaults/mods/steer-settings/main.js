@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand, setShared } from "herdr";
-import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV, steerTheme } from "./kit.js";
+import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV, watchLoop, steerTheme } from "./kit.js";
 
 const PAGES = [
   { id: "general", name: "通用", icon: "settings", sub: "外观与提示音" },
@@ -76,6 +76,7 @@ export default class Settings extends View {
     this.handle.focus();
     let loaded;
     this.ready = new Promise((r) => { loaded = r; });
+    this.fileWatch = null;
     cx.spawn(async (cx) => {
       try {
         await this.load();
@@ -83,6 +84,16 @@ export default class Settings extends View {
         this.makeInputs(cx);
       } finally { loaded(); }
       cx.notify();
+      // Watch appHome() for external edits to steer.json / settings.json (e.g.
+      // fixing broken JSON while settings is open): zero polling, event-driven.
+      const homeDir = appHome();
+      this.fileWatch = watchLoop(cx, homeDir, (paths, cx) => {
+        if (!paths.some((p) => p === homeDir || p.endsWith("/steer.json") || p.endsWith("/settings.json"))) return;
+        cx.spawn(async (cx) => {
+          await this.saving;
+          if (await this.reloadExternal()) cx.notify();
+        });
+      });
       await this.scan(cx);
     });
     // steer-settings.page:<id>: open a page (the "…" menu's 协作规则…, keys, `steer do`).
@@ -103,10 +114,49 @@ export default class Settings extends View {
   }
 
   async load() {
+    this.error = null;
     for (const f of Object.values(this.files)) {
+      f.broken = false;
       f.text = await readTextFile(f.path).catch(() => null);
       try { f.obj = f.text ? JSON.parse(f.text) : {}; } catch { f.obj = {}; this.error = `${tilde(f.path)} 不是有效的 JSON，改动不会保存`; f.broken = true; }
     }
+  }
+
+  async reloadExternal() {
+    let changed = false;
+    let steerChanged = false;
+    let brokenMsg = null;
+    for (const [kind, f] of Object.entries(this.files)) {
+      const next = await readTextFile(f.path).catch(() => null);
+      if (next !== f.text) {
+        changed = true;
+        f.text = next;
+        f.broken = false;
+        try { f.obj = next ? JSON.parse(next) : {}; } catch { f.obj = {}; f.broken = true; }
+        if (kind === "steer") steerChanged = true;
+      }
+      if (f.broken && !brokenMsg) brokenMsg = `${tilde(f.path)} 不是有效的 JSON，改动不会保存`;
+    }
+    if (!changed) return false;
+    this.error = brokenMsg;
+    for (const a of AGENTS) {
+      const m = this.inputs[`model.${a.key}`];
+      if (m) m.set_value(String(get(this.files.steer.obj, `agents.${a.key}.model`) ?? ""));
+      const ar = this.inputs[`args.${a.key}`];
+      if (ar) ar.set_value(String(get(this.files.steer.obj, `agents.${a.key}.args`) ?? ""));
+    }
+    if (this.inputs.font) this.inputs.font.set_value(String(get(this.files.prefs.obj, "font") ?? ""));
+    if (steerChanged) {
+      setShared(CONFIG_REV, Date.now());
+      await this.refreshRules();
+    }
+    return true;
+  }
+
+  close() {
+    this.fileWatch?.stop();
+    this.fileWatch = null;
+    closeOverlay(props().overlay);
   }
 
   // A text field bound to a key: saved on Enter or when it loses focus.
@@ -405,7 +455,7 @@ export default class Settings extends View {
     // The column sits on the window's own background; the top 40 px stay empty for macOS's window buttons.
     const nav = v_flex().w(Z.sidebar - S.lg).flex_none().h_full().pt(S.xxl + S.sm).px(S.sm + S.xxs).pb(S.md).gap(S.xxs)
       .child(h_flex().id("back").h(Z.control).px(S.sm).gap(S.sm).items_center().rounded(R.md).cursor_pointer().text_size(T.md.size).text_color(t.muted)
-        .hover((s) => s.text_color(t.foreground)).on_click(() => closeOverlay(props().overlay))
+        .hover((s) => s.text_color(t.foreground)).on_click(() => this.close())
         .child(icon("arrow-left", 14, t.muted)).child("返回会话"))
       .child(searchBox(t, "settings-search", this.search, this.searchFocused).my(S.sm))
       .children(PAGES.map((p) => {
@@ -435,7 +485,7 @@ export default class Settings extends View {
     // that shows it as a framed window; the nav has no background of its own.
     const radius = typeof props()?.radius === "number" ? props().radius : R.lg - 1;
     return h_flex().size_full().bg(t.canvas ?? t.background).rounded(radius).track_focus(this.handle)
-      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(props().overlay); } })
+      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.close(); } })
       .child(nav)
       .child(v_flex().flex_1().min_w(0).h_full().py(Z.window_gap).pr(Z.window_gap).child(body));
   }

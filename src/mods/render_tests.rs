@@ -2169,6 +2169,64 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
     assert!(real > 0, "a real change reloads");
 }
 
+/// Newly created ignored directories (after watch start) are checked once via
+/// `git check-ignore` and cached so subsequent writes start zero git processes.
+#[gpui::test]
+fn steer_changes_caches_newly_created_ignored_dirs(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    on_test_clock(&staged, "mods/steer-changes");
+    let (send, receive) = async_channel::unbounded::<Value>();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
+        "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+        "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "--ignored")) => ran(0, ""),
+        "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "check-ignore")) => ran(0, "new-target/\u{0}"),
+        "exec" if first == "git" && args.as_array().is_some_and(|a| a.iter().any(|x| x == "status")) => ran(0, ""),
+        "exec" | "hc" => ran(0, ""),
+        "readTextFile" => Some(Ok(Value::Null)),
+        _ => None,
+    }));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("layout".into(), drawer_layout("changes"));
+    let herdr = module(values, calls.clone()).cancellable_async_function("watchFolder", HostValue::Array(vec![]), move |_| {
+        let receive = receive.clone();
+        Ok(async move {
+            match receive.recv().await {
+                Ok(paths) => Ok(to_host(&paths)),
+                Err(_) => std::future::pending().await,
+            }
+        })
+    });
+    let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(test_clock(cx)).unwrap();
+    let (window, mut session) = load_session(cx, staged.0.join("mods/steer-changes"), policy);
+    let settle = |cx: &mut TestAppContext, session: &mut DescriptionSession| {
+        for _ in 0..30 {
+            describe_open(cx, window, session);
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        describe_open(cx, window, session);
+    };
+    settle(cx, &mut session);
+    let status_calls = || calls_of(&calls, "exec").iter().filter(|a| a[0] == "git" && a[1].as_array().is_some_and(|x| x.iter().any(|v| v == "status"))).count();
+    let before_status = status_calls();
+    // First batch in a brand-new ignored dir: 1 check-ignore, 0 git status.
+    send.try_send(json!(["/fixture/project/new-target/debug/a.o"])).unwrap();
+    cx.run_until_parked();
+    settle(cx, &mut session);
+    assert_eq!(status_calls(), before_status, "new ignored dir must not run git status");
+    let after_first = process_calls(&calls);
+    // Second batch in the same newly ignored dir: cached -> 0 git processes at all.
+    send.try_send(json!(["/fixture/project/new-target/debug/b.o"])).unwrap();
+    cx.run_until_parked();
+    settle(cx, &mut session);
+    assert_eq!(process_calls(&calls), after_first, "cached newly ignored dir starts 0 processes");
+    close_session(cx, window, session);
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
 #[gpui::test]
 fn steer_info_sends_rules_only_to_an_agent_that_needs_them(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);

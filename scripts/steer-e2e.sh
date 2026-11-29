@@ -170,14 +170,15 @@ focus_term() {
 }
 
 close_overlays() {
-  local ids
+  local ids id
   ids=$("$STEER" status 2>/dev/null | py '
 import json,sys
 o=json.load(sys.stdin).get("overlays",[])
 items=o.items() if isinstance(o,dict) else enumerate(o)
 for k,v in items:
-    print(v.get("id",k) if isinstance(v,dict) else (v if isinstance(o,list) else k))')
-  for i in $ids; do sdo overlay.close --id "$i"; done
+    if isinstance(v,dict): print(v.get("id",k))
+    elif v is not None: print(v if isinstance(o,list) else k)')
+  for id in $ids; do sdo overlay.close --id "$id"; done
 }
 
 created() { echo "$1" >>"$CREATED"; }
@@ -434,7 +435,12 @@ t_L04() {   # newline task via steer run --task and --task-file
   t=$(shell_term e2e-l04) || { bad "no shell terminal"; return; }
   hcx send "$t" "$STEER run claude --task-file '$f'" >/dev/null
   wait_until 15 has_fake "$t" claude || { bad "task-file launch did not start"; return; }
-  task_is_passed "$(fake_argv "$t" claude)" claude "$(cat "$f")" && ok "--task-file multi-line verbatim" || bad "--task-file mangled: $(fake_argv "$t" claude)"
+  py '
+import json,sys
+argv=json.loads(sys.argv[1])
+want=open(sys.argv[2],"r",encoding="utf-8").read()
+sys.exit(0 if argv and argv[-1]==want else 1)' "$(fake_argv "$t" claude)" "$f" \
+    && ok "--task-file multi-line verbatim" || bad "--task-file mangled: $(fake_argv "$t" claude)"
   hcx keys "$t" ctrl+c >/dev/null; wait_until 10 is_at_shell "$t"
   hcx send "$t" "$STEER run codex --task \$'a\\nb 中文'" >/dev/null
   sleep 2
@@ -535,11 +541,17 @@ t_L08() {   # real CLIs, no task
   done
 }
 t_L09() {   # real CLIs, short task; claude/codex may be rate limited
-  local a t out
+  local a t out waited
   for a in droid agy devin claude codex; do
     t=$(real_launch "$a" "只回复两个字：收到") || { bad "$a: no terminal"; continue; }
-    hcx wait "$t" --timeout 120 >/dev/null 2>&1
+    hcx wait "$t" --timeout 90 >/dev/null 2>&1
     out=$(hcx read "$t" --lines 200 2>/dev/null)
+    # `hc wait` may return early before the final reply flushes; poll briefly if still running.
+    waited=0
+    while ! echo "$out" | grep -q '收到' && ! echo "$out" | grep -Eqi '429|rate.?limit|too many requests|theme' && [ "$waited" -lt 30 ]; do
+      sleep 2; waited=$((waited + 2))
+      out=$(hcx read "$t" --lines 200 2>/dev/null)
+    done
     if echo "$out" | grep -q '收到'; then ok "$a $t replied"
     elif echo "$out" | grep -Eqi '429|rate.?limit|too many requests'; then warn "$a $t: gateway 429 (launch fine, reply blocked)"
     elif [ "$a" = devin ] && echo "$out" | grep -qi 'theme'; then warn "devin $t: waiting on its theme question (manual, never 'don't ask again')"
@@ -552,7 +564,7 @@ t_L10() {   # real CLIs accept a leading-dash task
     t=$(real_launch "$a" "-n 只回复：收到") || { bad "$a: no terminal"; continue; }
     sleep 10
     out=$(hcx read "$t" --lines 80 2>/dev/null)
-    if is_at_shell "$t" || echo "$out" | grep -Eqi 'unknown option|unexpected argument|unrecognized|error: '; then bad "$a $t: CLI rejected the task as an option"; echo "$out" | tail -20 >>"$LOG"
+    if is_at_shell "$t" || echo "$out" | grep -Eqi 'unknown option|unexpected argument|unrecognized option|unknown flag|invalid option'; then bad "$a $t: CLI rejected the task as an option"; echo "$out" | tail -20 >>"$LOG"
     else ok "$a $t still running with the task"; fi
   done
 }
@@ -953,6 +965,7 @@ t_R07() {   # crash: kill the steer-dev core holder with live agents
   tq=$(real_launch droid "只回复：好") || { bad "no droid (quit)"; return; }
   hcx wait "$td" --timeout 120 >/dev/null 2>&1; hcx wait "$ta" --timeout 120 >/dev/null 2>&1; hcx wait "$tq" --timeout 120 >/dev/null 2>&1
   delegate "$td" droid "只回复：好" 0; tc=$(children_of "$td" | head -1); [ -n "$tc" ] && created "$tc"
+  [ -n "$tc" ] && hcx wait "$tc" --timeout 90 >/dev/null 2>&1
   hcx keys "$tq" ctrl+c >/dev/null; sleep 0.25; hcx keys "$tq" ctrl+c >/dev/null; wait_until 15 is_at_shell "$tq" || warn "quit droid not at shell"
   for t in $td $ta $tq $tc; do note "$t before: $(segs "$t" | tr -d '\n' | cut -c1-400)"; done
   hp=$(steer_dev_holder_pid) || { bad "refusing: holder pid not verified as steer-dev"; return; }
@@ -960,11 +973,21 @@ t_R07() {   # crash: kill the steer-dev core holder with live agents
   kill "$hp"
   wait_until 90 sh -c "HC_SESSION=steer-dev hc server status --json 2>/dev/null | grep -q '\"live\":[1-9]'" || { bad "core did not come back in 90 s"; return; }
   sleep 45
-  for t in $td $ta $tc; do
+  for t in $td $ta; do
     [ -z "$t" ] && continue
     if not_at_shell "$t"; then ok "$t resumed: $(fg "$t" argv | cut -c1-160)"; else bad "$t not resumed"; fi
     [ "$(hcx read "$t" --lines 40 2>/dev/null | grep -c 'run [a-z]* --resume')" -le 1 ] || bad "$t duplicate resume lines"
   done
+  if [ -n "$tc" ]; then
+    local tc_live
+    tc_live=$(children_of "$td" | head -1)
+    [ -n "$tc_live" ] && [ "$tc_live" != "$tc" ] && created "$tc_live"
+    if [ -n "$tc_live" ] && not_at_shell "$tc_live"; then
+      ok "child resumed ($tc -> $tc_live): $(fg "$tc_live" argv | cut -c1-160)"
+    else
+      bad "child $tc not resumed (children of $td: $(children_of "$td"))"
+    fi
+  fi
   is_at_shell "$tq" && ok "$tq (quit by user) not resumed" || bad "$tq was resumed"
   fg "$ta" argv | grep -q -- '--conversation' && ok "agy resumed with --conversation" || warn "agy argv: $(fg "$ta" argv | cut -c1-200)"
   t_N01

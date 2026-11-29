@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, terminals, exec, readTextFile, settings } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, repoRoot, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, repoRoot, clearRepoRoot, isMissingDirError, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
 
 const PAGE = "changes";
 
@@ -180,7 +180,18 @@ export default class Changes extends View {
           try { await this.load(this.open, context); }
           catch { if (this.current(context)) this.setLines(["无法预览这个改动（太大或无法读取）"]); }
         }
-      } catch (e) { if (this.current(context)) this.error = String(e?.message ?? e).trim() || "无法读取改动"; }
+      } catch (e) {
+        if (this.current(context)) {
+          if (isMissingDirError(e)) {
+            clearRepoRoot(cwd, on);
+            this.root = null; this.files = []; this.staged = 0; this.setLines([]); this.open = null;
+            this.error = "这个文件夹已不存在";
+            context.pollAt = Infinity;
+          } else {
+            this.error = String(e?.message ?? e).trim() || "无法读取改动";
+          }
+        }
+      }
       finally {
         if (this.context === context) this.loading = false;
         cx.notify();

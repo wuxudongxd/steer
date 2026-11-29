@@ -72,13 +72,21 @@ export default class Info extends View {
     });
   }
 
-  visible() { return windowActive() && panelShown("info"); }
+  // File-only parts (status/segs/rules: 0 child processes) stay fresh whenever
+  // the info panel itself is shown, even if the window isn't OS-focused (e.g.
+  // side-by-side or driven by `steer do`); git (`rev-list`) waits for focus.
+  partReady(part) {
+    if (!panelShown("info")) return false;
+    return part === "git" ? windowActive() : true;
+  }
 
   refresh(cx, parts) {
     const ctx = this.context();
     if (!ctx.address || checking()) return;
-    if (!this.visible()) { for (const p of parts) this.stale.add(p); return; }
-    for (const part of parts) this.load(cx, ctx, part);
+    for (const part of parts) {
+      if (this.partReady(part)) this.load(cx, ctx, part);
+      else this.stale.add(part);
+    }
   }
 
   // One read of a part at a time; a change while it runs asks for one more.
@@ -152,11 +160,11 @@ export default class Info extends View {
       if (this.fileWatches !== watches) return;
       watches.push(watchLoop(cx, status, (paths, cx) => {
         const a = this.context().address;
-        if (a && paths.some((p) => p === status || p.endsWith(`/${fileOf(a)}.json`))) this.refresh(cx, ["status"]);
+        if (a && paths.some((p) => p === status || p.endsWith("/run/status") || p.endsWith(`/${fileOf(a)}.json`))) this.refresh(cx, ["status"]);
       }));
       watches.push(watchLoop(cx, sessions, (paths, cx) => {
         const a = this.context().address;
-        if (a && paths.some((p) => p === sessions || p.endsWith(`/${fileOf(a)}/segments.json`))) this.refresh(cx, ["segs"]);
+        if (a && paths.some((p) => p === sessions || p.endsWith("/sessions") || p.endsWith(`/${fileOf(a)}/segments.json`))) this.refresh(cx, ["segs"]);
       }));
     });
   }
@@ -402,10 +410,12 @@ export default class Info extends View {
     }
     const rev = shared(CONFIG_REV);
     if (rev !== this.rev) { this.rev = rev; this.stale.add("rules"); }
-    if (this.stale.size && ctx.address && !checking() && this.visible()) {
-      const parts = [...this.stale];
-      this.stale.clear();
-      this.refresh(cx, parts);
+    if (this.stale.size && ctx.address && !checking() && panelShown("info")) {
+      const ready = [...this.stale].filter((p) => this.partReady(p));
+      if (ready.length) {
+        for (const p of ready) this.stale.delete(p);
+        this.refresh(cx, ready);
+      }
     }
     const head = h_flex().flex_none().h(Z.header).px(S.lg).gap(S.sm).items_center().border_b_1().border_color(t.border)
       .child(icon("info", 14, t.foreground)).child(div().text_size(T.lg.size).font_semibold().text_color(t.foreground).child("会话信息"));
@@ -460,13 +470,13 @@ export default class Info extends View {
         } }),
         div().flex_1(),
         button(t, "handoff", "交接…", { primary: true, iconName: "arrow-right-left",
-          onClick: () => openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal: ctx.address, pane: ctx.pane?.pane } }) }),
+          onClick: () => openOverlay({ mod: "steer-handoff", kind: "dialog", key: "steer-handoff", width: 640, props: { terminal: ctx.address, pane: ctx.pane?.pane } }) }),
       ]);
     }
     const menu = this.menu && !ctx.child ? v_flex().id("menu").absolute().left(S.md).bottom(FOOTER + S.xs).w(220).p(S.xs).rounded(R.md).bg(t.popover).border_1().border_color(t.input).shadow_md()
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .children([
-        ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],
+        ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", key: "steer-delegate", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],
         ...(this.asksRules(ctx, agent) ? [["send-rules", "告知协作规则", (_e, cx) => this.sendRules(cx, { force: true })]] : []),
         ["rules", "协作规则…", () => run("steer-sidebar.settings:collab")],
         ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", `hc attach ${tid(ctx.address)}`]).catch(() => null); })],

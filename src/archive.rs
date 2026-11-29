@@ -538,14 +538,17 @@ fn resume_native_in(app: &Path, home: &Path, terminal: &str, agent: &str, now: u
 /// `steer run <agent> --resume` started: the open segment goes on in a new
 /// shell (given up on or not), or, when the last one was another agent, a
 /// new segment begins. Returns when that segment started.
-pub fn resumed_segment(terminal: &str, agent: &str, cwd: &str, origin: &Origin) -> u64 {
-    resumed_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, origin, now_ms())
+pub fn resumed_segment(terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin) -> u64 {
+    resumed_segment_in(&crate::mods::app_dir(), terminal, agent, cwd, native, origin, now_ms())
 }
 
-fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin: &Origin, now: u64) -> u64 {
+fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, native: Option<&str>, origin: &Origin, now: u64) -> u64 {
     let same = with_segments(app, terminal, now, |segs| match segs.last_mut() {
         Some(last) if last.get("agent").and_then(Value::as_str) == Some(agent) => {
             apply_origin(last, origin);
+            if let Some(id) = native.filter(|s| !s.is_empty()) {
+                last["native"] = json!(id);
+            }
             last["resumed"] = json!(now);
             last["resume_tries"] = json!(0);
             last["ended"] = Value::Null;
@@ -559,7 +562,7 @@ fn resumed_segment_in(app: &Path, terminal: &str, agent: &str, cwd: &str, origin
     });
     match same {
         Some(started) => started,
-        None => start_segment_in(app, terminal, agent, cwd, None, origin, now),
+        None => start_segment_in(app, terminal, agent, cwd, native, origin, now),
     }
 }
 
@@ -771,33 +774,13 @@ fn poll_for_exit(a: u32, b: u32) -> Option<u32> {
 }
 
 /// The status line saw the CLI's own session id: remember it on the open segment.
+#[allow(dead_code)]
 pub fn note_native(terminal: &str, agent: &str, id: &str, transcript: Option<&str>) {
     note_native_in(&crate::mods::app_dir(), terminal, agent, id, transcript, now_ms());
 }
 
 fn note_native_in(app: &Path, terminal: &str, agent: &str, id: &str, transcript: Option<&str>, now: u64) {
-    // Read first: the status line runs often, and most times nothing changed.
-    let unchanged = |segs: &[Value]| {
-        segs.last().is_none_or(|last| {
-            last.get("agent").and_then(Value::as_str) != Some(agent)
-                || (last.get("native").and_then(Value::as_str) == Some(id)
-                    && (transcript.is_none() || last.get("transcript").and_then(Value::as_str) == transcript))
-        })
-    };
-    if unchanged(&read_segments(app, terminal)) {
-        return;
-    }
-    with_segments(app, terminal, now, |segs| {
-        if unchanged(segs) {
-            return (false, ());
-        }
-        let last = segs.last_mut().expect("checked above");
-        last["native"] = json!(id);
-        if let Some(t) = transcript {
-            last["transcript"] = json!(t);
-        }
-        (true, ())
-    });
+    steer_status::note_native_in(app, terminal, agent, id, transcript, now);
 }
 
 /// A conversation found in the CLI's records is written on its segment, so
@@ -831,9 +814,12 @@ pub fn at_shell(d: &Value) -> bool {
     }
 }
 
-/// Stricter, for handoff: the foreground is a shell by name, or (none
-/// reported) the terminal's own program is one.
+/// Stricter, for handoff: the terminal is live and the foreground is a shell
+/// by name, or (none reported) the terminal's own program is one.
 fn shell_has_terminal(d: &Value) -> bool {
+    if d.get("state").and_then(Value::as_str).is_some_and(|s| s != "live") {
+        return false;
+    }
     match d.pointer("/foreground/name").and_then(Value::as_str) {
         Some(n) => is_shell_name(n),
         None => d.pointer("/argv/0").and_then(Value::as_str).is_some_and(is_shell_name),
@@ -853,40 +839,56 @@ fn resume_line(shim: &str, agent: &str, cwd: &str) -> String {
     if cwd.is_empty() { run } else { format!("cd {} && {run}", shell_word(cwd)) }
 }
 
+/// Result of one `steer resume` pass.
+#[derive(Debug, Default)]
+struct ResumeReport {
+    resumed: Vec<Value>,
+    /// True when at least one recoverable terminal hit a transient failure
+    /// (holder restarting, `hc send` / `hc run` failed) and should be retried.
+    retry: bool,
+}
+
+enum Decision {
+    Skip,
+    Retry,
+    Resumed(Value),
+}
+
 /// `steer resume [--auto] [terminal…]`: agents lost with their shell (core
 /// crash, reboot, logout) start again in their terminal, on their own
 /// conversation, with nothing sent to them. An agent the person quit stays
 /// quit. `--auto` follows `archive.auto_resume` (on unless false).
 pub fn resume(args: &[String]) -> i32 {
     match with_real_ctx(|cx| resume_in(cx, args)) {
-        Some(out) => {
-            println!("{}", json!({ "resumed": out }));
+        Some(report) => {
+            println!("{}", json!({ "resumed": report.resumed, "retry": report.retry }));
             0
         }
         None => 1,
     }
 }
 
-fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
+fn resume_in(cx: &Ctx, args: &[String]) -> Option<ResumeReport> {
     // Within the mod's time for one run: what is left waits for the next.
     let deadline = Instant::now() + Duration::from_millis(RESUME_BUDGET_MS);
     let auto = args.iter().any(|a| a == "--auto");
     if auto && cx.cfg.pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
-        return Some(Vec::new());
+        return Some(ResumeReport::default());
     }
     // One resume at a time: another one running already does this.
-    let Some(_guard) = lock(&cx.app.join("run/resume.lock"), false) else { return Some(Vec::new()) };
+    let Some(_guard) = lock(&cx.app.join("run/resume.lock"), false) else { return Some(ResumeReport::default()) };
     let only: Vec<&str> = args.iter().filter(|a| !a.starts_with("--")).map(String::as_str).collect();
     let ls = cx.json(&["ls", "--json"])?;
     let live: Vec<&str> = ls.get("terminals")?.as_array()?.iter().filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
     let now = (cx.now)();
+    let mut report = ResumeReport::default();
     if only.is_empty() {
-        end_finished(cx, now);
+        end_finished(cx, now, &mut report);
     }
-    let mut out = Vec::new();
     for addr in live {
         // One terminal's worst case: get, label, send, and reading files.
         if Instant::now() + Duration::from_millis(2 * HC_MS + SEND_MS + 1_000) > deadline {
+            report.retry = true;
             break;
         }
         if addr.contains('/') || (!only.is_empty() && !only.contains(&addr)) {
@@ -894,17 +896,22 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
         }
         let segs = read_segments(&cx.app, addr);
         let Some(last) = segs.last().filter(|s| is_open(s)) else { continue };
-        let Some(d) = cx.json(&["get", addr, "--json"]) else { continue };
+        let Some(d) = cx.json(&["get", addr, "--json"]) else {
+            report.retry = true;
+            continue;
+        };
         // Steer brings its sessions back (agy only through the PinGate shim):
         // Revive's switch for the terminal keeps it from starting them again.
         if d.pointer("/labels/revive.auto").and_then(Value::as_str) != Some("off") {
             let _ = cx.core.run(&["label", addr, "revive.auto=off"], HC_MS);
         }
-        if let Some(r) = decide(cx, addr, last, &d, now) {
-            out.push(r);
+        match decide(cx, addr, last, &d, now) {
+            Decision::Resumed(r) => report.resumed.push(r),
+            Decision::Retry => report.retry = true,
+            Decision::Skip => {}
         }
     }
-    Some(out)
+    Some(report)
 }
 
 /// The shells a resume line is typed into: POSIX ones and fish (`&&`, `'…'`).
@@ -918,15 +925,16 @@ fn program_name(d: &Value) -> Option<String> {
 }
 
 /// One terminal whose last segment is open: ended (the person quit the
-/// agent, or the terminal is another one now), left alone, or typed back.
-fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Value> {
+/// agent, or the terminal is another one now), left alone, deferred for retry,
+/// or typed back.
+fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Decision {
     let started = last.get("started");
     let end = |unresumable: bool| end_segment_if(&cx.app, addr, started, last.get("agent_pid"), now, unresumable);
-    // Started by core, not a shell (a child agent): core re-runs it or not; nothing is typed.
+    // Started by core, not a shell (a child agent): handled by end_finished on holder_lost; nothing is typed.
     match last.get("in_shell").and_then(Value::as_bool) {
-        Some(false) => return None,
+        Some(false) => return Decision::Skip,
         // Noted before Steer knew: a terminal whose program isn't a shell gets nothing typed.
-        None if d.pointer("/argv/0").and_then(Value::as_str).is_some_and(|a| !is_shell_name(a)) => return None,
+        None if d.pointer("/argv/0").and_then(Value::as_str).is_some_and(|a| !is_shell_name(a)) => return Decision::Skip,
         _ => {}
     }
     // Another terminal now has this address: the segment's terminal is gone.
@@ -935,10 +943,10 @@ fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Val
         && was != is
     {
         end(false);
-        return None;
+        return Decision::Skip;
     }
     // Only sessions that noted their shell: without it a quit can't be told from a loss.
-    let shell = last.get("shell").and_then(Value::as_u64)?;
+    let Some(shell) = last.get("shell").and_then(Value::as_u64) else { return Decision::Skip };
     let shell_alive = (cx.alive)(shell as u32, last.get("shell_start").and_then(Value::as_u64));
     let agent_alive = last.get("agent_pid").and_then(Value::as_u64).and_then(|p| (cx.alive)(p as u32, last.get("agent_start").and_then(Value::as_u64)));
     if !at_shell(d) {
@@ -950,54 +958,87 @@ fn decide(cx: &Ctx, addr: &str, last: &Value, d: &Value, now: u64) -> Option<Val
         if agent_alive == Some(false) && shell_alive == Some(true) {
             end(false);
         }
-        return None;
+        return Decision::Skip;
     }
     if agent_alive == Some(true) {
-        return None; // still there (suspended, say): neither quit nor lost
+        return Decision::Skip; // still there (suspended, say): neither quit nor lost
     }
     match shell_alive {
         Some(true) => {
             end(false); // its shell is still there: the person quit the agent
-            return None;
+            return Decision::Skip;
         }
-        None => return None, // can't tell yet; the next poll looks again
+        None => return Decision::Skip, // can't tell yet; the next check looks again
         Some(false) => {}
+    }
+    // While core's holder is still restarting, the terminal isn't live or has no
+    // replacement shell pid yet: don't mark resume_sent or send into a dead pty.
+    if d.get("state").and_then(Value::as_str).is_some_and(|s| s != "live")
+        || d.get("pid").is_some_and(Value::is_null)
+    {
+        return Decision::Retry;
     }
     let recent = |k: &str| last.get(k).and_then(Value::as_u64).is_some_and(|t| now.saturating_sub(t) < RESUME_GAP_MS);
     if recent("resumed") || recent("resume_sent") {
-        return None; // tried a moment ago; don't loop
+        return Decision::Skip; // tried a moment ago; don't loop
     }
-    let agent = last.get("agent").and_then(Value::as_str)?;
+    let Some(agent) = last.get("agent").and_then(Value::as_str) else { return Decision::Skip };
     let cwd = last.get("cwd").and_then(Value::as_str).unwrap_or("");
     // Typed twice without the agent coming back, or its folder is gone: give up.
     if last.get("resume_tries").and_then(Value::as_u64).unwrap_or(0) >= RESUME_TRIES || (!cwd.is_empty() && !Path::new(cwd).is_dir()) {
         end(true);
-        return None;
+        return Decision::Skip;
     }
     if program_name(d).is_some_and(|n| !TYPE_SHELLS.contains(&n.as_str())) {
-        return None; // a shell that reads the line differently (nu, elvish…)
+        return Decision::Skip; // a shell that reads the line differently (nu, elvish…)
     }
     // Only its own conversation: never the folder's latest, which may be another terminal's.
     if resume_native_in(&cx.app, &cx.home, addr, agent, now).is_none() {
         end(true);
-        return None;
+        return Decision::Skip;
     }
-    // Noted before typing it: the next poll must not type it again.
-    let marked = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+    // Noted before typing it so a concurrent run won't type twice; rolled back
+    // if `hc send` fails (e.g. holder still coming up) so the next attempt succeeds.
+    let prev = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
         Some(l) if is_open(l) && l.get("started") == started => {
-            let tries = l.get("resume_tries").and_then(Value::as_u64).unwrap_or(0);
+            let prev_sent = l.get("resume_sent").cloned();
+            let prev_tries = l.get("resume_tries").cloned();
+            let tries = prev_tries.as_ref().and_then(Value::as_u64).unwrap_or(0);
             l["resume_sent"] = json!(now);
             l["resume_tries"] = json!(tries + 1);
-            (true, true)
+            (true, Some((prev_sent, prev_tries)))
         }
-        _ => (false, false),
+        _ => (false, None),
     });
-    (marked && cx.ok(&["send", addr, &resume_line(&cx.shim, agent, cwd)], SEND_MS)).then(|| json!({ "terminal": addr, "agent": agent }))
+    let Some((prev_sent, prev_tries)) = prev else { return Decision::Skip };
+    if cx.ok(&["send", addr, &resume_line(&cx.shim, agent, cwd)], SEND_MS) {
+        Decision::Resumed(json!({ "terminal": addr, "agent": agent }))
+    } else {
+        with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+            Some(l) if is_open(l) && l.get("started") == started && l.get("resume_sent") == Some(&json!(now)) => {
+                if let Some(m) = l.as_object_mut() {
+                    match prev_sent {
+                        Some(v) => { m.insert("resume_sent".into(), v); }
+                        None => { m.remove("resume_sent"); }
+                    }
+                    match prev_tries {
+                        Some(v) => { m.insert("resume_tries".into(), v); }
+                        None => { m.remove("resume_tries"); }
+                    }
+                }
+                (true, ())
+            }
+            _ => (false, ()),
+        });
+        Decision::Retry
+    }
 }
 
-/// Segments still open for terminals core lists as finished end. A terminal
-/// missing from the list is left alone: core may not have restored it yet.
-fn end_finished(cx: &Ctx, now: u64) {
+/// Segments still open for terminals core lists as finished end — except child
+/// agents lost in a core crash (`reason == "holder_lost"`, `in_shell == false`),
+/// which core does not re-run: Steer resumes each one in a new child terminal
+/// under the same parent/name/cwd with its saved conversation id, sending no task.
+fn end_finished(cx: &Ctx, now: u64, report: &mut ResumeReport) {
     let Some(all) = cx.json(&["ls", "--all", "--json"]) else { return };
     let Some(terms) = all.get("terminals").and_then(Value::as_array) else { return };
     let live: Vec<&str> = terms.iter().filter(|t| t.get("state").and_then(Value::as_str) != Some("finished")).filter_map(|t| t.get("address").and_then(Value::as_str)).collect();
@@ -1007,8 +1048,74 @@ fn end_finished(cx: &Ctx, now: u64) {
             continue;
         }
         let segs = read_segments(&cx.app, addr);
-        if let Some(last) = segs.last().filter(|s| is_open(s)) {
+        let Some(last) = segs.last().filter(|s| is_open(s)) else { continue };
+        let lost_child = t.get("reason").and_then(Value::as_str) == Some("holder_lost")
+            && last.get("in_shell").and_then(Value::as_bool) == Some(false);
+        if !lost_child {
             end_segment_if(&cx.app, addr, last.get("started"), last.get("agent_pid"), now, false);
+            continue;
+        }
+        let parent = t.get("parent").and_then(Value::as_str).filter(|p| !p.is_empty());
+        // Wait until the parent is live again before respawning its child.
+        if let Some(p) = parent
+            && !live.contains(&p)
+        {
+            report.retry = true;
+            continue;
+        }
+        let Some(agent) = last.get("agent").and_then(Value::as_str) else {
+            end_segment_if(&cx.app, addr, last.get("started"), last.get("agent_pid"), now, true);
+            continue;
+        };
+        let cwd = t.get("cwd").and_then(Value::as_str).or_else(|| last.get("cwd").and_then(Value::as_str)).unwrap_or("");
+        if !cwd.is_empty() && !Path::new(cwd).is_dir() {
+            end_segment_if(&cx.app, addr, last.get("started"), last.get("agent_pid"), now, true);
+            continue;
+        }
+        let Some(native_id) = resume_native_in(&cx.app, &cx.home, addr, agent, now) else {
+            end_segment_if(&cx.app, addr, last.get("started"), last.get("agent_pid"), now, true);
+            continue;
+        };
+        let started = last.get("started");
+        let agent_pid = last.get("agent_pid");
+        let claimed = with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+            Some(l) if is_open(l) && l.get("started") == started && l.get("agent_pid") == agent_pid => {
+                l["ended"] = json!(now);
+                l["resumed_child"] = json!(true);
+                (true, true)
+            }
+            _ => (false, false),
+        });
+        if !claimed {
+            continue;
+        }
+        let mut run_args: Vec<&str> = vec!["run", "--bg"];
+        if let Some(p) = parent {
+            run_args.extend(["--parent", p]);
+        }
+        let name = t.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
+        if let Some(n) = name {
+            run_args.extend(["--name", n]);
+        }
+        if !cwd.is_empty() {
+            run_args.extend(["--cwd", cwd]);
+        }
+        run_args.extend(["--", &cx.shim, "run", agent, "--child", "--resume-id", &native_id]);
+        if cx.ok(&run_args, SEND_MS) {
+            report.resumed.push(json!({ "terminal": addr, "agent": agent, "child_resumed": true }));
+        } else {
+            // Core wasn't ready to start the child yet: roll back so the next pass retries.
+            with_segments(&cx.app, addr, now, |segs| match segs.last_mut() {
+                Some(l) if l.get("started") == started && l.get("agent_pid") == agent_pid && l.get("resumed_child") == Some(&json!(true)) => {
+                    l["ended"] = Value::Null;
+                    if let Some(m) = l.as_object_mut() {
+                        m.remove("resumed_child");
+                    }
+                    (true, ())
+                }
+                _ => (false, ()),
+            });
+            report.retry = true;
         }
     }
 }
@@ -1888,7 +1995,7 @@ mod tests {
             _ => Some((true, Vec::new())),
         });
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let out = resume_in(&ctx(&app, &app, &core, alive, cfg), &args);
+        let out = resume_in(&ctx(&app, &app, &core, alive, cfg), &args).map(|r| r.resumed);
         let segs = read_segments(&app, addr);
         let _ = std::fs::remove_dir_all(&app);
         Resumed { calls: core.calls.into_inner(), segs, out }
@@ -2010,14 +2117,14 @@ mod tests {
 
         end_segment_in(&app, "t1", 3000);
         let o2 = Origin { shell: Some(11), shell_start: Some(100), terminal_created: Some(5), in_shell: Some(true), ..Default::default() };
-        resumed_segment_in(&app, "t1", "codex", "/w", &o2, 4000);
+        resumed_segment_in(&app, "t1", "codex", "/w", None, &o2, 4000);
         let s = read_segments(&app, "t1");
         assert_eq!(s.len(), 2);
         assert!(s[1]["ended"].is_null());
         assert_eq!((s[1]["resumed"].clone(), s[1]["shell"].clone()), (json!(4000), json!(11)));
 
         // Another agent resumed here: a segment of its own.
-        resumed_segment_in(&app, "t1", "devin", "/w", &o2, 5000);
+        resumed_segment_in(&app, "t1", "devin", "/w", None, &o2, 5000);
         let s = read_segments(&app, "t1");
         assert_eq!(s.len(), 3);
         assert_eq!((s[1]["ended"].clone(), s[2]["agent"].clone(), s[2]["native"].clone()), (json!(5000), json!("devin"), Value::Null));
@@ -2336,7 +2443,7 @@ mod tests {
             (true, ())
         });
         let o2 = Origin { agent_pid: Some(600), ..Default::default() };
-        assert_eq!(resumed_segment_in(&app, "t1", "codex", "/w", &o2, 3000), started);
+        assert_eq!(resumed_segment_in(&app, "t1", "codex", "/w", None, &o2, 3000), started);
         let seg = read_segments(&app, "t1")[0].clone();
         assert!(seg.get("unresumable").is_none() && seg.get("resume_sent").is_none() && seg["resume_tries"] == json!(0) && seg["ended"].is_null());
         after_agent_exit(&app, "t1", started, 500, Some(true), 4000);
@@ -2366,8 +2473,81 @@ mod tests {
         assert!(!core.calls.borrow().iter().any(|c| c[0] == "keys" || c[0] == "interrupt" || c[0] == "send"));
         assert!(shell_has_terminal(&json!({ "foreground": { "name": "-zsh" } })));
         assert!(shell_has_terminal(&json!({ "foreground": null, "argv": ["/bin/zsh", "-lic"] })));
+        assert!(!shell_has_terminal(&json!({ "state": "finished", "foreground": null, "argv": ["/bin/zsh", "-lic"] })));
         assert!(!shell_has_terminal(&json!({ "foreground": null })));
         assert!(!shell_has_terminal(&json!({ "foreground": { "name": "claude" } })));
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn resume_rolls_back_on_failed_send_and_defers_while_holder_restarts() {
+        let app = temp("resume-rollback");
+        write_segs(&app, "t1", &json!([open_seg()]));
+        // 1. Terminal not live or pid null during restart: deferred without marking resume_sent.
+        let restarting = fake(|args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t1", "state": "live" }] })),
+            "get" => ok_json(&json!({ "state": "live", "pid": null, "foreground": null, "labels": { "revive.auto": "off" } })),
+            _ => Some((true, Vec::new())),
+        });
+        let rep = resume_in(&ctx(&app, &app, &restarting, false, Value::Null), &["--auto".into()]).unwrap();
+        assert!(rep.retry && rep.resumed.is_empty());
+        let seg = read_segments(&app, "t1")[0].clone();
+        assert!(seg.get("resume_sent").is_none() && seg.get("resume_tries").is_none());
+
+        // 2. hc send fails transiently: resume_sent / resume_tries rolled back and retry=true.
+        let failing = fake(|args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t1", "state": "live" }] })),
+            "get" => ok_json(&json!({ "state": "live", "pid": 999, "foreground": null, "labels": { "revive.auto": "off" } })),
+            "send" => Some((false, Vec::new())),
+            _ => Some((true, Vec::new())),
+        });
+        let rep = resume_in(&ctx(&app, &app, &failing, false, Value::Null), &["--auto".into()]).unwrap();
+        assert!(rep.retry && rep.resumed.is_empty());
+        let seg = read_segments(&app, "t1")[0].clone();
+        assert!(seg.get("resume_sent").is_none() && seg.get("resume_tries").is_none());
+
+        // 3. Next pass when core is ready: succeeds!
+        let ready = fake(|args, _| match args[0].as_str() {
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t1", "state": "live" }] })),
+            "get" => ok_json(&json!({ "state": "live", "pid": 999, "foreground": null, "labels": { "revive.auto": "off" } })),
+            _ => Some((true, Vec::new())),
+        });
+        let rep = resume_in(&ctx(&app, &app, &ready, false, Value::Null), &["--auto".into()]).unwrap();
+        assert!(!rep.retry && rep.resumed.len() == 1);
+        assert_eq!(sends(&ready.calls.borrow()).len(), 1);
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    #[test]
+    fn resume_respawns_holder_lost_child_with_native_id() {
+        let app = temp("resume-child");
+        let mut child_seg = open_seg();
+        child_seg["in_shell"] = json!(false);
+        child_seg["agent"] = json!("droid");
+        child_seg["native"] = json!("child-conv-1");
+        write_segs(&app, "t4d", &json!([child_seg]));
+
+        // Parent live, child finished with reason=holder_lost: respawned via hc run with --resume-id.
+        let core = fake(|args, _| match args[0].as_str() {
+            "ls" if args.get(1).map(String::as_str) == Some("--all") => ok_json(&json!({
+                "terminals": [
+                    { "address": "t13", "state": "live" },
+                    { "address": "t4d", "state": "finished", "reason": "holder_lost", "parent": "t13", "name": "droid-sub", "cwd": "/" }
+                ]
+            })),
+            "ls" => ok_json(&json!({ "terminals": [{ "address": "t13", "state": "live" }] })),
+            _ => Some((true, Vec::new())),
+        });
+        let rep = resume_in(&ctx(&app, &app, &core, false, Value::Null), &["--auto".into()]).unwrap();
+        assert!(!rep.retry && rep.resumed.len() == 1);
+        let calls = core.calls.into_inner();
+        let run = calls.iter().find(|c| c[0] == "run").expect("hc run spawned lost child");
+        assert!(run.windows(2).any(|w| w == ["--parent", "t13"]), "{run:?}");
+        assert!(run.windows(2).any(|w| w == ["--name", "droid-sub"]), "{run:?}");
+        assert!(run.windows(2).any(|w| w == ["--resume-id", "child-conv-1"]), "{run:?}");
+        assert!(run.iter().any(|a| a == "--child"), "{run:?}");
+        let seg = read_segments(&app, "t4d")[0].clone();
+        assert!(!seg["ended"].is_null() && seg["resumed_child"] == json!(true));
         let _ = std::fs::remove_dir_all(&app);
     }
 

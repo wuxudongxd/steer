@@ -14,191 +14,19 @@
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use steer_status::scrub_emails;
+#[cfg(test)]
+use steer_status::{context_used, line, record, state_of, without_email};
+use steer_status::{file_name, private_dir, status_dir, write_atomic, write_atomic_mode};
 
 pub fn statusline(agent: &str) -> String {
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    let json: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-    let terminal = me();
-    let dir = crate::mods::app_dir().join("run/status");
-    let state = terminal.as_deref().and_then(|t| state_of(&dir, t));
-    if let Some(t) = &terminal {
-        record(&dir, t, agent, &json, state.as_deref());
-        let id = text(&json, &["session_id"]).or_else(|| text(&json, &["conversation_id"]));
-        if let Some(id) = id {
-            crate::archive::note_native(t, agent, id, text(&json, &["transcript_path"]).filter(|p| p.ends_with(".jsonl")));
-        }
-    }
-    line(&json, state.as_deref())
+    steer_status::run_statusline(&crate::mods::app_dir(), agent)
 }
 
 /// The herdr terminal this runs in, if any.
 pub fn me() -> Option<String> {
-    std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())
-}
-
-/// What the session info panel shows, from the same JSON the CLI gave its
-/// status line: `$STEER_HOME/run/status/<terminal>.json`. Only these fields,
-/// never identity fields (Antigravity's email stays out). A file is only
-/// rewritten when what it says changed (the CLI calls this every few seconds).
-fn record(dir: &Path, terminal: &str, agent: &str, j: &Value, state: Option<&str>) {
-    let size = number(j, &["context_window", "context_window_size"]).or_else(|| number(j, &["context", "token_limit"]));
-    let info = serde_json::json!({
-        "agent": agent,
-        "model": model(j),
-        "state": state,
-        "context_used": context_used(j),
-        "context_size": size,
-        "quota": quota(j),
-        "cwd": text(j, &["workspace", "current_dir"]).or_else(|| text(j, &["cwd"])),
-    });
-    let info = without_email(&info);
-    let name = file_name(terminal);
-    let path = dir.join(format!("{name}.json"));
-    let old = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut v| {
-        if let Some(m) = v.as_object_mut() {
-            m.remove("at");
-        }
-        v
-    });
-    if old.as_ref() != Some(&info) {
-        status_dir(dir);
-        let mut info = info;
-        info["at"] = crate::archive::now_ms().into();
-        let _ = write_atomic(&path, info.to_string().as_bytes());
-    }
-    // The raw JSON the CLI gave (conversation titles, paths) is not kept.
-    let _ = std::fs::remove_file(dir.join(format!("{name}.raw.json")));
-}
-
-fn file_name(terminal: &str) -> String {
-    terminal.replace('/', "_")
-}
-
-/// Writes through a temporary file of its own and a rename, so a reader (or
-/// another status line call at the same moment) never sees half a file. Only
-/// the user can read it (0600).
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_mode(path, bytes, 0o600)
-}
-
-/// `write_atomic` with the file's mode (0700 for a script only the user runs).
-fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(std::io::Error::other("not a file path"));
-    };
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let tmp = dir.join(format!(".{}.{}.{nanos}.tmp", name.to_string_lossy(), std::process::id()));
-    let result = write_private_mode(&tmp, bytes, mode).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// A file only the user can read (0600 on Unix), written whole.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_private_mode(path, bytes, 0o600)
-}
-
-/// `write_private` with the file's mode; Unix only, elsewhere it is ignored.
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn write_private_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        open.mode(mode);
-        let mut f = open.open(path)?;
-        // An older file keeps its mode through open: make it the user's alone.
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        return f.write_all(bytes);
-    }
-    #[cfg(not(unix))]
-    open.open(path)?.write_all(bytes)
-}
-
-/// A folder only the user can enter (0700 on Unix), with its parents.
-fn private_dir(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-/// `$STEER_HOME/run/status`, and `run` itself, private to the user.
-fn status_dir(dir: &Path) {
-    if let Some(run) = dir.parent().filter(|r| r.ends_with("run")) {
-        private_dir(run);
-    }
-    private_dir(dir);
-}
-
-fn without_email(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| !k.to_lowercase().contains("email")).map(|(k, v)| (k.clone(), without_email(v))).collect()),
-        Value::Array(a) => Value::Array(a.iter().map(without_email).collect()),
-        Value::String(s) => Value::String(scrub_emails(s)),
-        other => other.clone(),
-    }
-}
-
-/// Text with every email address replaced by "…": nothing Steer writes keeps one.
-/// What only looks like one stays: `git@github.com:org/repo` (an scp-style
-/// remote), `react@18.2.0` and `pkg@1.2.3-rc.1` (versions), `icon@2x.png`.
-pub fn scrub_emails(s: &str) -> String {
-    static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = EMAIL.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+))").unwrap());
-    re.replace_all(s, |c: &regex::Captures| {
-        let all = c.get(0).map_or("", |m| m.as_str());
-        let domain = c.get(1).map_or("", |m| m.as_str());
-        let tld = c.get(2).map_or("", |m| m.as_str());
-        let next = c.get(0).and_then(|m| s[m.end()..].chars().next());
-        let head = &domain[..domain.len().saturating_sub(tld.len() + 1)];
-        let labels: Vec<&str> = domain.split('.').collect();
-        let keep = tld.len() < 2
-            || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
-            // only user@host:path (scp-style); `me@corp.com: 明天` and `me@corp.com:明天` are mail
-            || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| ch.is_ascii_alphanumeric() || "~/._-".contains(ch)))
-            // name@2x.png, name@1.5x.jpg
-            || (head.len() > 1 && head.ends_with('x') && head[..head.len() - 1].chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
-            // pkg@1.2.3-rc.1: a version
-            || (labels.len() >= 3 && labels[..2].iter().all(|l| !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit())));
-        if keep { all.to_owned() } else { "…".to_owned() }
-    })
-    .into_owned()
-}
-
-/// The agent status herdr-core reports for a terminal (working, blocked,
-/// done, idle), as the app last saw it: run/status/<terminal>.state, which the
-/// app keeps from the core's events. A status line call starts nothing. Only
-/// while the app that wrote them runs (run/status/app.pid): after it quit or
-/// crashed nobody keeps them, and no state is shown.
-fn state_of(dir: &Path, terminal: &str) -> Option<String> {
-    let pid = std::fs::read_to_string(dir.join("app.pid")).ok()?.trim().parse::<u32>().ok()?;
-    if !alive(pid) {
-        return None;
-    }
-    std::fs::read_to_string(dir.join(format!("{}.state", file_name(terminal)))).ok().filter(|s| !s.is_empty())
-}
-
-/// Whether a process of this user with this id runs. (An id the system gave
-/// again to another of the user's processes after a crash still counts.)
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        i32::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
+    steer_status::me()
 }
 
 type StateMap = std::collections::BTreeMap<String, String>;
@@ -290,96 +118,23 @@ fn note_states_in(dir: &Path, states: &mut States, live: &Value) {
     *written = now;
 }
 
-const SEP: &str = "\x1b[90m │ \x1b[0m";
+/// The lightweight `steer-status` binary next to this executable, when
+/// packaged alongside it (no GUI frameworks, no sh wrapper).
+fn status_bin() -> Option<std::path::PathBuf> {
+    let name = if cfg!(windows) { "steer-status.exe" } else { "steer-status" };
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?.join(name);
+    bin.is_file().then_some(bin)
+}
 
-pub fn line(j: &Value, state: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if let Some(s) = state.and_then(state_part) {
-        parts.push(s);
+/// The command CLIs run for Steer's unified status line: direct path to
+/// `steer-status` (fast, zero GUI frameworks, no sh shim), falling back to
+/// `$STEER_HOME/bin/steer statusline <agent>` if the helper binary isn't present.
+fn status_command(home: &Path, agent: &str) -> String {
+    match status_bin() {
+        Some(bin) => format!("{} --home {} statusline {agent}", shell_quote(&bin.to_string_lossy()), shell_quote(&home.to_string_lossy())),
+        None => format!("{} statusline {agent}", shell_quote(&shim())),
     }
-    if let Some(m) = model(j) {
-        parts.push(m);
-    }
-    if let Some(c) = context_used(j) {
-        parts.push(format!("Context {c}%"));
-    }
-    let quota = quota(j);
-    if !quota.is_empty() {
-        parts.push(quota.join(" · "));
-    }
-    // Whatever field a CLI puts an account in, the line never shows an email.
-    scrub_emails(&parts.join(SEP))
-}
-
-fn state_part(state: &str) -> Option<String> {
-    let (color, mark, word) = match state {
-        "working" => ("34", "●", "运行中"),
-        "blocked" => ("33", "◆", "待确认"),
-        "done" => ("32", "✓", "已完成"),
-        "idle" => ("90", "○", "空闲"),
-        _ => return None,
-    };
-    Some(format!("\x1b[{color}m{mark} {word}\x1b[0m"))
-}
-
-fn text<'a>(j: &'a Value, path: &[&str]) -> Option<&'a str> {
-    path.iter().try_fold(j, |v, k| v.get(*k))?.as_str().filter(|s| !s.is_empty())
-}
-
-fn number(j: &Value, path: &[&str]) -> Option<f64> {
-    path.iter().try_fold(j, |v, k| v.get(*k))?.as_f64()
-}
-
-/// `model · effort`. Antigravity's display name already carries the effort in
-/// parentheses ("Gemini 4 Neon (High)"); it is shown once, after the dot.
-fn model(j: &Value) -> Option<String> {
-    let name = text(j, &["model", "display_name"])
-        .or_else(|| text(j, &["model", "id"]))
-        .or_else(|| text(j, &["model"]))
-        .or_else(|| text(j, &["model", "name"]))?;
-    let effort = text(j, &["model", "effort"])
-        .or_else(|| text(j, &["effort", "level"]))
-        .or_else(|| text(j, &["reasoning_effort"]))
-        .or_else(|| text(j, &["model", "reasoning_effort"]));
-    let name = match name.rfind(" (") {
-        Some(i) if effort.is_some() && name.ends_with(')') => &name[..i],
-        _ => name,
-    };
-    Some(match effort {
-        Some(e) => format!("{name} · {}", e.to_lowercase()),
-        None => name.to_owned(),
-    })
-}
-
-/// How full the context is, in whole percent (used, as DESIGN shows it).
-fn context_used(j: &Value) -> Option<u32> {
-    let used = number(j, &["context_window", "used_percentage"])
-        .or_else(|| number(j, &["context", "used_percentage"]))
-        .or_else(|| number(j, &["context", "usedPercentage"]))
-        .or_else(|| number(j, &["context", "percent"]))
-        .or_else(|| number(j, &["context", "percentage"]))
-        .or_else(|| number(j, &["context_window", "remaining_percentage"]).map(|r| 100.0 - r))?;
-    Some(used.clamp(0.0, 100.0).round() as u32)
-}
-
-/// `5h N%` and `7d N%`: what is left. Antigravity reports remaining fractions
-/// per model family; Claude Code reports used percentages.
-fn quota(j: &Value) -> Vec<String> {
-    let left = |label: &str, p: f64| format!("{label} {}%", p.clamp(0.0, 100.0).round() as u32);
-    if let Some(q) = j.get("quota").and_then(Value::as_object) {
-        // The family in use: Gemini unless the model is a third-party one.
-        let model = text(j, &["model", "id"]).unwrap_or("").to_lowercase();
-        let family = if model.contains("gemini") || model.is_empty() { "gemini" } else { "3p" };
-        return [("5h", "5h"), ("weekly", "7d")].into_iter()
-            .filter_map(|(key, label)| {
-                let f = q.get(&format!("{family}-{key}"))?.get("remaining_fraction")?.as_f64()?;
-                Some(left(label, f * 100.0))
-            })
-            .collect();
-    }
-    [("five_hour", "5h"), ("seven_day", "7d")].into_iter()
-        .filter_map(|(key, label)| Some(left(label, 100.0 - number(j, &["rate_limits", key, "used_percentage"])?)))
-        .collect()
 }
 
 /// Steer's own settings: `$STEER_HOME/steer.json`, written by the steer-settings mod.
@@ -608,7 +363,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
     let a = cfg.get("agents").and_then(|v| v.get(agent)).cloned().unwrap_or(Value::Null);
     let model = a.get("model").and_then(Value::as_str).filter(|s| !s.is_empty());
     let effort = a.get("effort").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let status = format!("{} statusline {agent}", shell_quote(&shim()));
+    let status = status_command(home, agent);
     let pinned = at.user_home.join(".local/bin/agy");
     // Every session gets its rules: a main session the collaboration rules, a
     // child the few it works by. A resumed conversation has its messages
@@ -893,6 +648,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut task_file = None;
     let mut child = false;
     let mut resume = false;
+    let mut resume_id_flag = None;
     let mut extra = Vec::new();
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -901,6 +657,10 @@ pub fn run(args: &[String]) -> i32 {
             "--task-file" => task_file = it.next().cloned(),
             "--child" => child = true,
             "--resume" => resume = true,
+            "--resume-id" => {
+                resume = true;
+                resume_id_flag = it.next().cloned();
+            }
             "--" => { extra.extend(it.by_ref().cloned()); }
             other => extra.push(other.to_owned()),
         }
@@ -928,8 +688,13 @@ pub fn run(args: &[String]) -> i32 {
     }
     // Claude Code takes the session id it will use: the archive knows it from the start.
     let session = (agent == "claude" && !resume).then(new_uuid);
-    // Going on with a conversation: the archive's, only if it was this agent's.
-    let resume_id = if resume { terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)) } else { None };
+    // Going on with a conversation: an explicit --resume-id (lost child respawn),
+    // else the archive's, only if it was this agent's.
+    let resume_id = if resume {
+        resume_id_flag.filter(|s| !s.is_empty()).or_else(|| terminal.as_deref().and_then(|t| crate::archive::resume_native(t, agent)))
+    } else {
+        None
+    };
     // Nothing automatic takes the folder's latest conversation (maybe another
     // terminal's); a person resuming by hand still may.
     if rerun && resume_id.is_none() {
@@ -950,7 +715,7 @@ pub fn run(args: &[String]) -> i32 {
     // Recorded once the start is known to be possible.
     let started = terminal.as_deref().map(|t| {
         if resume {
-            crate::archive::resumed_segment(t, agent, &cwd, &origin)
+            crate::archive::resumed_segment(t, agent, &cwd, resume_id.as_deref(), &origin)
         } else {
             crate::archive::start_segment(t, agent, &cwd, session.as_deref(), &origin)
         }

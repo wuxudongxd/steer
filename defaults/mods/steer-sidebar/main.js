@@ -36,6 +36,7 @@ export default class Sidebar extends View {
     // Nothing here runs on a timer. Repo names are looked up once per folder;
     // `steer resume --auto` runs at start and when the set of terminals changes.
     this.resumeSig = null; this.resuming = false; this.resumeAgain = false;
+    this.resumeRetryTimer = null; this.resumeRetries = 0;
     if (checking()) return;
     // steer-sidebar.<command>: Steer's dialogs for the palette, keys and `steer do`.
     cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); this.command(c); cx.notify(); } });
@@ -44,23 +45,43 @@ export default class Sidebar extends View {
   // Agents lost with their shell (reboot, core crash) come back on their own
   // conversation: at start, and when the terminals change (a core restarting).
   // One at a time; a change while one runs asks for one more afterwards.
-  resume(cx) {
+  // If core is mid-restart (`retry: true`), backs off briefly (1s/2s/4s/8s)
+  // and stops as soon as all recoverable sessions succeed — zero idle timers.
+  resume(cx, isRetry = false) {
+    if (!isRetry) {
+      this.resumeRetryTimer?.cancel();
+      this.resumeRetryTimer = null;
+      this.resumeRetries = 0;
+    }
     if (this.resuming) { this.resumeAgain = true; return; }
     this.resuming = true;
     cx.spawn(async (cx) => {
+      let needRetry = false;
       try {
         do {
           this.resumeAgain = false;
-          await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null);
+          const r = await exec(`${appHome()}/bin/steer`, ["resume", "--auto"], { timeout: 60000 }).catch(() => null);
+          needRetry = false;
+          if (r?.code === 0 && r.stdout) {
+            try { needRetry = Boolean(JSON.parse(r.stdout).retry); } catch { needRetry = false; }
+          }
         } while (this.resumeAgain);
       } finally { this.resuming = false; }
+      if (needRetry && this.resumeRetries < 4 && !this.resumeRetryTimer) {
+        const delay = 1000 * (1 << this.resumeRetries);
+        this.resumeRetries += 1;
+        this.resumeRetryTimer = cx.timer.after(delay, (cx) => {
+          this.resumeRetryTimer = null;
+          this.resume(cx, true);
+        });
+      }
     });
   }
 
   resumeIfChanged(ts, cx) {
     if (checking()) return;
-    // A lost shell comes back under the same address with a new pid (or none): that is a change too.
-    const sig = ts.map((x) => `${x.address}:${x.pid ?? "-"}`).sort().join(" ");
+    // A lost shell comes back under the same address with a new state/pid (or none): that is a change too.
+    const sig = ts.map((x) => `${x.address}:${x.state ?? ""}:${x.pid ?? "-"}`).sort().join(" ");
     if (sig === this.resumeSig) return;
     this.resumeSig = sig;
     this.resume(cx);
@@ -70,9 +91,9 @@ export default class Sidebar extends View {
     const f = focused();
     const pane = panes().find((p) => p.pane === f?.pane);
     const terminal = pane?.terminal;
-    if (c === "launch") openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 });
-    else if (c === "handoff" && terminal) openOverlay({ mod: "steer-handoff", kind: "dialog", width: 640, props: { terminal, pane: pane.pane } });
-    else if (c === "delegate" && terminal) openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal, cwd: pane.cwd } });
+    if (c === "launch") openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520 });
+    else if (c === "handoff" && terminal) openOverlay({ mod: "steer-handoff", kind: "dialog", key: "steer-handoff", width: 640, props: { terminal, pane: pane.pane } });
+    else if (c === "delegate" && terminal) openOverlay({ mod: "steer-delegate", kind: "dialog", key: "steer-delegate", width: 600, props: { terminal, cwd: pane.cwd } });
     else if (c === "settings" || c.startsWith("settings:")) {
       const page = c.split(":")[1] ?? "general";
       openOverlay(SETTINGS(page));
@@ -309,7 +330,7 @@ export default class Sidebar extends View {
     if (this.top) {
       return h_flex().size_full().pr(S.sm).items_center()
         .child(div().flex_1())
-        .child(iconButton(t, "new-session", "plus", { size: Z.button, tooltip: "新建会话", onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) }));
+        .child(iconButton(t, "new-session", "plus", { size: Z.button, tooltip: "新建会话", onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520 }) }));
     }
     const ts = terminals();
     this.record(ts);
@@ -340,7 +361,7 @@ export default class Sidebar extends View {
         .children(list.length ? list : [v_flex().px(S.md).py(S.lg).gap(S.sm + S.xxs).items_start().text_size(T.sm.size).text_color(t.dim)
           .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "收件箱是空的" : "还没有会话")
           .when(!searching && this.view() !== "inbox", (el) => el.child(button(t, "empty-new", "新建会话", { iconName: "plus",
-            onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", width: 520 }) })))]))
+            onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520 }) })))]))
       .child(h_flex().h(Z.header).px(S.sm).items_center()
         .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay(SETTINGS("general")) })));
   }

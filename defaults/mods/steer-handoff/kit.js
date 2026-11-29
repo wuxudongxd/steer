@@ -398,6 +398,17 @@ export function watchLoop(cx, folder, onChange) {
 
 const roots = new Map(); // JSON [on, cwd] -> repo top level (only folders found in a repo)
 
+/** True when an exec error means the working folder no longer exists on disk. */
+export function isMissingDirError(e) {
+  const s = String(e?.message ?? e ?? "");
+  return /No such file or directory|ENOENT|cannot find the path|not a directory/i.test(s);
+}
+
+/** Drops any cached repo root for a folder (e.g. after the folder is deleted). */
+export function clearRepoRoot(cwd, on) {
+  roots.delete(JSON.stringify([on ?? null, cwd]));
+}
+
 /** The repo a folder is in (`git rev-parse --show-toplevel`, once per folder), or null. */
 export async function repoRoot(cwd, on) {
   const key = JSON.stringify([on ?? null, cwd]);
@@ -412,6 +423,9 @@ export async function repoRoot(cwd, on) {
 // JSON [on, root] -> the promise of its ignored folders (relative, with a trailing /): one
 // ls-files per repo however many panels ask, until its ignore rules change.
 const ignoredCache = new Map();
+// JSON [on, root] -> Map<dirPrefix, boolean>: per-repo cache of `git check-ignore`
+// answers for directories created after the watch started (e.g. target/, node_modules/).
+const checkedDirsCache = new Map();
 
 /** The repo's ignored folders (build output, node_modules), asked once per repo. */
 export function ignoredDirs(root, on) {
@@ -426,7 +440,65 @@ export function ignoredDirs(root, on) {
 
 /** A batch that changed the ignore rules: the ignored folders are asked again. */
 function rulesChanged(paths, root, on) {
-  if (paths.some((p) => p.endsWith("/.gitignore") || p.endsWith("/.git/info/exclude"))) ignoredCache.delete(JSON.stringify([on ?? null, root]));
+  if (paths.some((p) => p.endsWith("/.gitignore") || p.endsWith("/.git/info/exclude"))) {
+    const key = JSON.stringify([on ?? null, root]);
+    ignoredCache.delete(key);
+    checkedDirsCache.delete(key);
+  }
+}
+
+/**
+ * Checks directory prefixes in a watch batch that weren't in the initial
+ * `ignoredDirs` list (e.g. `target/` or `node_modules/` created by an agent
+ * after the watch started). One `git check-ignore` per unseen prefix; answers
+ * are cached per repo until `.gitignore` / `.git/info/exclude` changes.
+ */
+async function checkNewIgnoredDirs(paths, root, on, ignored) {
+  const key = JSON.stringify([on ?? null, root]);
+  let checked = checkedDirsCache.get(key);
+  if (!checked) {
+    checked = new Map();
+    checkedDirsCache.set(key, checked);
+  }
+  const candidates = [];
+  const seen = new Set();
+  for (const p of paths) {
+    if (!p.startsWith(`${root}/`)) continue;
+    const rel = p.slice(root.length + 1);
+    if (!rel || rel.startsWith(".git/") || rel === ".git") continue;
+    if (ignored.some((d) => rel.startsWith(d))) continue;
+    const parts = rel.split("/");
+    // Check directory prefixes (up to depth 4, excluding the file leaf unless there's only 1 segment).
+    const limit = Math.min(parts.length - 1, 4);
+    let prefix = "";
+    for (let i = 0; i < limit; i++) {
+      prefix += `${parts[i]}/`;
+      if (checked.has(prefix)) {
+        if (checked.get(prefix)) break;
+        continue;
+      }
+      if (!seen.has(prefix) && candidates.length < 64) {
+        seen.add(prefix);
+        candidates.push(prefix);
+      }
+    }
+  }
+  if (!candidates.length) return ignored;
+  // Cap per-repo cache size so unbounded temp dirs never bloat RSS.
+  if (checked.size > 1000) checked.clear();
+  const r = await exec("git", ["--no-optional-locks", "check-ignore", "-z", "--", ...candidates], { cwd: root, on, timeout: 5000 }).catch(() => null);
+  const hit = new Set((r && (r.code === 0 || r.code === 1) ? r.stdout : "").split("\0").filter(Boolean));
+  let added = false;
+  for (const d of candidates) {
+    const isIgn = hit.has(d) || hit.has(d.slice(0, -1));
+    checked.set(d, isIgn);
+    if (isIgn && !ignored.includes(d)) {
+      ignored.push(d);
+      added = true;
+    }
+  }
+  if (added && ignored.length > 500) ignored.length = 500;
+  return ignored;
 }
 
 /** Git's own churn: its object store and lock files. */
@@ -543,7 +615,7 @@ export function watchRepo(view, page, root, context, cx, repo = root) {
         const paths = await watch.pending;
         if (!paths.length) continue;
         rulesChanged(paths, repo, null);
-        const ignored = await ignoredDirs(repo, null);
+        const ignored = await checkNewIgnoredDirs(paths, repo, null, await ignoredDirs(repo, null));
         const reload = view.watchBatch ? view.watchBatch(paths, repo, ignored, cx) : !onlyNoise(paths, root, repo, ignored);
         if (!reload) continue;
         if (context.watch === watch && view.current(context)) {

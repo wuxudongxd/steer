@@ -117,7 +117,7 @@ fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
         // installed check searches when the shell can't run it (`programs::installed_here`),
         // then the person's shell takes over.
         let path = std::env::var("PATH").map(|p| format!("PATH='{}' ", p.replace('\'', "'\\''"))).unwrap_or_default();
-        let mut run = vec!["/bin/sh".into(), "-c".into(), format!("{path}\"$@\"; exec \"$0\" -i"), sh];
+        let mut run = vec!["/bin/sh".into(), "-c".into(), format!("{path}trap : INT; \"$@\"; exec \"$0\" -i"), sh];
         run.extend(cmd);
         return run;
     }
@@ -125,8 +125,11 @@ fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
     let script = match (fish, login) {
         (true, true) => "command $argv[2..]; exec $argv[1] -li",
         (true, false) => "command $argv[2..]; exec $argv[1] -i",
-        (false, true) => "\"$@\"; exec \"$0\" -li",
-        (false, false) => "\"$@\"; exec \"$0\" -i",
+        // `trap : INT` lets `"$@"` still get SIGINT (a non-empty trap resets to
+        // SIG_DFL in children) while stopping the outer `-c` shell from aborting
+        // before `exec "$0"` when a child dies from SIGINT.
+        (false, true) => "trap : INT; \"$@\"; exec \"$0\" -li",
+        (false, false) => "trap : INT; \"$@\"; exec \"$0\" -i",
     };
     let mut run = vec![sh.clone(), if login { "-lic" } else { "-ic" }.into(), script.into(), sh];
     run.extend(cmd);
@@ -463,6 +466,8 @@ pub struct AppWindow {
     cwds: HashMap<String, String>,
     /// When each terminal's repo and branch were last read, and what it was doing.
     folders_checked: HashMap<String, FolderCheck>,
+    /// OS watch on local repos' `.git` directories (HEAD changes), avoiding 60s git polling.
+    git_head_watch: Option<GitHeadWatch>,
     /// When Herdr started each terminal: a listing already in flight can't know them yet.
     born: RefCell<HashMap<String, Instant>>,
     /// Connection epoch: ignore replies from an old connection.
@@ -585,6 +590,7 @@ impl AppWindow {
             listed_once: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
+            git_head_watch: None,
             born: RefCell::new(HashMap::new()),
             core_generation: 0,
             checking_closed: false,
@@ -690,6 +696,22 @@ impl AppWindow {
                         changed.extend(more);
                     }
                     if this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        #[cfg(not(test))]
+        if let Some((watcher, rx)) = GitHeadWatch::new() {
+            w.git_head_watch = Some(watcher);
+            w._tasks.push(cx.spawn(async move |this, cx| {
+                while let Ok(first) = rx.recv().await {
+                    let mut dirs = HashSet::from([first]);
+                    cx.background_executor().timer(Duration::from_millis(80)).await;
+                    while let Ok(more) = rx.try_recv() {
+                        dirs.insert(more);
+                    }
+                    if this.update(cx, |this, cx| this.refresh_watched_git_dirs(&dirs, cx)).is_err() {
                         break;
                     }
                 }
@@ -2613,7 +2635,9 @@ impl AppWindow {
                 moved |= self.cwds.get(addr) != Some(&cwd);
                 self.cwds.insert(addr.clone(), cwd.clone());
                 let repo = last.as_ref().is_none_or(|l| l.cwd != cwd || l.repo); // until git says otherwise
-                self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo });
+                let watched = last.as_ref().is_some_and(|l| l.cwd == cwd && l.watched);
+                let git_dir = last.as_ref().filter(|l| l.cwd == cwd).and_then(|l| l.git_dir.clone());
+                self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo, watched, git_dir });
                 // Another machine's terminal (`vps/t7`): git runs there.
                 todo.entry((addr.split_once('/').map(|(m, _)| m.to_owned()), cwd)).or_insert_with(Vec::new).push(addr.clone());
             } else if let Some(last) = last {
@@ -2621,6 +2645,7 @@ impl AppWindow {
             }
         }
         self.folders_checked.retain(|a, _| self.live.contains_key(a));
+        self.prune_git_watches();
         // Refresh unnamed spaces when a terminal moves.
         if moved {
             self.save();
@@ -2630,19 +2655,23 @@ impl AppWindow {
             let home = home.clone();
             cx.spawn(async move |this, cx| {
                 let asked = cwd.clone();
-                let (info, repo) = cx.background_executor().spawn(async move { folder_info(&asked, &home, on.as_deref()) }).await;
+                let (info, repo, git_dir) = cx.background_executor().spawn(async move { folder_info(&asked, &home, on.as_deref()) }).await;
                 let _ = this.update(cx, |this, cx| {
                     let mut changed = false;
+                    let watched = git_dir.as_deref().is_some_and(|d| this.git_head_watch.as_mut().is_some_and(|w| w.watch(d)));
                     // Not one that moved on meanwhile: its own answer is coming.
                     for addr in addrs.into_iter().filter(|a| this.cwds.get(a) == Some(&cwd)) {
                         if let Some(check) = this.folders_checked.get_mut(&addr) {
                             check.repo = repo;
+                            check.watched = watched;
+                            check.git_dir = git_dir.clone();
                         }
                         if this.model.folder_info.get(&addr) != Some(&info) {
                             this.model.folder_info.insert(addr, info.clone());
                             changed = true;
                         }
                     }
+                    this.prune_git_watches();
                     if changed {
                         this.publish(cx);
                         cx.notify();
@@ -2651,6 +2680,49 @@ impl AppWindow {
             })
             .detach();
         }
+    }
+
+    /// Re-reads `.git/HEAD` (pure local file read, zero git processes) for
+    /// terminals whose watched git directory changed or on window activation.
+    fn refresh_watched_git_dirs(&mut self, changed_dirs: &HashSet<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let home = mods::home().to_string_lossy().into_owned();
+        let mut by_cwd: HashMap<String, Vec<String>> = HashMap::new();
+        for (addr, check) in &self.folders_checked {
+            if !addr.contains('/')
+                && let Some(dir) = &check.git_dir
+                && (changed_dirs.is_empty() || changed_dirs.contains(dir))
+            {
+                by_cwd.entry(check.cwd.clone()).or_default().push(addr.clone());
+            }
+        }
+        let mut changed = false;
+        for (cwd, addrs) in by_cwd {
+            let (info, repo, git_dir) = folder_info_local(&cwd, &home);
+            for addr in addrs {
+                if self.cwds.get(&addr).map(String::as_str) != Some(cwd.as_str()) {
+                    continue;
+                }
+                if let Some(check) = self.folders_checked.get_mut(&addr) {
+                    check.at = Instant::now();
+                    check.repo = repo;
+                    check.git_dir = git_dir.clone();
+                }
+                if self.model.folder_info.get(&addr) != Some(&info) {
+                    self.model.folder_info.insert(addr, info.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.publish(cx);
+            cx.notify();
+        }
+    }
+
+    fn prune_git_watches(&mut self) {
+        let Some(watch) = self.git_head_watch.as_mut() else { return };
+        let keep: HashSet<std::path::PathBuf> = self.folders_checked.values().filter_map(|c| c.git_dir.clone()).collect();
+        watch.retain(&keep);
     }
 
     fn terminal_ended(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4076,8 +4148,8 @@ impl AppWindow {
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
-        let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && kind == OverlayKind::Window).map(str::to_owned);
-        // One window per name: opening it again replaces it, in its place.
+        let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && matches!(kind, OverlayKind::Window | OverlayKind::Dialog)).map(str::to_owned);
+        // One window or dialog per key: opening it again replaces it, in its place.
         let mut place = key.as_deref().and_then(movable::place_of);
         if let Some(k) = &key
             && let Some(old) = self.overlays.iter().find(|o| o.key.as_ref() == Some(k)).map(|o| (o.id.clone(), o.place))
@@ -4213,6 +4285,12 @@ impl AppWindow {
         mods::set_shown_copies(shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect());
     }
 
+    fn find_overlay_pos(&self, id: &str) -> Option<usize> {
+        self.overlays.iter().position(|o| o.id == id)
+            .or_else(|| self.overlays.iter().rposition(|o| o.key.as_deref() == Some(id)))
+            .or_else(|| self.overlays.iter().rposition(|o| self.copies.get(&o.slot).is_some_and(|c| c.inst.name == id)))
+    }
+
     /// Closes an overlay; a kept window stays closed on the next start too.
     fn close_overlay(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if id == "core-update-error" {
@@ -4220,10 +4298,13 @@ impl AppWindow {
             cx.notify();
             return;
         }
-        if let Some(k) = self.overlays.iter().find(|o| o.id == id).and_then(|o| o.key.clone()) {
-            movable::forget(&self.layout_name, &k);
+        if let Some(pos) = self.find_overlay_pos(id) {
+            let real_id = self.overlays[pos].id.clone();
+            if let Some(k) = self.overlays[pos].key.clone() {
+                movable::forget(&self.layout_name, &k);
+            }
+            self.remove_overlay(&real_id, window, cx);
         }
-        self.remove_overlay(id, window, cx);
     }
 
     fn remove_overlay(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4418,6 +4499,8 @@ impl AppWindow {
             self.window_active = active;
             if active {
                 self.sync(window, cx);
+                // Re-read local `.git/HEAD` on window activation (0 processes) in case an external event was missed.
+                self.refresh_watched_git_dirs(&HashSet::new(), cx);
                 // Back from System Settings, perhaps: ask again whether
                 // notifications show (the answer comes later).
                 if cfg!(target_os = "macos") {
@@ -5548,10 +5631,71 @@ struct FolderCheck {
     busy: bool,
     /// A repo, or git couldn't say (a machine unreachable): worth a look again.
     repo: bool,
+    /// Local repo whose `.git` dir is watched by the OS: no 60 s fallback poll.
+    watched: bool,
+    /// Canonical `.git` directory (worktree gitdir for worktrees) for local repos.
+    git_dir: Option<std::path::PathBuf>,
 }
 
-/// Changes made outside Herdr (a commit in another app): looked for this often,
-/// in repos, while the window is in front.
+/// Non-recursive OS watcher on local repos' `.git` directories so HEAD/branch
+/// changes refresh instantly without spawning `git rev-parse` every 60 seconds.
+struct GitHeadWatch {
+    watcher: notify::RecommendedWatcher,
+    watched: HashSet<std::path::PathBuf>,
+}
+
+impl GitHeadWatch {
+    #[cfg(not(test))]
+    fn new() -> Option<(Self, async_channel::Receiver<std::path::PathBuf>)> {
+        let (tx, rx) = async_channel::unbounded();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else { return };
+            if !event.need_rescan() && matches!(event.kind, notify::EventKind::Access(_)) {
+                return;
+            }
+            for p in event.paths {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.ends_with(".lock") {
+                    continue;
+                }
+                if name == "HEAD" {
+                    if let Some(parent) = p.parent() {
+                        let _ = tx.send_blocking(parent.to_path_buf());
+                    }
+                } else if p.join("HEAD").is_file() {
+                    let _ = tx.send_blocking(p);
+                }
+            }
+        })
+        .ok()?;
+        Some((Self { watcher, watched: HashSet::new() }, rx))
+    }
+
+    fn watch(&mut self, dir: &std::path::Path) -> bool {
+        use notify::{RecursiveMode, Watcher as _};
+        if self.watched.contains(dir) {
+            return true;
+        }
+        if self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+            self.watched.insert(dir.to_path_buf());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retain(&mut self, keep: &HashSet<std::path::PathBuf>) {
+        use notify::Watcher as _;
+        let drop_dirs: Vec<std::path::PathBuf> = self.watched.iter().filter(|d| !keep.contains(*d)).cloned().collect();
+        for d in drop_dirs {
+            let _ = self.watcher.unwatch(&d);
+            self.watched.remove(&d);
+        }
+    }
+}
+
+/// Changes made outside Herdr (a commit in another app): looked for this often
+/// on remote/unwatched repos while the window is in front.
 const FOLDER_FALLBACK: Duration = Duration::from_secs(60);
 
 /// An agent working, or a program other than the shell in front (an agent
@@ -5563,38 +5707,84 @@ fn busy(rec: &Value) -> bool {
 
 /// Whether to ask a terminal's folder for its repo and branch again: only when
 /// the answer could have changed. It moved, a command or an agent's turn just
-/// ended there (a checkout, a commit), or a repo's fallback is due.
+/// ended there (a checkout, a commit), or an unwatched repo's fallback is due.
 fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> bool {
     let Some(last) = last else { return true };
-    last.cwd != cwd || (last.busy && !busy) || (active && last.repo && last.at.elapsed() > FOLDER_FALLBACK)
+    last.cwd != cwd || (last.busy && !busy) || (!last.watched && active && last.repo && last.at.elapsed() > FOLDER_FALLBACK)
 }
 
 /// Set once the app starts quitting, the OS ending the session included: the
 /// saved layout stays as it was.
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The repo a folder is in (a worktree counts as its main checkout's), else the
-/// folder itself, and the branch; and whether it is a repo (or git couldn't say).
-fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, bool) {
+/// Resolves a local folder's git toplevel, branch and gitdir purely by reading
+/// `.git` / `HEAD` (zero `git` processes; handles regular repos and worktrees).
+fn folder_info_local(cwd: &str, home: &str) -> (model::FolderInfo, bool, Option<std::path::PathBuf>) {
     let none = model::FolderInfo { top: cwd.into(), branch: None };
-    if on.is_none() && cwd == home {
-        return (none, false);
+    if cwd == home {
+        return (none, false, None);
     }
-    let args = ["-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"].map(str::to_owned);
-    let ran = match on {
-        Some(m) => mods::run_remote(m, "git", &args, None).ok().map(|(code, out, err)| (code == 0, out, err)),
-        None => crate::spawn::command("git").args(&args).output().ok().map(|o| (o.status.success(), o.stdout, o.stderr)),
+    let start = std::path::Path::new(cwd);
+    let mut found = None;
+    for dir in start.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
+            let git_dir = dot_git.canonicalize().unwrap_or(dot_git);
+            found = Some((dir.to_path_buf(), git_dir));
+            break;
+        }
+        if dot_git.is_file()
+            && let Ok(text) = std::fs::read_to_string(&dot_git)
+            && let Some(rest) = text.trim().strip_prefix("gitdir:")
+        {
+            let target = std::path::Path::new(rest.trim());
+            let raw = if target.is_absolute() { target.to_path_buf() } else { dir.join(target) };
+            let git_dir = raw.canonicalize().unwrap_or(raw);
+            found = Some((dir.to_path_buf(), git_dir));
+            break;
+        }
+    }
+    let Some((top, git_dir)) = found else {
+        return (none, false, None);
     };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok();
+    let branch = match head.as_deref().map(str::trim) {
+        Some(h) if let Some(b) = h.strip_prefix("ref: refs/heads/") => {
+            if b == ".invalid" {
+                // Reftable placeholder: ask git once.
+                crate::spawn::command("git")
+                    .args(["-C", cwd, "--no-optional-locks", "branch", "--show-current"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            } else {
+                Some(b.to_owned())
+            }
+        }
+        _ => None,
+    };
+    (model::FolderInfo { top: top.to_string_lossy().into_owned(), branch }, true, Some(git_dir))
+}
+
+/// The repo a folder is in (a worktree counts as its main checkout's), else the
+/// folder itself, and the branch; whether it is a repo; and its local gitdir.
+fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, bool, Option<std::path::PathBuf>) {
+    let Some(m) = on else {
+        return folder_info_local(cwd, home);
+    };
+    let none = model::FolderInfo { top: cwd.into(), branch: None };
+    let args = ["-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"].map(str::to_owned);
+    let ran = mods::run_remote(m, "git", &args, None).ok().map(|(code, out, err)| (code == 0, out, err));
     let Some((true, out, _)) = ran else {
-        // Only git's own "no" means no repo; a failed run, a repo without commits
-        // or one git won't read are asked again.
         let no = ran.is_some_and(|(_, _, err)| String::from_utf8_lossy(&err).to_lowercase().contains("not a git repository"));
-        return (none, !no);
+        return (none, !no, None);
     };
     let out: Vec<String> = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect();
-    let [top, head] = out.as_slice() else { return (none, true) };
+    let [top, head] = out.as_slice() else { return (none, true, None) };
     let branch = (head != "HEAD").then(|| head.clone());
-    (model::FolderInfo { top: top.clone(), branch }, true)
+    (model::FolderInfo { top: top.clone(), branch }, true, None)
 }
 
 fn terminal_block<'a>(chrome: &'a Node, focused: Option<&str>) -> Option<&'a Node> {
@@ -6550,8 +6740,8 @@ mod tests {
                 let expected = match (sh.ends_with("/fish"), login) {
                     (true, true) => "command $argv[2..]; exec $argv[1] -li",
                     (true, false) => "command $argv[2..]; exec $argv[1] -i",
-                    (false, true) => "\"$@\"; exec \"$0\" -li",
-                    (false, false) => "\"$@\"; exec \"$0\" -i",
+                    (false, true) => "trap : INT; \"$@\"; exec \"$0\" -li",
+                    (false, false) => "trap : INT; \"$@\"; exec \"$0\" -i",
                 };
                 assert_eq!(run[2], expected);
                 // Whatever the wrapper, a pane shows the agent it runs, not the shell.
@@ -8845,16 +9035,52 @@ export default class Probe extends View { render() { return div().child("probe")
     fn a_folder_is_asked_again_only_when_its_answer_could_have_changed() {
         use super::{FOLDER_FALLBACK, FolderCheck, recheck};
         use std::time::{Duration, Instant};
-        let checked = |busy, repo, ago: Duration| FolderCheck { at: Instant::now() - ago, cwd: "/src".into(), busy, repo };
+        let checked = |busy, repo, watched, ago: Duration| FolderCheck { at: Instant::now() - ago, cwd: "/src".into(), busy, repo, watched, git_dir: None };
         let (now, later) = (Duration::ZERO, FOLDER_FALLBACK + Duration::from_secs(1));
         assert!(recheck(None, "/src", false, false), "never asked");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", false, true), "nothing happened");
-        assert!(recheck(Some(&checked(false, true, now)), "/elsewhere", false, false), "it moved");
-        assert!(recheck(Some(&checked(true, true, now)), "/src", false, false), "a command or turn ended");
-        assert!(!recheck(Some(&checked(false, true, now)), "/src", true, true), "one started");
-        assert!(recheck(Some(&checked(false, true, later)), "/src", false, true), "a repo, a minute on, in front");
-        assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false), "not while the window is behind");
-        assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true), "not a repo: never on a timer");
+        assert!(!recheck(Some(&checked(false, true, false, now)), "/src", false, true), "nothing happened");
+        assert!(recheck(Some(&checked(false, true, false, now)), "/elsewhere", false, false), "it moved");
+        assert!(recheck(Some(&checked(true, true, false, now)), "/src", false, false), "a command or turn ended");
+        assert!(!recheck(Some(&checked(false, true, false, now)), "/src", true, true), "one started");
+        assert!(recheck(Some(&checked(false, true, false, later)), "/src", false, true), "an unwatched repo, a minute on, in front");
+        assert!(!recheck(Some(&checked(false, true, true, later)), "/src", false, true), "a watched local repo: never polls on timer");
+        assert!(!recheck(Some(&checked(false, true, false, later)), "/src", false, false), "not while the window is behind");
+        assert!(!recheck(Some(&checked(false, false, false, later)), "/src", false, true), "not a repo: never on a timer");
+    }
+
+    #[test]
+    fn local_folder_info_reads_git_head_and_worktree_without_git() {
+        let base = std::env::temp_dir().join(format!("steer-git-info-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let sub = repo.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/watch\n").unwrap();
+
+        let (info, is_repo, git_dir) = super::folder_info_local(&sub.to_string_lossy(), "/nope");
+        assert!(is_repo && git_dir.is_some());
+        assert_eq!(info.top, repo.to_string_lossy());
+        assert_eq!(info.branch.as_deref(), Some("feat/watch"));
+
+        // Worktree pointing via `.git` file.
+        let wt = base.join("wt");
+        let wt_git = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/steer/wt1\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let (info, is_repo, git_dir) = super::folder_info_local(&wt.to_string_lossy(), "/nope");
+        assert!(is_repo && git_dir.is_some());
+        assert_eq!(info.top, wt.to_string_lossy());
+        assert_eq!(info.branch.as_deref(), Some("steer/wt1"));
+
+        // Detached HEAD -> branch None.
+        std::fs::write(wt_git.join("HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        let (info, is_repo, _) = super::folder_info_local(&wt.to_string_lossy(), "/nope");
+        assert!(is_repo && info.branch.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

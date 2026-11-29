@@ -157,6 +157,7 @@ pub struct Frame {
     /// A row that didn't change since the last frame is the same `Rc`.
     pub rows: Vec<Rc<Vec<Cell>>>,
     /// Every row changed (output scrolled, a resize, new colors): none is kept.
+    #[allow(dead_code)]
     pub all: bool,
     pub cursor: Option<Cursor>,
     /// The cursor's cell even when the program hides it (agents draw their

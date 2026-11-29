@@ -2284,22 +2284,50 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     let cursor = frame.cursor_cell.filter(|_| ligatures);
     // The whole cell font and the bold weight, so a weight change redraws kept rows too.
     let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), crate::settings::get().font_weight_bold, crate::settings::fonts_added(), ligatures);
-    // When every row changed (output scrolling), nothing is kept: the next
-    // frame would find none of them the same.
-    let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
-    if grid.borrow().painted_with != with || frame.all {
-        painted.clear();
-    }
-    painted.truncate(frame.rows.len());
+    // Reuse already-shaped RowOps for unchanged rows (even across DIRTY_FULL
+    // TUI redraws or scrolled streaming lines) so CoreText only shapes rows
+    // whose cells actually changed.
+    let mut old_painted: Vec<Option<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>> =
+        if grid.borrow().painted_with == with {
+            std::mem::take(&mut grid.borrow_mut().painted).into_iter().map(Some).collect()
+        } else {
+            grid.borrow_mut().painted.clear();
+            Vec::new()
+        };
+    let mut painted = Vec::with_capacity(frame.rows.len());
     for (y, row) in frame.rows.iter().enumerate() {
         let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-        if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
-            let ops = row_ops(row, cell, column, window);
-            if y < painted.len() {
-                painted[y] = (row.clone(), ops, column);
-            } else {
-                painted.push((row.clone(), ops, column));
-            }
+        let reused = old_painted
+            .get_mut(y)
+            .and_then(|slot| {
+                if slot.as_ref().is_some_and(|(r, _, c)| *c == column && (Rc::ptr_eq(r, row) || **r == **row)) {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                // Streaming output commonly shifts rows up by 1: check y+1 before scanning.
+                old_painted.get_mut(y + 1).and_then(|slot| {
+                    if slot.as_ref().is_some_and(|(r, _, c)| *c == column && (Rc::ptr_eq(r, row) || **r == **row)) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
+                old_painted.iter_mut().find_map(|slot| {
+                    if slot.as_ref().is_some_and(|(r, _, c)| *c == column && (Rc::ptr_eq(r, row) || **r == **row)) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                })
+            });
+        match reused {
+            Some((_, ops, _)) => painted.push((row.clone(), ops, column)),
+            None => painted.push((row.clone(), row_ops(row, cell, column, window), column)),
         }
     }
 

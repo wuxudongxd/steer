@@ -56,7 +56,7 @@ done
 # Only release builds update themselves (src/update.rs).
 # Steer: no HERDR_APP_RELEASE. That flag turns on Herdr's own app updates,
 # telemetry and feedback endpoints, which must never reach a Steer build.
-cargo build --release --locked ${triple:+--target "$triple"}
+cargo build --release --locked -p herdr-app -p steer-status ${triple:+--target "$triple"}
 
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)
@@ -66,7 +66,13 @@ out="dist/steer-$target.tar.gz"
 if [[ $os == linux || $os == windows ]]; then
   dir="$work/herdr-app"
   mkdir -p "$dir"
-  if [[ $os == windows ]]; then cp "$bin/herdr-app.exe" "$dir/"; else cp "$bin/herdr-app" "$dir/"; fi
+  if [[ $os == windows ]]; then
+    cp "$bin/herdr-app.exe" "$dir/"
+    cp "$bin/steer-status.exe" "$dir/"
+  else
+    cp "$bin/herdr-app" "$dir/"
+    cp "$bin/steer-status" "$dir/"
+  fi
   cp assets/icons/herdr-ui-icon-clean.svg "$dir/herdr-app.svg"
   cp LICENSE THIRD-PARTY-NOTICES "$dir/"
   notices_path=herdr-app/THIRD-PARTY-NOTICES
@@ -75,6 +81,7 @@ else
   app="$work/Steer.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin/herdr-app" "$app/Contents/MacOS/Steer"
+  cp "$bin/steer-status" "$app/Contents/MacOS/steer-status"
   cp assets/icons/Herdr.icns "$app/Contents/Resources/Steer.icns"
   cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
   notices_path=Steer.app/Contents/Resources/THIRD-PARTY-NOTICES
