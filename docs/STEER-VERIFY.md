@@ -100,6 +100,14 @@ herdr-shell 的 2 个失败与 Steer 无关：
    - `src/window.rs` 对 `OverlayKind::Dialog` 启用按 `key` 去重并让 `overlay.close` 支持 `id`/`key`/mod 名；启动/交接/委派卡片均加稳定 `key`，不再叠出多张卡片。
    - `scripts/steer-e2e.sh` 修复 `close_overlays`（局部变量与去重）、L04/L09/L10 误判，以及 R07 中 `tq` 退出后等待 `watch_exit` 2 秒确认窗与子 Agent 重建后新地址校验。
 
+## 5b. 视觉精修、工作流优化与多 CLI 架构重构（2026-11-29）
+
+在全量代码与界面审查后，分三批完成视觉、交互与架构收敛（提交 `c99a064`、`02b65be`，CI `46271507005` Linux + macOS 全绿，E2E 回归 `/var/tmp/steer-dev/e2e/20261129-230204` 28 PASS / 0 FAIL）：
+
+1. **视觉边缘清晰度与 UI Kit 统一**：移除 `defaults/layouts/main.json` 中 `work` / `panel` 工作区卡片的 `shadow: "sm"`（消除 8px 缝隙与圆角边缘发虚阴影），微调 `DESIGN.md` `border`/`input` 对比度并同步 `PREVIOUS_STEER_THEMES` 自动迁移；在 `steer-kit` 抽象 `inputBox`（统一 `t.ring` 聚焦框）、`dialogFrame` 与克制语义着色的 5 家 CLI 字母徽章。
+2. **去冗余与日常开发动线优化**：设置页从 7 页收束为 4 页（保留 `PAGE_ALIAS` 兼容旧入口）并去除只读占位项；委派卡片去掉无用的 `hc machine ls` 子进程与禁用行；交接卡片改用 `steer history --stats`（不再向磁盘遗留 `preview.md`）；侧栏支持项目分组快捷 `+`、最近目录持久化、选中行与已完成子 Agent 快捷 `×`、收件箱「待确认」单行提示预览；面包屑在侧栏收起时提供鼠标一键展开按钮；会话信息 `…` 菜单支持清理 Steer 管理的 worktree；移除 `steer-sidebar` 中重复的 JS 自动恢复逻辑，统一由 Rust 后台事件循环负责。
+3. **多 CLI 分层架构与 `steer-kit` 解耦**：将 `src/steer.rs` 与 `src/archive.rs` 中分散的 5 家 CLI 逻辑统一抽为 `src/steer/adapters/` 下的 `AgentAdapter` trait 与 `ALL` 注册表（新增 `steer agents [--json]` 统一元数据出口，并由单元测试校验与前端 `host.js` 一致）；将 `defaults/steer-kit/` 拆分为纯 UI 层 `ui.js`、宿主/Agent/Git 桥接层 `host.js` 与聚合入口 `kit.js`。
+
 ## 6. GitHub Actions
 
 仓库：https://github.com/wuxudongxd/steer（公开，标准 runner 免费）。工作流是 `.github/workflows/steer.yml`，上游的 ci.yml 和 release.yml 不动。
