@@ -1,4 +1,4 @@
-# Steer: test on Linux and build Steer.app on macOS for every push.
+# Steer: test on Linux and macOS, and build Steer.app on macOS, for every push.
 #
 # Separate from upstream's ci.yml (master) and release.yml (v* tags, Herdr's
 # signing keys, R2 and update manifest), which stay untouched so merging
@@ -78,7 +78,7 @@ jobs:
         run: ~/.bun/bin/bun scripts/steer-tokens.ts --check
       - name: Tests
         run: |
-          cargo test --locked -p herdr-app \
+          cargo test --locked -p herdr-app --no-fail-fast \
             --config 'profile.dev.package."*".opt-level=0' \
             -- --test-threads 4
       # Mods are checked once, on macOS, with the release build the package uses.
@@ -117,16 +117,28 @@ jobs:
       # One release build serves both: the package, then checking the mods with it.
       - name: Package Steer.app
         run: scripts/package
-      - name: Check Steer's mods
-        run: |
-          for m in defaults/mods/steer-*; do
-            STEER_HOME="$RUNNER_TEMP/steer-home" target/release/herdr-app check "$m"
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: steer-macos-aarch64
           path: dist/steer-macos-aarch64.tar.gz
           if-no-files-found: error
+      # Every mod is checked; all the failing ones are named, then the step fails.
+      - name: Check Steer's mods
+        run: |
+          failed=()
+          for m in defaults/mods/steer-*; do
+            STEER_HOME="$RUNNER_TEMP/steer-home" target/release/herdr-app check "$m" || failed+=("$(basename "$m")")
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::mods failing steer check: ${failed[*]}"
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
+      # herdr-app's tests on macOS too, in the release profile so they reuse the
+      # package build's dependencies (herdr-shell's fail on macOS upstream too).
+      - name: Tests (herdr-app, release)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --release -p herdr-app --no-fail-fast -- --test-threads 4
       - name: Note the sources the cache was built from
         run: scripts/ci-sources record
 

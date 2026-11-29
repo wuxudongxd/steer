@@ -64,7 +64,9 @@ Usage:
   steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
   steer resume [--auto]            agents lost with their shell (reboot, core crash) start again on their own conversation
   steer --skill                    Agent Skill: driving the window, and where hc fits
-  steer --version                  The terminals run in herdr-core (`hc`), which keeps them alive when the
+  steer --version                  the version
+
+The terminals run in herdr-core (`hc`), which keeps them alive when the
 window closes. `hc --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
@@ -98,6 +100,11 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Steer: `steer statusline <agent>` (the status line command of the sessions
+    // Steer starts), first: the CLIs run it every few seconds.
+    if args.get(1).map(String::as_str) == Some("statusline") {
+        return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
+    }
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
     #[cfg(windows)]
@@ -124,10 +131,6 @@ fn main() {
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
-    // Steer: `steer statusline <agent>` (the status line command of the sessions Steer starts).
-    if args.get(1).map(String::as_str) == Some("statusline") {
-        return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
-    }
     // `steer run <agent> ...`: start an agent with this session's status line and rules.
     if args.get(1).map(String::as_str) == Some("run") {
         std::process::exit(steer::run(&args[2..]));
@@ -142,7 +145,7 @@ fn main() {
         std::process::exit(archive::handoff(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("rules") {
-        return println!("{}", steer::rules(&steer::config()));
+        return println!("{}", steer::rules(&steer::config(), steer::me().as_deref()));
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));

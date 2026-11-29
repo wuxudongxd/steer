@@ -80,9 +80,10 @@ herdr-shell 的 2 个失败与 Steer 无关：
 
 仓库：https://github.com/wuxudongxd/steer（公开，标准 runner 免费）。工作流是 `.github/workflows/steer.yml`，上游的 ci.yml 和 release.yml 不动。
 
-- 每次推送 main 或提交 PR 时：
-  - Linux：令牌校验、herdr-app 测试、`steer check` 全部 steer-* mod；
-  - macOS 15：`scripts/package` 打出 Steer.app，用同一个 release 二进制检查 mod，上传构建产物 `steer-macos-aarch64`。
+- 每次推送 main、提交 PR 或手动触发（workflow_dispatch，任意分支）时：
+  - Linux（ubuntu-22.04）：令牌校验（`bun scripts/steer-tokens.ts --check`）、herdr-app 测试（`--no-fail-fast`，一次跑完报出全部失败）；
+  - macOS 15：`scripts/package` 打出 Steer.app 并上传构建产物 `steer-macos-aarch64`；用同一个 release 二进制 `steer check` 全部 steer-* mod（逐个检查，最后列出所有失败的 mod 再判失败）；再跑 `cargo test --release -p herdr-app --no-fail-fast`，复用打包的 release 缓存。
+  - mod 只在 macOS 上检查；herdr-shell 的测试两边都不跑（上游已知在 macOS 上失败，见第 1 节）。
 - 打 `steer-v*` 标签时，再用仓库自带的 GITHUB_TOKEN 发布 GitHub Release。
 - 不需要额外密钥，不设 `HERDR_APP_RELEASE`；所用 action 的固定版本都与上游一致。
 - 耗时：首次无缓存约 14 分钟；缓存（`scripts/ci-sources` 保留源码时间戳，键 `steer-v2-*`）生效后 Linux 约 2.7 分钟、macOS 约 3.2 分钟。
