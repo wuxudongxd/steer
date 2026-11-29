@@ -165,7 +165,8 @@ pub fn scrub_emails(s: &str) -> String {
             || !tld.chars().all(|ch| ch.is_ascii_alphabetic())
             // user@host:path and ssh://user@host/path: a remote, not a mailbox
             || next == Some('/')
-            || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| !ch.is_whitespace()))
+            // only user@host:path (scp-style); `me@corp.com: 明天` and `me@corp.com:明天` are mail
+            || (next == Some(':') && c.get(0).and_then(|m| s[m.end() + 1..].chars().next()).is_some_and(|ch| ch.is_ascii_alphanumeric() || "~/._-".contains(ch)))
             // name@2x.png, name@1.5x.jpg
             || (head.len() > 1 && head.ends_with('x') && head[..head.len() - 1].chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
             // pkg@1.2.3-rc.1: a version
@@ -512,15 +513,10 @@ fn rules_message(cfg: &Value, terminal: &str) -> String {
     rules(cfg, Some(terminal)).lines().collect::<Vec<_>>().join(" ")
 }
 
-const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
-
 /// Whether something other than the terminal's shell is in front
-/// (`hc get --json`'s foreground), as `archive`'s at_shell tells it.
+/// (`hc get --json`'s foreground): archive's at_shell, turned around.
 fn agent_runs(d: &Value) -> bool {
-    match d.get("foreground") {
-        None | Some(Value::Null) => false,
-        Some(fg) => !fg.get("name").and_then(Value::as_str).is_some_and(|n| SHELLS.contains(&n.trim_start_matches('-'))),
-    }
+    !crate::archive::at_shell(d)
 }
 
 /// The few rules a child session works by: herdr's skill, the permission the
@@ -1360,6 +1356,8 @@ mod tests {
         assert_eq!(scrub_emails("mail me@163.com or wu.x@corp.example.com."), "mail … or ….");
         // What only looks like an address stays.
         assert_eq!(scrub_emails("me@corp.com: 明天见"), "…: 明天见");
+        assert_eq!(scrub_emails("me@corp.com:明天见"), "…:明天见");
+        assert_eq!(scrub_emails("git@host.example.org:~/repo"), "git@host.example.org:~/repo");
         for keep in ["git@github.com:org/repo.git", "ssh://git@github.com/org/repo", "react@18.2.0", "npm i @scope/pkg@1.2.3", "pkg@1.2.3-rc.1", "icon@2x.png", "a@1.5x.jpg", "x@y.1"] {
             assert_eq!(scrub_emails(keep), keep);
         }

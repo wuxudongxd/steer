@@ -221,6 +221,11 @@ fn is_shell_name(name: &str) -> bool {
 /// own program (`root`). None: no shell, `steer run` or what started it is
 /// the terminal's program (a child agent `hc run` started).
 fn shell_above(parent: u32, root: Option<u32>) -> Option<u32> {
+    // Without the terminal's own program to stop at, only the parent counts:
+    // walking up could leave the terminal.
+    if root.is_none() {
+        return proc_name(parent).is_some_and(|n| is_shell_name(&n)).then_some(parent);
+    }
     let mut p = parent;
     for _ in 0..8 {
         if p <= 1 || Some(std::process::id()) == root {
@@ -613,19 +618,38 @@ fn after_agent_exit(app: &Path, terminal: &str, started: u64, agent_pid: u32, sh
     }
 }
 
-/// Before `steer run` becomes the agent: a detached process (its own
-/// session, no terminal, no output) that sleeps until the agent's process or
-/// its shell ends, woken by the kernel (kqueue / pidfd), never polling on
-/// macOS or Linux 5.3+. The agent gone and its shell still there two seconds
-/// later: the segment ends at once, not at the next resume.
+/// Before `steer run` becomes the agent: a detached `steer watch-exit` (its
+/// own session, in `/`, no terminal, no inherited files, no output) that
+/// sleeps until the agent's process or its shell ends, woken by the kernel
+/// (kqueue / pidfd), never polling on macOS or Linux 5.3+. Forked twice so it
+/// is never the agent's child; between fork and exec only async-signal-safe
+/// calls, everything they use made beforehand.
 #[cfg(unix)]
 pub fn watch_agent(terminal: &str, started: u64, origin: &Origin) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     let (Some(agent), Some(shell)) = (origin.agent_pid, origin.shell) else { return };
-    let shell_start = origin.shell_start;
-    let app = crate::mods::app_dir();
-    // SAFETY: fork in a process whose other threads have all finished; the
-    // middle child only forks again and exits, and is reaped right here.
+    let Ok(exe) = std::env::current_exe() else { return };
+    let opt = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let words = ["steer".to_owned(), "watch-exit".to_owned(), terminal.to_owned(), started.to_string(), agent.to_string(), opt(origin.agent_start), shell.to_string(), opt(origin.shell_start)];
+    let Ok(exe) = CString::new(exe.as_os_str().as_bytes()) else { return };
+    let Ok(argv) = words.iter().map(|w| CString::new(w.as_str())).collect::<Result<Vec<_>, _>>() else { return };
+    let home = crate::mods::app_dir();
+    let mut env: Vec<CString> = std::env::vars_os()
+        .filter(|(k, _)| k != "STEER_HOME")
+        .filter_map(|(k, v)| CString::new([k.as_bytes(), b"=".as_slice(), v.as_bytes()].concat()).ok())
+        .collect();
+    if let Ok(h) = CString::new([b"STEER_HOME=".as_slice(), home.as_os_str().as_bytes()].concat()) {
+        env.push(h);
+    }
+    let mut argv_p: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    argv_p.push(std::ptr::null());
+    let mut env_p: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
+    env_p.push(std::ptr::null());
+    // SAFETY: after fork only async-signal-safe calls (setsid, fork, open,
+    // dup2, close, chdir, execve, _exit) on data made before it.
     unsafe {
+        let max_fd = libc::getdtablesize().clamp(64, 1 << 20);
         let pid = libc::fork();
         if pid < 0 {
             return;
@@ -644,21 +668,37 @@ pub fn watch_agent(terminal: &str, started: u64, origin: &Origin) {
             for fd in 0..3 {
                 libc::dup2(null, fd);
             }
-            if null > 2 {
-                libc::close(null);
-            }
         }
+        // Nothing of the terminal's (its pty, the shell's pipes) stays open in the watcher.
+        for fd in 3..max_fd {
+            libc::close(fd);
+        }
+        libc::chdir(c"/".as_ptr());
+        libc::execve(exe.as_ptr(), argv_p.as_ptr(), env_p.as_ptr());
+        libc::_exit(0);
     }
-    if wait_for_exit(agent, shell) == Some(agent) {
-        std::thread::sleep(Duration::from_secs(2));
-        after_agent_exit(&app, terminal, started, agent, process_alive(shell, shell_start), now_ms());
-    }
-    // SAFETY: the watcher ends here, without running the agent's exit path.
-    unsafe { libc::_exit(0) }
 }
 
 #[cfg(not(unix))]
 pub fn watch_agent(_terminal: &str, _started: u64, _origin: &Origin) {}
+
+/// `steer watch-exit <terminal> <started> <agent pid> <agent start|-> <shell
+/// pid> <shell start|->`: what the watcher runs. The agent gone and its shell
+/// still there two seconds later: the segment ends at once, not at the next
+/// resume. The shell gone first (core crash): it just ends.
+pub fn watch_exit(args: &[String]) -> i32 {
+    let num = |i: usize| args.get(i).and_then(|a| a.parse::<u64>().ok());
+    let (Some(terminal), Some(started), Some(agent), Some(shell)) = (args.first(), num(1), num(2), num(4)) else { return 2 };
+    let (agent, shell) = (agent as u32, shell as u32);
+    #[cfg(unix)]
+    if wait_for_exit(agent, shell) == Some(agent) {
+        std::thread::sleep(Duration::from_secs(2));
+        after_agent_exit(&crate::mods::app_dir(), terminal, started, agent, process_alive(shell, num(5)), now_ms());
+    }
+    #[cfg(not(unix))]
+    let _ = (terminal, started, agent, shell);
+    0
+}
 
 /// Sleeps until one of two processes ends; which one. kqueue on macOS.
 #[cfg(target_os = "macos")]
@@ -784,7 +824,7 @@ fn remember_native(app: &Path, terminal: &str, seg: &Value, id: &str, now: u64) 
 
 /// Whether a terminal's shell has it back (`hc get --json`): core reports no
 /// foreground then, or the shell itself.
-fn at_shell(d: &Value) -> bool {
+pub fn at_shell(d: &Value) -> bool {
     match d.get("foreground") {
         None | Some(Value::Null) => true,
         Some(fg) => fg.get("name").and_then(Value::as_str).is_some_and(|n| SHELLS.contains(&n.trim_start_matches('-'))),
@@ -828,6 +868,8 @@ pub fn resume(args: &[String]) -> i32 {
 }
 
 fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
+    // Within the mod's time for one run: what is left waits for the next.
+    let deadline = Instant::now() + Duration::from_millis(RESUME_BUDGET_MS);
     let auto = args.iter().any(|a| a == "--auto");
     if auto && cx.cfg.pointer("/archive/auto_resume").and_then(Value::as_bool) == Some(false) {
         return Some(Vec::new());
@@ -842,10 +884,9 @@ fn resume_in(cx: &Ctx, args: &[String]) -> Option<Vec<Value>> {
         end_finished(cx, now);
     }
     let mut out = Vec::new();
-    // Within the mod's time for one run: what is left waits for the next.
-    let deadline = Instant::now() + Duration::from_millis(RESUME_BUDGET_MS);
     for addr in live {
-        if Instant::now() + Duration::from_millis(HC_MS + SEND_MS) > deadline {
+        // One terminal's worst case: get, label, send, and reading files.
+        if Instant::now() + Duration::from_millis(2 * HC_MS + SEND_MS + 1_000) > deadline {
             break;
         }
         if addr.contains('/') || (!only.is_empty() && !only.contains(&addr)) {
