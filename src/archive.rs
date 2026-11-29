@@ -28,11 +28,11 @@ fn home() -> PathBuf {
 }
 
 /// How long one `hc` call may take before it is given up (and killed).
-const HC_MS: u64 = 5_000;
+pub(crate) const HC_MS: u64 = 5_000;
 /// `hc keys` / `hc interrupt` / `hc send` wait for ~3 s of quiet first.
 const KEYS_MS: u64 = 10_000;
 const SEND_MS: u64 = 15_000;
-const READ_MS: u64 = 10_000;
+pub(crate) const READ_MS: u64 = 10_000;
 /// A resume typed less than this ago is not typed again.
 const RESUME_GAP_MS: u64 = 120_000;
 /// Resume lines typed without the agent coming back before giving up.
@@ -40,8 +40,15 @@ const RESUME_TRIES: u64 = 2;
 /// How long one `steer resume` may take (the mod gives it 60 s).
 const RESUME_BUDGET_MS: u64 = 45_000;
 
-/// The agents a handoff may start.
-const AGENTS: &[&str] = &["claude", "codex", "agy", "droid", "devin"];
+use crate::steer::adapters::Turn;
+#[cfg(test)]
+use crate::steer::adapters::{
+    agy::protobuf_strings,
+    claude::claude_turns,
+    codex::codex_turns,
+    devin::{devin_rows, devin_turns},
+    folder_key, iso_ms, sqlite_uri,
+};
 
 /// herdr-core's `hc`, behind a seam so resume and handoff can be tested.
 pub trait Core {
@@ -66,7 +73,7 @@ impl Core for HcCore {
 
 /// Runs a command with a deadline; its output is read as it comes, so a big
 /// one never blocks it. Killed when the deadline passes.
-fn run_with_timeout(cmd: &mut Command, timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
+pub(crate) fn run_with_timeout(cmd: &mut Command, timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
     use std::io::Read;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -267,25 +274,9 @@ fn process_alive(pid: u32, start: Option<u64>) -> Option<bool> {
     }
 }
 
-/// Whether `agent`'s CLI is there to start: the configured path or the name
-/// on PATH, else what the person's login shell finds. Unknown counts as there.
+/// Whether `agent`'s CLI is there to start (delegated to its adapter).
 fn installed(cfg: &Value, home: &Path, agent: &str) -> bool {
-    if agent == "agy" {
-        return home.join(".local/bin/agy").is_file();
-    }
-    let program = cfg.pointer(&format!("/agents/{agent}/path")).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(agent);
-    if program.contains('/') {
-        return Path::new(program).is_file();
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if std::env::split_paths(&path).any(|d| d.join(program).is_file()) {
-        return true;
-    }
-    let sh = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-    match run_with_timeout(Command::new(sh).args(["-lic", &format!("command -v {}", shell_word(program))]), HC_MS) {
-        Some((ok, out)) => ok && String::from_utf8_lossy(&out).lines().any(|l| l.trim() == program || l.trim().ends_with(&format!("/{program}"))),
-        None => true,
-    }
+    crate::steer::adapters::find(agent).is_some_and(|a| a.is_installed(cfg, home))
 }
 
 /// An exclusive `flock` on a file, held until dropped. `wait`: block for it,
@@ -830,7 +821,7 @@ fn shell_has_terminal(d: &Value) -> bool {
 const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "nu", "elvish", "xonsh", "tcsh", "csh", "ksh"];
 
 /// A word for a POSIX shell line, quoted whatever it holds.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -1187,309 +1178,12 @@ fn end_finished(cx: &Ctx, now: u64, report: &mut ResumeReport) {
     }
 }
 
-/// One message of a conversation, whatever CLI it came from.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Turn {
-    pub role: &'static str, // "user" | "agent" | "tool" | "result"
-    pub text: String,
-}
-
-const TOOL_CHARS: usize = 1500;
-
-fn clip(s: &str, n: usize) -> String {
-    let s = s.trim();
-    if s.chars().count() <= n {
-        return s.to_owned();
-    }
-    let head: String = s.chars().take(n).collect();
-    format!("{head}…（共 {} 字，已截断）", s.chars().count())
-}
-
-fn content_texts(c: &Value) -> Vec<(String, Value)> {
-    match c {
-        Value::String(s) => vec![("text".into(), Value::String(s.clone()))],
-        Value::Array(items) => items.iter().map(|i| (i.get("type").and_then(Value::as_str).unwrap_or("").to_owned(), i.clone())).collect(),
-        _ => vec![],
-    }
-}
-
-fn str_of(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().map(|x| x.get("text").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| str_of(x))).collect::<Vec<_>>().join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-/// Claude Code: `~/.claude/projects/<folder>/<session>.jsonl`.
-pub fn claude_turns(text: &str) -> Vec<Turn> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { continue };
-        if d.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
-        let Some(msg) = d.get("message") else { continue };
-        for (t, item) in content_texts(msg.get("content").unwrap_or(&Value::Null)) {
-            match (kind, t.as_str()) {
-                ("user", "text") => {
-                    let s = item.get("text").map(str_of).unwrap_or_else(|| str_of(&item));
-                    if !s.trim().is_empty() && !s.starts_with("<command-") && !s.starts_with("<local-command") {
-                        out.push(Turn { role: "user", text: s });
-                    }
-                }
-                ("user", "tool_result") => out.push(Turn { role: "result", text: clip(&str_of(item.get("content").unwrap_or(&Value::Null)), TOOL_CHARS) }),
-                ("assistant", "text") => out.push(Turn { role: "agent", text: item.get("text").map(str_of).unwrap_or_default() }),
-                ("assistant", "tool_use") => {
-                    let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    out.push(Turn { role: "tool", text: format!("{name} {}", clip(&item.get("input").map(Value::to_string).unwrap_or_default(), 600)) });
-                }
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
-/// Codex: `~/.codex/sessions/**/rollout-*.jsonl` response items.
-pub fn codex_turns(text: &str) -> Vec<Turn> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { continue };
-        if d.get("type").and_then(Value::as_str) != Some("response_item") {
-            continue;
-        }
-        let p = d.get("payload").cloned().unwrap_or(Value::Null);
-        match p.get("type").and_then(Value::as_str).unwrap_or("") {
-            "message" => {
-                let role = match p.get("role").and_then(Value::as_str) {
-                    Some("user") => "user",
-                    Some("assistant") => "agent",
-                    _ => continue,
-                };
-                let s = p.get("content").and_then(Value::as_array).map(|a| a.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-                // Codex puts its environment and AGENTS.md in user-role messages.
-                if s.trim().is_empty() || s.starts_with("<environment_context>") || s.starts_with("# AGENTS.md") || s.starts_with("<user_instructions>") {
-                    continue;
-                }
-                out.push(Turn { role, text: s });
-            }
-            "function_call" | "custom_tool_call" => {
-                let name = p.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let args = p.get("arguments").or_else(|| p.get("input")).map(str_of).unwrap_or_default();
-                out.push(Turn { role: "tool", text: format!("{name} {}", clip(&args, 600)) });
-            }
-            "function_call_output" | "custom_tool_call_output" => {
-                out.push(Turn { role: "result", text: clip(&str_of(p.get("output").unwrap_or(&Value::Null)), TOOL_CHARS) });
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// droid: `~/.factory/sessions/<folder>/<id>.jsonl` messages.
-pub fn droid_turns(text: &str) -> Vec<Turn> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Ok(d) = serde_json::from_str::<Value>(line) else { continue };
-        if d.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let m = d.get("message").cloned().unwrap_or(Value::Null);
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        for (t, item) in content_texts(m.get("content").unwrap_or(&Value::Null)) {
-            match (role, t.as_str()) {
-                ("user", "text") => {
-                    let s = item.get("text").map(str_of).unwrap_or_default();
-                    if !s.trim().is_empty() && !s.starts_with("<system-reminder>") {
-                        out.push(Turn { role: "user", text: s });
-                    }
-                }
-                ("assistant", "text") => out.push(Turn { role: "agent", text: item.get("text").map(str_of).unwrap_or_default() }),
-                ("assistant", "tool_use") => out.push(Turn { role: "tool", text: format!("{} {}", item.get("name").and_then(Value::as_str).unwrap_or("tool"), clip(&item.get("input").map(Value::to_string).unwrap_or_default(), 600)) }),
-                ("user", "tool_result") => out.push(Turn { role: "result", text: clip(&str_of(item.get("content").unwrap_or(&Value::Null)), TOOL_CHARS) }),
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
-/// Devin: one JSON chat message per row of `message_nodes`.
-pub fn devin_turns(rows: &[String]) -> Vec<Turn> {
-    let mut out = Vec::new();
-    for r in rows {
-        let Ok(d) = serde_json::from_str::<Value>(r) else { continue };
-        let content = str_of(d.get("content").unwrap_or(&Value::Null));
-        match d.get("role").and_then(Value::as_str).unwrap_or("") {
-            "user" if !content.trim().is_empty() => out.push(Turn { role: "user", text: content }),
-            "assistant" => {
-                if !content.trim().is_empty() {
-                    out.push(Turn { role: "agent", text: content });
-                }
-                for c in d.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-                    let f = c.get("function").unwrap_or(c);
-                    out.push(Turn { role: "tool", text: format!("{} {}", f.get("name").and_then(Value::as_str).unwrap_or("tool"), clip(&f.get("arguments").map(str_of).unwrap_or_default(), 600)) });
-                }
-            }
-            "tool" => out.push(Turn { role: "result", text: clip(&content, TOOL_CHARS) }),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Antigravity keeps each step as an undocumented protobuf blob. Without its
-/// schema, the readable text inside is kept in order: enough for a reader,
-/// and herdr's terminal history is added beside it.
-pub fn protobuf_strings(blob: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    walk_proto(blob, 0, &mut out);
-    out
-}
-
-fn walk_proto(b: &[u8], depth: usize, out: &mut Vec<String>) {
-    let mut i = 0;
-    while i < b.len() {
-        let Some((key, n)) = varint(&b[i..]) else { return };
-        i += n;
-        match key & 7 {
-            0 => match varint(&b[i..]) { Some((_, n)) => i += n, None => return },
-            1 => i += 8,
-            5 => i += 4,
-            2 => {
-                let Some((len, n)) = varint(&b[i..]) else { return };
-                i += n;
-                let len = len as usize;
-                if i + len > b.len() {
-                    return;
-                }
-                let field = &b[i..i + len];
-                i += len;
-                let mut nested = Vec::new();
-                let nested_ok = depth < 12 && len > 1 && parses(field) && {
-                    walk_proto(field, depth + 1, &mut nested);
-                    !nested.is_empty()
-                };
-                if nested_ok {
-                    out.extend(nested);
-                } else if let Ok(s) = std::str::from_utf8(field) {
-                    let s = s.trim();
-                    if s.chars().count() >= 2 && s.chars().filter(|c| c.is_control() && *c != '\n' && *c != '\t').count() == 0 {
-                        out.push(s.to_owned());
-                    }
-                }
-            }
-            _ => return,
-        }
-    }
-}
-
-fn parses(b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < b.len() {
-        let Some((key, n)) = varint(&b[i..]) else { return false };
-        if key >> 3 == 0 {
-            return false;
-        }
-        i += n;
-        match key & 7 {
-            0 => match varint(&b[i..]) { Some((_, n)) => i += n, None => return false },
-            1 => i += 8,
-            5 => i += 4,
-            2 => {
-                let Some((len, n)) = varint(&b[i..]) else { return false };
-                i += n + len as usize;
-            }
-            _ => return false,
-        }
-    }
-    i == b.len()
-}
-
-fn varint(b: &[u8]) -> Option<(u64, usize)> {
-    let mut v = 0u64;
-    for (i, byte) in b.iter().take(10).enumerate() {
-        v |= ((byte & 0x7f) as u64) << (7 * i);
-        if byte & 0x80 == 0 {
-            return Some((v, i + 1));
-        }
-    }
-    None
-}
-
-/// `/Users/me/Code/app` → `-Users-me-Code-app`, as Claude Code and droid name folders.
-pub fn folder_key(cwd: &str) -> String {
-    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
-
 /// The window a segment's conversation was created in: from a second before
 /// it started until it ended (or now).
 fn window(seg: &Value, now: u64) -> (u64, u64) {
     let started = seg.get("started").and_then(Value::as_u64).unwrap_or(0);
     let ended = seg.get("ended").and_then(Value::as_u64).unwrap_or(now);
     (started.saturating_sub(1000), ended.max(started))
-}
-
-/// When a file was made: birth time where the system keeps one, else last change.
-fn born_ms(p: &Path) -> Option<u64> {
-    let m = std::fs::metadata(p).ok()?;
-    let t = m.created().or_else(|_| m.modified()).ok()?;
-    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
-}
-
-/// `2026-11-29T10:00:05.123Z` → ms since the epoch (UTC).
-fn iso_ms(s: &str) -> Option<u64> {
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    let mut ms = 0;
-    if s.as_bytes().get(19) == Some(&b'.') {
-        let frac: String = s[20..].chars().take_while(char::is_ascii_digit).take(3).collect();
-        ms = format!("{frac:0<3}").parse::<i64>().unwrap_or(0);
-    }
-    let yy = if mo <= 2 { y - 1 } else { y };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from((days * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms).ok()
-}
-
-fn files_under(dir: &Path, depth: usize, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() && depth > 0 {
-            files_under(&p, depth - 1, ext, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-            out.push(p);
-        }
-    }
-}
-
-fn first_line_json(p: &Path) -> Option<Value> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(p).ok()?;
-    let line = std::io::BufReader::new(f).lines().next()?.ok()?;
-    serde_json::from_str(&line).ok()
-}
-
-fn stem(p: &Path) -> Option<String> {
-    p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
-}
-
-/// The earliest file made inside the window whose id no other segment has.
-fn earliest_born(files: Vec<PathBuf>, (from, to): (u64, u64), claimed: &[String]) -> Option<PathBuf> {
-    files
-        .into_iter()
-        .filter(|p| stem(p).is_none_or(|s| !claimed.contains(&s)))
-        .filter_map(|p| Some((born_ms(&p)?, p)))
-        .filter(|(t, _)| (from..=to).contains(t))
-        .min_by_key(|(t, _)| *t)
-        .map(|(_, p)| p)
 }
 
 /// The conversations segments already have (every terminal's): a guess never takes one.
@@ -1503,158 +1197,26 @@ fn claimed_natives(app: &Path) -> Vec<String> {
         .collect()
 }
 
-fn sql_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// A read-only SQLite URI for a path (WAL rows included, unlike `immutable`).
-fn sqlite_uri(db: &Path) -> String {
-    let mut s = String::from("file:");
-    for b in db.to_string_lossy().bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push_str(&format!("%{b:02X}"));
-        }
-    }
-    s.push_str("?mode=ro");
-    s
-}
-
-fn sqlite(db: &Path, sql: &str) -> Vec<String> {
-    if !db.is_file() {
-        return Vec::new();
-    }
-    run_with_timeout(Command::new("sqlite3").args([sqlite_uri(db).as_str(), sql]), READ_MS)
-        .map(|(_, o)| String::from_utf8_lossy(&o).lines().map(str::to_owned).collect())
-        .unwrap_or_default()
-}
-
-fn unhex(h: &str) -> Vec<u8> {
-    (0..h.len() / 2).filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect()
-}
-
-/// Devin's rows, read as `hex(chat_message)` so a message with line breaks stays whole.
-fn devin_rows(hex: &[String]) -> Vec<String> {
-    hex.iter().map(|h| String::from_utf8_lossy(&unhex(h.trim())).into_owned()).collect()
-}
-
 /// A segment's conversation in its CLI's own records: its id and where it is.
-/// The segment's `native` id when known; else the conversation in its folder
-/// made inside its window, earliest first.
+/// Delegated to the agent's [`crate::steer::adapters::AgentAdapter`].
 fn find_native(home: &Path, seg: &Value, now: u64, claimed: &[String]) -> Option<(String, PathBuf)> {
     let agent = seg.get("agent").and_then(Value::as_str)?;
-    let cwd = seg.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let native = seg.get("native").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let win = window(seg, now);
-    match agent {
-        "claude" => {
-            let id = native?;
-            let path = seg.get("transcript").and_then(Value::as_str).map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".claude/projects").join(folder_key(cwd)).join(format!("{id}.jsonl")));
-            Some((id.to_owned(), path))
-        }
-        "codex" => {
-            let mut files = Vec::new();
-            files_under(&home.join(".codex/sessions"), 4, "jsonl", &mut files);
-            if let Some(id) = native {
-                // The id is enough to resume; the file is for reading it.
-                let path = files.into_iter().find(|p| stem(p).is_some_and(|s| s.ends_with(id))).unwrap_or_default();
-                return Some((id.to_owned(), path));
-            }
-            let (from, to) = win;
-            let (_, meta, path) = files
-                .into_iter()
-                .filter_map(|p| {
-                    let meta = first_line_json(&p)?;
-                    (meta.pointer("/payload/cwd").and_then(Value::as_str) == Some(cwd)).then_some(())?;
-                    let id = meta.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned).or_else(|| stem(&p))?;
-                    (!claimed.iter().any(|c| id.ends_with(c.as_str()))).then_some(())?;
-                    let t = meta.pointer("/payload/timestamp").and_then(Value::as_str).and_then(iso_ms).or_else(|| born_ms(&p))?;
-                    (from..=to).contains(&t).then_some((t, meta, p))
-                })
-                .min_by_key(|(t, _, _)| *t)?;
-            // rollout-<time>-<uuid>.jsonl, and the meta line names it too.
-            let id = meta.pointer("/payload/id").and_then(Value::as_str).map(str::to_owned)
-                .or_else(|| stem(&path).and_then(|s| s.get(s.len().saturating_sub(36)..).map(str::to_owned)))?;
-            Some((id, path))
-        }
-        "droid" => {
-            let dir = home.join(".factory/sessions").join(folder_key(cwd));
-            if let Some(id) = native {
-                return Some((id.to_owned(), dir.join(format!("{id}.jsonl"))));
-            }
-            let mut files = Vec::new();
-            files_under(&dir, 0, "jsonl", &mut files);
-            let path = earliest_born(files, win, claimed)?;
-            Some((stem(&path)?, path))
-        }
-        "devin" => {
-            let db = home.join(".local/share/devin/cli/sessions.db");
-            if let Some(id) = native {
-                return Some((id.to_owned(), db));
-            }
-            let (from, to) = win;
-            let taken = if claimed.is_empty() { String::new() } else { format!(" and id not in ({})", claimed.iter().map(|c| sql_str(c)).collect::<Vec<_>>().join(", ")) };
-            let sql = format!(
-                "select id from sessions where working_directory = {} and created_at * 1000 >= {from} and created_at * 1000 <= {to}{taken} order by created_at asc limit 1",
-                sql_str(cwd)
-            );
-            let id = sqlite(&db, &sql).into_iter().next().filter(|s| !s.trim().is_empty())?;
-            Some((id.trim().to_owned(), db))
-        }
-        "agy" | "antigravity" => {
-            let dir = home.join(".gemini/antigravity-cli/conversations");
-            if let Some(id) = native {
-                return Some((id.to_owned(), dir.join(format!("{id}.db"))));
-            }
-            let mut files = Vec::new();
-            files_under(&dir, 0, "db", &mut files);
-            let path = earliest_born(files, win, claimed)?;
-            Some((stem(&path)?, path))
-        }
-        _ => None,
-    }
+    let adapter = crate::steer::adapters::find(agent)?;
+    adapter.find_native(home, seg, window(seg, now), claimed)
 }
 
 /// The turns of one segment from its CLI's own record, where they came from,
 /// and the conversation's id; None if it can't be found.
 fn segment_turns(home: &Path, seg: &Value, now: u64, claimed: &[String]) -> Option<(Vec<Turn>, String, String)> {
     let agent = seg.get("agent").and_then(Value::as_str)?;
-    let (id, path) = find_native(home, seg, now, claimed)?;
-    let read = || std::fs::read_to_string(&path).ok();
-    let (turns, source) = match agent {
-        "claude" => (claude_turns(&read()?), path.display().to_string()),
-        "codex" => (codex_turns(&read()?), path.display().to_string()),
-        "droid" => (droid_turns(&read()?), path.display().to_string()),
-        "devin" => {
-            let rows = sqlite(&path, &format!("select hex(chat_message) from message_nodes where session_id = {} order by row_id", sql_str(&id)));
-            (devin_turns(&devin_rows(&rows)), format!("{} · {id}", path.display()))
-        }
-        "agy" | "antigravity" => {
-            let mut turns = Vec::new();
-            for h in sqlite(&path, "select hex(step_payload) from steps order by idx") {
-                let text = protobuf_strings(&unhex(h.trim())).into_iter().filter(|s| s.chars().count() > 3).collect::<Vec<_>>().join("\n");
-                if !text.trim().is_empty() {
-                    turns.push(Turn { role: "agent", text: clip(&text, 4000) });
-                }
-            }
-            (turns, path.display().to_string())
-        }
-        _ => return None,
-    };
+    let adapter = crate::steer::adapters::find(agent)?;
+    let (id, path) = adapter.find_native(home, seg, window(seg, now), claimed)?;
+    let (turns, source) = adapter.read_turns(&id, &path)?;
     Some((turns, source, id))
 }
 
 pub fn agent_name(agent: &str) -> &'static str {
-    match agent {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "agy" | "antigravity" => "Antigravity",
-        "droid" => "droid",
-        "devin" => "Devin",
-        _ => "Agent",
-    }
+    crate::steer::adapters::find(agent).map_or("Agent", |a| a.spec().name)
 }
 
 /// `11-29 14:05`, local time.
@@ -1722,7 +1284,7 @@ fn history_markdown(home: &Path, terminal: &str, segs: &[Value], terminal_text: 
                         _ => md.push_str(&format!("```\n{}\n```\n\n", t.text.trim())),
                     }
                 }
-                if matches!(agent, "agy" | "antigravity") {
+                if crate::steer::adapters::find(agent).is_some_and(|a| a.spec().append_terminal_fallback) {
                     need_terminal = true;
                 }
             }
@@ -1833,12 +1395,13 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
         return 2;
     };
     // The next agent must be able to start before the current one is ended.
-    if !AGENTS.contains(&to.as_str()) {
-        eprintln!("steer handoff: unknown agent {to:?}: claude, codex, agy, droid or devin");
+    let Some(adapter) = crate::steer::adapters::find(to) else {
+        eprintln!("steer handoff: unknown agent {to:?}: {}", crate::steer::adapters::known_list());
         return 2;
-    }
-    if !(cx.installed)(to) {
-        let why = if to == "agy" { ": Antigravity only runs through PinGate's script, ~/.local/bin/agy" } else { "" };
+    };
+    let target = adapter.spec().key;
+    if !(cx.installed)(target) {
+        let why = adapter.missing_reason();
         eprintln!("steer handoff: {to} is not installed{why}");
         return 1;
     }
@@ -1910,9 +1473,9 @@ fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
         eprintln!("steer handoff: the agent in {terminal} did not exit; the history is at {}", path.display());
         return 1;
     }
-    let line = format!("{} run {} --task-file {}", shell_word(&cx.shim), shell_word(to), shell_word(&task.to_string_lossy()));
+    let line = format!("{} run {} --task-file {}", shell_word(&cx.shim), shell_word(target), shell_word(&task.to_string_lossy()));
     if cx.ok(&["send", terminal, &line], SEND_MS) {
-        println!("{}", json!({ "terminal": terminal, "to": to, "history": path, "turns": h.turns }));
+        println!("{}", json!({ "terminal": terminal, "to": target, "history": path, "turns": h.turns }));
         0
     } else {
         eprintln!("steer handoff: could not start {to} in {terminal}");

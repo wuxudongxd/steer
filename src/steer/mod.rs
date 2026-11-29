@@ -1,4 +1,4 @@
-//! Steer's own subcommands.
+//! Steer's own subcommands and multi-CLI orchestration.
 //!
 //! `steer statusline <agent>`: the status line command Steer gives Claude Code,
 //! Antigravity and droid for the sessions it starts (never in their global
@@ -10,6 +10,11 @@
 //! Only what the CLI itself reports is shown; nothing is fetched. The state
 //! comes from herdr-core (the terminal this runs in, `$HC_TERMINAL_ID`). Codex
 //! uses its own built-in status line items instead, and Devin has none.
+//!
+//! Per-CLI launch flags, native session discovery, transcript parsing and
+//! metadata live behind [`adapters::AgentAdapter`] in `src/steer/adapters/`.
+
+pub mod adapters;
 
 use serde_json::Value;
 use std::io::Read;
@@ -18,7 +23,7 @@ use std::path::Path;
 pub use steer_status::scrub_emails;
 #[cfg(test)]
 use steer_status::{context_used, line, record, state_of, without_email};
-use steer_status::{file_name, private_dir, status_dir, write_atomic, write_atomic_mode};
+use steer_status::{file_name, status_dir, write_atomic};
 
 pub fn statusline(agent: &str) -> String {
     steer_status::run_statusline(&crate::mods::app_dir(), agent)
@@ -179,9 +184,25 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// A TOML basic string (a JSON string is one) for codex's `-c key=value`.
-fn toml_string(s: &str) -> String {
-    Value::String(s.to_owned()).to_string()
+/// `steer agents [--json]`: prints the registered CLI adapters and their metadata.
+pub fn agents_cli(args: &[String]) -> i32 {
+    match args {
+        [] => {
+            for a in adapters::ALL {
+                let s = a.spec();
+                println!("{}\t{}\t{}\t{}", s.key, s.letter, s.name, s.source_shown);
+            }
+            0
+        }
+        [flag] if flag == "--json" => {
+            println!("{}", serde_json::to_string_pretty(&adapters::specs_json()).unwrap_or_else(|_| "[]".into()));
+            0
+        }
+        _ => {
+            eprintln!("usage: steer agents [--json]");
+            2
+        }
+    }
 }
 
 /// The collaboration rules a main session starts with (DESIGN.md 7.3), from
@@ -360,10 +381,16 @@ fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> 
 /// `launch` with the place given.
 #[allow(clippy::too_many_arguments)]
 fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg: &Value, home: &Path, session: Option<&str>, resume: Option<Option<&str>>, at: &Place) -> Result<Launch, String> {
-    let a = cfg.get("agents").and_then(|v| v.get(agent)).cloned().unwrap_or(Value::Null);
-    let model = a.get("model").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let effort = a.get("effort").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let status = status_command(home, agent);
+    let Some(adapter) = adapters::find(agent) else {
+        return Err(format!("unknown agent {agent:?}: {}", adapters::known_list()));
+    };
+    let key = adapter.spec().key;
+    let agent_cfg = cfg
+        .get("agents")
+        .and_then(|v| v.get(key).or_else(|| v.get(agent)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let status = status_command(home, key);
     let pinned = at.user_home.join(".local/bin/agy");
     // Every session gets its rules: a main session the collaboration rules, a
     // child the few it works by. A resumed conversation has its messages
@@ -377,196 +404,26 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
     // With no task nothing is sent (a blank session costs no turn): its rules
     // can be sent later with `steer rules --send <terminal>`.
     let first_message = task.filter(|_| new).map(|t| format!("{rules}\n\n---\n\n{t}"));
-    let user_args = match a.get("args").and_then(Value::as_str) {
+    let user_args = match agent_cfg.get("args").and_then(Value::as_str) {
         Some(s) => split_args(s).map_err(|e| format!("agents.{agent}.args: {e}"))?,
         None => Vec::new(),
     };
-    let mut args: Vec<String> = Vec::new();
-    let mut env: Vec<(String, std::ffi::OsString)> = Vec::new();
-    let program = match agent {
-        "claude" => {
-            args.push("--settings".into());
-            args.push(serde_json::json!({ "statusLine": { "type": "command", "command": status, "padding": 0 } }).to_string());
-            args.extend(["--append-system-prompt".into(), rules.clone()]);
-            match resume {
-                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
-                Some(None) => args.push("--continue".into()),
-                None => if let Some(id) = session { args.extend(["--session-id".into(), id.into()]); },
-            }
-            if let Some(m) = model { args.extend(["--model".into(), m.into()]); }
-            if let Some(e) = effort { args.extend(["--effort".into(), e.into()]); }
-            args.extend(user_args);
-            args.extend(extra.iter().cloned());
-            positional(&mut args, task);
-            program_of(&a, "claude")
-        }
-        "droid" => {
-            // droid takes no model or effort flags: they go in the settings
-            // file it merges for this run only, as its session defaults.
-            let mut settings = serde_json::json!({ "statusLine": { "command": status, "padding": 0 } });
-            let mut defaults = serde_json::Map::new();
-            if let Some(m) = model { defaults.insert("model".into(), m.into()); }
-            if let Some(e) = effort { defaults.insert("reasoningEffort".into(), e.into()); }
-            if !defaults.is_empty() {
-                settings["sessionDefaultSettings"] = defaults.into();
-            }
-            let file = home.join("run/droid-statusline.json");
-            private_dir(&home.join("run"));
-            // Shared by every droid session: a rename, so one starting meanwhile never reads half of it.
-            write_atomic(&file, settings.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-            args.extend(["--settings".into(), file.to_string_lossy().into_owned()]);
-            // droid polls `gh pr view` and `pmset -g systemstate` every 60 s,
-            // with no setting to stop it: two small scripts first on this
-            // session's PATH answer those exact calls (agents.droid.quiet_polls,
-            // on unless false).
-            if cfg!(unix) && a.get("quiet_polls").and_then(Value::as_bool) != Some(false) {
-                let dir = droid_bin(home)?;
-                env.push(("PATH".into(), path_with_first(&dir, std::env::var_os("PATH"))));
-            }
-            args.extend(["--append-system-prompt".into(), rules.clone()]);
-            match resume {
-                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
-                Some(None) => args.extend(["--resume".into(), "--last".into()]),
-                None => {}
-            }
-            args.extend(user_args);
-            args.extend(extra.iter().cloned());
-            positional(&mut args, task);
-            program_of(&a, "droid")
-        }
-        "agy" | "antigravity" => {
-            // Always PinGate's script: the agy on PATH goes to Google directly.
-            if !pinned.is_file() {
-                return Err(format!("{} is missing: Antigravity only runs through PinGate's script", pinned.display()));
-            }
-            args.push("--settings".into());
-            args.push(serde_json::json!({ "statusLine": { "type": "command", "command": status } }).to_string());
-            if let Some(m) = model { args.extend(["--model".into(), m.into()]); }
-            if let Some(e) = effort { args.extend(["--effort".into(), e.into()]); }
-            args.extend(user_args);
-            args.extend(extra.iter().cloned());
-            match resume {
-                Some(Some(id)) => args.extend(["--conversation".into(), id.into()]),
-                Some(None) => args.push("--continue".into()),
-                // The rules come first, so the message never starts with "-".
-                None => if let Some(m) = first_message { args.extend(["--prompt-interactive".into(), m]); },
-            }
-            pinned.to_string_lossy().into_owned()
-        }
-        "codex" => {
-            match resume {
-                Some(Some(id)) => args.extend(["resume".into(), id.into()]),
-                Some(None) => args.extend(["resume".into(), "--last".into()]),
-                None => {}
-            }
-            args.extend(["-c".into(), "tui.status_line=[\"run-state\",\"model-with-reasoning\",\"context-used\",\"five-hour-limit\",\"weekly-limit\"]".into()]);
-            // Codex's developer instructions, for this session only; a resumed
-            // conversation has them already. This replaces (for this run) any
-            // developer_instructions the user set in their own Codex config.
-            if new {
-                args.extend(["-c".into(), format!("developer_instructions={}", toml_string(&rules))]);
-            }
-            if let Some(m) = model { args.extend(["-m".into(), m.into()]); }
-            if let Some(e) = effort { args.extend(["-c".into(), format!("model_reasoning_effort={}", toml_string(e))]); }
-            args.extend(user_args);
-            args.extend(extra.iter().cloned());
-            positional(&mut args, task);
-            program_of(&a, "codex")
-        }
-        "devin" => {
-            match resume {
-                Some(Some(id)) => args.extend(["--resume".into(), id.into()]),
-                Some(None) => args.push("--continue".into()),
-                None => {}
-            }
-            // Devin has a model flag but no effort one. On a resume the model
-            // flag would switch the conversation's own model: only new ones.
-            if new && let Some(m) = model { args.extend(["--model".into(), m.into()]); }
-            args.extend(user_args);
-            args.extend(extra.iter().cloned());
-            positional(&mut args, first_message.as_deref());
-            program_of(&a, "devin")
-        }
-        other => return Err(format!("unknown agent {other:?}: claude, codex, agy, droid or devin")),
+    let ctx = adapters::LaunchContext {
+        task,
+        extra,
+        agent_cfg: &agent_cfg,
+        app_home: home,
+        user_home: at.user_home,
+        session,
+        resume,
+        rules: &rules,
+        first_message: first_message.as_deref(),
+        status_command: &status,
+        user_args,
     };
-    refuse_unpinned_agy(&program, &pinned)?;
-    Ok(Launch { program, args, env })
-}
-
-/// Removes the folder the script runs from (`${0%/*}`: the PATH entry it was
-/// found through, every time it is there) from PATH and runs the real program
-/// of that name, with the same arguments. No other process is started; with
-/// no real program it fails as a shell does (127).
-const PASS_ON: &str = r#"here=${0%/*}
-rest=$PATH:
-new=
-while [ -n "$rest" ]; do
-  p=${rest%%:*}
-  rest=${rest#*:}
-  [ "$p" = "$here" ] || new=$new:$p
-done
-PATH=${new#:}
-export PATH
-command -v "${0##*/}" >/dev/null 2>&1 || { echo "${0##*/}: command not found" >&2; exit 127; }
-exec "${0##*/}" "$@"
-"#;
-
-/// `$STEER_HOME/run/droid-bin/gh`: answers only droid's footer PR poll.
-const DROID_GH: &str = r#"#!/bin/sh
-# Steer, for the droid sessions it starts: droid runs
-# `gh pr view --json url,number,baseRefName` every 60 s for its footer's PR
-# status (and gh then runs git). Steer stops that poll: this exact call gets
-# "no pull request" without running gh. Everything else goes to the real gh.
-if [ $# -eq 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = url,number,baseRefName ]; then
-  echo "no pull requests found for branch" >&2
-  exit 1
-fi
-"#;
-
-/// `$STEER_HOME/run/droid-bin/pmset`: answers only droid's dark-wake probe.
-const DROID_PMSET: &str = r#"#!/bin/sh
-# Steer, for the droid sessions it starts: droid's automation scheduler runs
-# `pmset -g systemstate` every 60 s to see whether the Mac is in dark wake.
-# Steer stops that probe: this exact call gets "fully awake" without running
-# pmset. Everything else goes to the real pmset.
-if [ $# -eq 2 ] && [ "$1" = -g ] && [ "$2" = systemstate ]; then
-  echo "Current Power State: 4"
-  echo "Current System Capabilities are: CPU Graphics Audio Network"
-  exit 0
-fi
-"#;
-
-/// Writes droid's two scripts in `$STEER_HOME/run/droid-bin` (0700, a file
-/// only rewritten when it differs) and gives the folder.
-fn droid_bin(home: &Path) -> Result<std::path::PathBuf, String> {
-    let dir = home.join("run/droid-bin");
-    private_dir(&dir);
-    for (name, head) in [("gh", DROID_GH), ("pmset", DROID_PMSET)] {
-        let file = dir.join(name);
-        let body = format!("{head}{PASS_ON}");
-        let same = std::fs::read(&file).is_ok_and(|b| b == body.as_bytes());
-        #[cfg(unix)]
-        let same = same && {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o700)
-        };
-        if !same {
-            // A rename: a droid running it meanwhile reads the old or the new one, whole.
-            write_atomic_mode(&file, body.as_bytes(), 0o700).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-        }
-    }
-    Ok(dir)
-}
-
-/// `dir` first, then the PATH given (a usual one when there is none).
-fn path_with_first(dir: &Path, path: Option<std::ffi::OsString>) -> std::ffi::OsString {
-    let mut out = dir.as_os_str().to_owned();
-    out.push(":");
-    match path.filter(|p| !p.is_empty()) {
-        Some(p) => out.push(p),
-        None => out.push("/usr/bin:/bin:/usr/sbin:/sbin"),
-    }
-    out
+    let launch = adapter.build_launch(&ctx)?;
+    refuse_unpinned_agy(&launch.program, &pinned)?;
+    Ok(launch)
 }
 
 /// Antigravity only through PinGate's script: a program (an `agents.<x>.path`,
@@ -627,23 +484,14 @@ fn split_args(s: &str) -> Result<Vec<String>, String> {
     shlex::split(s).ok_or_else(|| format!("unbalanced quotes in {s:?}"))
 }
 
-/// The task (or first message), after `--`, so one that starts with "-" is not read as a flag.
-fn positional(args: &mut Vec<String>, t: Option<&str>) {
-    if let Some(t) = t {
-        args.extend(["--".into(), t.into()]);
-    }
-}
-
-fn program_of(a: &Value, name: &str) -> String {
-    a.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| name.to_owned())
-}
-
 /// Runs `steer run ...`: replaces this process with the agent.
 pub fn run(args: &[String]) -> i32 {
-    let Some(agent) = args.first() else {
+    let Some(agent_arg) = args.first() else {
         eprintln!("usage: steer run <claude|codex|agy|droid|devin> [--task TEXT] [--child] [-- extra args]");
         return 2;
     };
+    let adapter = adapters::find(agent_arg);
+    let agent = adapter.map_or(agent_arg.as_str(), |a| a.spec().key);
     let mut task = None;
     let mut task_file = None;
     let mut child = false;
@@ -686,8 +534,8 @@ pub fn run(args: &[String]) -> i32 {
     if resume && task.is_some() {
         eprintln!("steer run: going on with the earlier conversation; the task is not sent again");
     }
-    // Claude Code takes the session id it will use: the archive knows it from the start.
-    let session = (agent == "claude" && !resume).then(new_uuid);
+    // Adapters like Claude Code take the session id they will use upfront.
+    let session = (adapter.is_some_and(|a| a.generates_session_id()) && !resume).then(new_uuid);
     // Going on with a conversation: an explicit --resume-id (lost child respawn),
     // else the archive's, only if it was this agent's.
     let resume_id = if resume {
@@ -705,7 +553,7 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     let resume_arg = resume.then_some(resume_id.as_deref());
-    let launch = match launch(agent, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume_arg) {
+    let launch = match launch(agent_arg, task.as_deref(), child, &extra, &cfg, &crate::mods::app_dir(), session.as_deref(), resume_arg) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("steer run: {e}");
@@ -764,6 +612,7 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::adapters::droid::{DROID_GH, DROID_PMSET, PASS_ON, droid_bin};
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -777,6 +626,39 @@ mod tests {
 
     fn has(args: &[String], pair: [&str; 2]) -> bool {
         args.windows(2).any(|w| w == pair)
+    }
+
+    #[test]
+    fn adapter_registry_is_complete_and_matches_frontend_host_js() {
+        assert_eq!(adapters::ALL.len(), 5);
+        let mut keys = std::collections::BTreeSet::new();
+        let mut letters = std::collections::BTreeSet::new();
+        for a in adapters::ALL {
+            let s = a.spec();
+            assert!(keys.insert(s.key), "duplicate key {}", s.key);
+            assert!(letters.insert(s.letter), "duplicate letter {}", s.letter);
+            assert_eq!(adapters::find(s.key).unwrap().spec().key, s.key);
+            assert_eq!(adapters::find(s.program).unwrap().spec().key, s.key);
+            for al in s.aliases {
+                assert_eq!(adapters::find(al).unwrap().spec().key, s.key);
+            }
+        }
+        assert_eq!(adapters::find("ANTIGRAVITY").unwrap().spec().key, "agy");
+        assert!(adapters::find("").is_none() && adapters::find("unknown").is_none());
+        let specs = adapters::specs_json();
+        assert_eq!(specs.as_array().unwrap().len(), 5);
+
+        // Keep defaults/steer-kit/host.js in strict parity with the Rust registry.
+        let host_js = include_str!("../../defaults/steer-kit/host.js");
+        for a in adapters::ALL {
+            let s = a.spec();
+            let needle = format!(
+                "key: \"{}\", program: \"{}\"",
+                s.key, s.program
+            );
+            assert!(host_js.contains(&needle), "host.js missing {needle}");
+            assert!(host_js.contains(&format!("name: \"{}\", letter: \"{}\", tone: \"{}\"", s.name, s.letter, s.tone)), "host.js drifted for {}", s.key);
+        }
     }
 
     #[test]

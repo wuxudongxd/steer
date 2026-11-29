@@ -58,6 +58,7 @@ Usage:
   steer shot [file.png]            save the current window frame (default: steer-shot.png)
   steer check <mod folder>         load a mod once and report what's wrong
   steer statusline <agent>         the status line Steer gives its sessions (JSON on stdin)
+  steer agents [--json]            list the CLIs Steer manages and their capabilities
   steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
   steer rules [--send <terminal>]  the collaboration rules a main session starts with; --send types them to that agent
   steer history <terminal>         the whole conversation of a session, as Markdown
@@ -150,6 +151,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("rules") {
         std::process::exit(steer::rules_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("agents") {
+        std::process::exit(steer::agents_cli(&args[2..]));
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
         std::process::exit(control::client(&args[1..]));

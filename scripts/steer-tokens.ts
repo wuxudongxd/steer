@@ -144,11 +144,15 @@ const outputs: [string, string][] = [
   ...(["light", "dark"] as Mode[]).map(m => [join(root, "defaults/themes", `steer-${m}.json`), theme(m)] as [string, string]),
   [join(root, "defaults/steer-kit/tokens.js"), kit()],
 ];
-// Mods can't import each other: every steer-* mod carries its own copy of the kit.
-const kitSource = readFileSync(join(root, "defaults/steer-kit/kit.js"), "utf8");
+// Mods can't import each other: every steer-* mod carries its own copy of the kit layers.
+const kitFiles = ["ui.js", "host.js", "kit.js"].map(
+  (file) => [file, readFileSync(join(root, "defaults/steer-kit", file), "utf8")] as const,
+);
 for (const name of readdirSync(join(root, "defaults/mods")).filter((n) => n.startsWith("steer-")).sort()) {
   outputs.push([join(root, "defaults/mods", name, "tokens.js"), kit()]);
-  outputs.push([join(root, "defaults/mods", name, "kit.js"), kitSource]);
+  for (const [file, source] of kitFiles) {
+    outputs.push([join(root, "defaults/mods", name, file), source]);
+  }
 }
 const check = process.argv.includes("--check");
 let stale = false;
