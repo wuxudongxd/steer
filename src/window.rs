@@ -8161,7 +8161,9 @@ export default class Fill extends View {
         std::fs::create_dir_all(home.join("layouts")).unwrap();
         std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
 
-        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        // The system's fonts too: kit defaults name some (DejaVu Sans Mono);
+        // the test reads no glyph pixels.
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new(crate::settings::DEFAULT_FONT));
         gpui::TextSystem::new(platform.clone()).add_fonts(vec![
             std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
             std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist.ttf")),
