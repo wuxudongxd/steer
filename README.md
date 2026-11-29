@@ -163,8 +163,9 @@ just install        # macOS：release 构建，装到 ~/Applications/Steer.app�
 
 ```sh
 steer run claude --task "补对比度测试"   # 以 Steer 会话启动 claude / codex / agy / droid / devin
+steer agents [--json]                   # 查看 Steer 支持的 CLI 与能力注册表
 steer handoff t4 codex                  # 同一会话交给另一个 Agent
-steer history t4                        # 把会话的完整对话导出为 Markdown
+steer history t4 [--stats]              # 导出会话完整对话（--stats 仅返回轮数/段数/估算 token）
 steer rules                             # 查看主会话启动时注入的协作规则
 steer resume                            # 恢复随 shell 一起丢失的 Agent
 steer --help
@@ -174,9 +175,10 @@ steer --help
 
 ```
 Steer.app（herdr-app 的 fork，Rust + GPUI）
-├─ 窗口外壳：布局与 10 个 steer-* JavaScript mod
-│   侧栏 · 面包屑 · 图标栏 · 变更 / 文件 / 会话信息 · 新建 / 委派 / 交接卡片 · 设置
-├─ steer 子命令：run / statusline / history / handoff / resume / rules
+├─ 窗口外壳：布局与 10 个 steer-* JavaScript mod（steer-kit 分层：ui.js / host.js / kit.js）
+│   侧栏 · 面包屑 · 图标栏 · 变更 / 文件 / 会话信息 · 新建 / 委派 / 交接卡片 · 4 页设置
+├─ steer 子命令：run / agents / statusline / history / handoff / resume / rules
+│   多 CLI 统一适配层（src/steer/adapters/）：AgentAdapter + AgentSpec 注册表
 └─ 会话存档：$STEER_HOME/sessions/<终端>/
         │
         ▼
@@ -208,7 +210,7 @@ herdr-core（hc，未修改）：运行终端、父子关系、hc run / send / r
 
 尚未做或明确不做的：
 
-- 会话存档的保留时长与自动清理、worktree 用完后的清理、额度用尽时提示交接；
+- 会话存档的保留时长与自动清理、额度用尽时提示交接（Steer 管理的 worktree 已可在会话信息「…」菜单中一键清理）；
 - 终端回滚行数、光标样式、界面字号（herdr 的设置没有对应字段）；
 - 快捷键设置、浏览器 / 电脑操作能力；记忆系统只预留扩展点；
 - 合并交给外部工具，Steer 不做。

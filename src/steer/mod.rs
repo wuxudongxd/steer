@@ -652,12 +652,26 @@ mod tests {
         let host_js = include_str!("../../defaults/steer-kit/host.js");
         for a in adapters::ALL {
             let s = a.spec();
-            let needle = format!(
-                "key: \"{}\", program: \"{}\"",
-                s.key, s.program
-            );
+            let needle = format!("key: \"{}\", program: \"{}\"", s.key, s.program);
             assert!(host_js.contains(&needle), "host.js missing {needle}");
-            assert!(host_js.contains(&format!("name: \"{}\", letter: \"{}\", tone: \"{}\"", s.name, s.letter, s.tone)), "host.js drifted for {}", s.key);
+            assert!(
+                host_js.contains(&format!("name: \"{}\", letter: \"{}\", tone: \"{}\"", s.name, s.letter, s.tone)),
+                "host.js drifted for {}",
+                s.key
+            );
+            assert!(
+                host_js.contains(&format!(
+                    "supports_effort: {}, pin_gate_required: {}, statusline_mode: \"{}\"",
+                    s.supports_effort, s.pin_gate_required, s.statusline_mode
+                )),
+                "host.js capabilities drifted for {}",
+                s.key
+            );
+            assert!(
+                host_js.contains(&format!("path: \"{}\"", s.source_path)),
+                "host.js source.path drifted for {}",
+                s.key
+            );
         }
     }
 

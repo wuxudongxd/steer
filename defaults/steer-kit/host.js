@@ -16,11 +16,31 @@ import { readTextFile, exec, hc, home, appHome, window, layout, watchFolder } fr
  * `window`: context window in tokens, when known.
  */
 export const AGENTS = [
-  { key: "claude", program: "claude", aliases: ["claude-code"], name: "Claude Code", letter: "C", tone: "blocked", window: 1000000 },
-  { key: "codex", program: "codex", aliases: [], name: "Codex", letter: "X", tone: "done", window: 272000 },
-  { key: "agy", program: "antigravity", aliases: [], name: "Antigravity", letter: "A", tone: "working", window: 1048576 },
-  { key: "droid", program: "droid", aliases: ["factory-droid"], name: "droid", letter: "D", tone: "accent", window: null },
-  { key: "devin", program: "devin", aliases: [], name: "Devin", letter: "V", tone: "foreground", window: null },
+  {
+    key: "claude", program: "claude", aliases: ["claude-code"], name: "Claude Code", letter: "C", tone: "blocked", window: 1000000,
+    supports_effort: true, pin_gate_required: false, statusline_mode: "command",
+    source: { path: ".claude/projects", shown: "~/.claude/projects/*.jsonl", note: null },
+  },
+  {
+    key: "codex", program: "codex", aliases: [], name: "Codex", letter: "X", tone: "done", window: 272000,
+    supports_effort: true, pin_gate_required: false, statusline_mode: "builtin",
+    source: { path: ".codex/sessions", shown: "~/.codex/sessions/**/rollout-*.jsonl", note: null },
+  },
+  {
+    key: "agy", program: "antigravity", aliases: [], name: "Antigravity", letter: "A", tone: "working", window: 1048576,
+    supports_effort: true, pin_gate_required: true, statusline_mode: "command",
+    source: { path: ".gemini/antigravity-cli/conversations", shown: "~/.gemini/antigravity-cli/conversations/*.db", note: "格式未公开，读不了时改用终端输出" },
+  },
+  {
+    key: "droid", program: "droid", aliases: ["factory-droid"], name: "droid", letter: "D", tone: "accent", window: null,
+    supports_effort: true, pin_gate_required: false, statusline_mode: "command",
+    source: { path: ".factory/sessions", shown: "~/.factory/sessions/**/*.jsonl", note: null },
+  },
+  {
+    key: "devin", program: "devin", aliases: [], name: "Devin", letter: "V", tone: "foreground", window: null,
+    supports_effort: false, pin_gate_required: false, statusline_mode: "none",
+    source: { path: ".local/share/devin/cli/sessions.db", shown: "~/.local/share/devin/cli/sessions.db", note: null },
+  },
 ];
 
 /** An agent by Steer's key or herdr's program key ("agy" and "antigravity" alike). */

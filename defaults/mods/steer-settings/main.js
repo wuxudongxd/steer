@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand, setShared } from "herdr";
-import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV, watchLoop, steerTheme } from "./kit.js";
+import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, searchBox, tilde, CONFIG_REV, watchLoop, steerTheme } from "./kit.js";
 
 const PAGES = [
   { id: "general", name: "常规与终端", icon: "settings", sub: "外观、提示音、终端与外部编辑器" },
@@ -22,9 +22,12 @@ const resolvePage = (p) => {
   return PAGES.some((x) => x.id === id) ? id : "general";
 };
 
-// How each agent's status line is wired in (DESIGN 7.7).
-const LINE = { claude: "状态栏：命令", codex: "状态栏：内置条目", agy: "经 PinGate 代理 · 状态栏：命令", droid: "状态栏：命令", devin: "状态栏：原生" };
-const AGENTS = KNOWN.map((a) => ({ ...a, line: LINE[a.key] }));
+// How each agent's status line is wired in (DESIGN 7.7), derived from adapter metadata.
+const STATUSLINE_LABEL = { command: "状态栏：命令", builtin: "状态栏：内置条目", none: "状态栏：原生" };
+const AGENTS = KNOWN.map((a) => ({
+  ...a,
+  line: `${a.pin_gate_required ? "经 PinGate 代理 · " : ""}${STATUSLINE_LABEL[a.statusline_mode] ?? "状态栏：原生"}`,
+}));
 // Where each CLI is and its version, found once per app session (module state
 // outlives the window): `--version` may do more than print, so it isn't asked
 // again each time settings opens, and only for the Agent page.
@@ -32,13 +35,7 @@ const FOUND = new Map(); // agent key -> { path, version }
 
 const EDITORS = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
 
-const SOURCES = [
-  { key: "claude", path: ".claude/projects", shown: "~/.claude/projects/*.jsonl" },
-  { key: "codex", path: ".codex/sessions", shown: "~/.codex/sessions/**/rollout-*.jsonl" },
-  { key: "droid", path: ".factory/sessions", shown: "~/.factory/sessions/**/*.jsonl" },
-  { key: "devin", path: ".local/share/devin/cli/sessions.db", shown: "~/.local/share/devin/cli/sessions.db" },
-  { key: "agy", path: ".gemini/antigravity-cli/conversations", shown: "~/.gemini/antigravity-cli/conversations/*.db", note: "格式未公开，读不了时改用终端输出" },
-].map((s) => ({ ...s, name: agentByKey(s.key).name, letter: agentByKey(s.key).letter }));
+const SOURCES = KNOWN.map((a) => ({ key: a.key, name: a.name, letter: a.letter, tone: a.tone, ...a.source }));
 const get = (o, path) => path.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
 function set(o, path, value) {
   const keys = path.split(".");
@@ -188,7 +185,7 @@ export default class Settings extends View {
     for (const a of AGENTS) {
       const k = this.known.find((x) => x.key === a.program);
       const run0 = k?.run?.[0];
-      const path = a.key === "agy" ? `${home()}/.local/bin/agy` : FOUND.get(a.key)?.path ?? (run0?.startsWith("/") ? run0 : null);
+      const path = a.pin_gate_required ? `${home()}/.local/bin/agy` : FOUND.get(a.key)?.path ?? (run0?.startsWith("/") ? run0 : null);
       this.found[a.key] = { installed: Boolean(k?.installed), path, version: FOUND.get(a.key)?.version ?? null };
     }
     cx.notify();
@@ -340,9 +337,9 @@ export default class Settings extends View {
             control: f?.installed ? div().flex_none().text_size(T.sm.size).text_color(t.muted).child(x.line) : div() };
         }) },
         { title: a.name, head: this.seg(t, "which", AGENTS.map((x) => [x.key, x.name]), a.key, (v, cx) => { this.agentKey = v; cx.notify(); }), rows: [
-          ...(a.key === "agy" ? [{ title: "启动路径", desc: "固定走 PinGate 脚本（127.0.0.1:17899），系统直连 agy 不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
+          ...(a.pin_gate_required ? [{ title: "启动路径", desc: "固定走 PinGate 脚本（127.0.0.1:17899），系统直连 agy 不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
           { title: "默认模型", desc: "留空用 CLI 自己的默认", control: this.input(t, `model.${a.key}`) },
-          ...(a.key === "devin" ? [] : [{ title: "默认努力程度", control: this.seg(t, `effort-${a.key}`, [["", "默认"], ["low", "low"], ["medium", "medium"], ["high", "high"]], cfg.effort ?? "", (v, cx) => this.change("steer", `agents.${a.key}.effort`, v, cx)) }]),
+          ...(a.supports_effort ? [{ title: "默认努力程度", control: this.seg(t, `effort-${a.key}`, [["", "默认"], ["low", "low"], ["medium", "medium"], ["high", "high"]], cfg.effort ?? "", (v, cx) => this.change("steer", `agents.${a.key}.effort`, v, cx)) }] : []),
           { title: "额外启动参数", desc: "每次启动都附加", control: this.input(t, `args.${a.key}`) },
         ] },
       ];
@@ -380,7 +377,7 @@ export default class Settings extends View {
           { title: "存档位置", desc: "每个终端一份分段记录与导出历史", control: h_flex().flex_none().gap(S.sm).items_center().child(this.value(t, tilde(`${appHome()}/sessions`)))
             .child(button(t, "open-archive", "打开", { onClick: (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", `mkdir -p "$1" && open "$1"`, "sh", `${appHome()}/sessions`]).catch(() => null); }) })) },
         ] },
-        { title: "CLI 本地记录", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter, agentByKey(s.key)?.tone), desc: s.shown, monoDesc: true, note: s.note,
+        { title: "CLI 本地记录", rows: SOURCES.map((s) => ({ title: s.name, lead: this.letter(t, s.letter, s.tone), desc: s.shown, monoDesc: true, note: s.note,
           control: this.sources[s.key] === undefined ? this.value(t, "…") : div().flex_none().text_size(T.sm.size).text_color(this.sources[s.key] ? t.done : t.dim).child(this.sources[s.key] ? "可读" : "没有记录") })) },
       ];
     }
