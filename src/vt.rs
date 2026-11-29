@@ -2827,6 +2827,8 @@ mod tests {
     #[test]
     fn cells_carry_the_underline_style_and_its_color() {
         let mut vt = Vt::new(20, 6);
+        // Program colors as written (the near-black text below is on purpose).
+        vt.set_theme(Theme { minimum_contrast: 1.0, ..theme() });
         // Every way to ask for each style, one cell each.
         let styles = [
             ("4", Some(Underline::Single)),
