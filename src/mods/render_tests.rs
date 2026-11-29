@@ -2042,6 +2042,23 @@ fn steer_sidebar_resumes_when_a_terminal_comes_back_with_a_new_pid(cx: &mut Test
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
 }
 
+/// Runs a staged mod on GPUI's clock: Date.now follows advance_clock.
+fn on_test_clock(staged: &Staged, entry: &str) {
+    let main = staged.0.join(entry).join("main.js");
+    let source = std::fs::read_to_string(&main).unwrap();
+    if !source.starts_with("import { now } from 'test-clock'") {
+        std::fs::write(&main, format!("import {{ now }} from 'test-clock'; Date.now = now;\n{source}")).unwrap();
+    }
+}
+
+fn test_clock(cx: &mut TestAppContext) -> HostModule {
+    let executor = cx.executor();
+    let epoch = executor.now();
+    HostModule::new("test-clock").function("now", move |_| {
+        Ok((1_700_000_000_000.0 + executor.now().duration_since(epoch).as_millis() as f64).into())
+    })
+}
+
 /// With nothing changing, Steer's panels start no process however long they stay open.
 #[gpui::test]
 fn steer_mods_start_no_process_while_nothing_changes(cx: &mut TestAppContext) {
@@ -2062,7 +2079,9 @@ fn steer_mods_start_no_process_while_nothing_changes(cx: &mut TestAppContext) {
         let mut values = fixture(true, props(), updates("current", "current"));
         values.insert("layout".into(), drawer_layout(page));
         let herdr = module(values, calls.clone());
-        let (window, mut session) = load_session(cx, staged.0.join(entry), Policy::new().with_host_module(herdr).unwrap());
+        on_test_clock(&staged, entry);
+        let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(test_clock(cx)).unwrap();
+        let (window, mut session) = load_session(cx, staged.0.join(entry), policy);
         // Let the first look finish (a git scan waits 25 ms for a batch's other listener).
         for _ in 0..30 {
             describe_open(cx, window, &mut session);
@@ -2071,9 +2090,10 @@ fn steer_mods_start_no_process_while_nothing_changes(cx: &mut TestAppContext) {
         }
         describe_open(cx, window, &mut session);
         let settled = process_calls(&calls);
-        for _ in 0..600 {
+        for i in 0..600 {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
+            if i % 10 == 0 { describe_open(cx, window, &mut session); }
         }
         describe_open(cx, window, &mut session);
         assert_eq!(process_calls(&calls), settled, "{entry} ran processes while idle: {:?}", calls.borrow().effects);
@@ -2089,10 +2109,8 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
     use std::time::Duration;
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let entry = staged.0.join("mods/steer-changes/main.js");
-    let source = std::fs::read_to_string(&entry).unwrap();
     // The mod's clock is GPUI's, so the debounce follows advance_clock.
-    std::fs::write(&entry, format!("import {{ now }} from 'test-clock'; Date.now = now;\n{source}")).unwrap();
+    on_test_clock(&staged, "mods/steer-changes");
     let run = |cx: &mut TestAppContext, batch: Option<Vec<&'static str>>| {
         let (send, receive) = async_channel::unbounded::<Value>();
         let calls = Rc::new(RefCell::new(Calls::default()));
@@ -2116,12 +2134,7 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
                 }
             })
         });
-        let executor = cx.executor();
-        let epoch = executor.now();
-        let clock = HostModule::new("test-clock").function("now", move |_| {
-            Ok((1_700_000_000_000.0 + executor.now().duration_since(epoch).as_millis() as f64).into())
-        });
-        let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(clock).unwrap();
+        let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(test_clock(cx)).unwrap();
         let (window, mut session) = load_session(cx, staged.0.join("mods/steer-changes"), policy);
         let settle = |cx: &mut TestAppContext, session: &mut DescriptionSession| {
             for _ in 0..30 {
@@ -2182,4 +2195,48 @@ fn steer_info_sends_rules_only_to_an_agent_that_needs_them(cx: &mut TestAppConte
             assert!(!tree.contains("告知规则") && !tree.contains("已告知"), "{tree}");
         }
     }
+}
+
+/// A folder that can't be watched is polled, but only while its panel is on screen.
+#[gpui::test]
+fn steer_changes_polls_an_unwatchable_folder_only_while_shown(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    on_test_clock(&staged, "mods/steer-changes");
+    let mut counts = Vec::new();
+    for shown in [true, false] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
+            "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
+            "exec" | "hc" => ran(0, ""),
+            "readTextFile" => Some(Ok(Value::Null)),
+            _ => None,
+        }));
+        let mut values = fixture(true, props(), updates("current", "current"));
+        let mut layout = drawer_layout("changes");
+        if !shown { layout = drawer_layout("files"); }
+        values.insert("layout".into(), layout);
+        let herdr = module(values, calls.clone()).cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| {
+            Ok(std::future::ready(Err(HostError::new("too many folders to watch"))))
+        });
+        let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(test_clock(cx)).unwrap();
+        let (window, mut session) = load_session(cx, staged.0.join("mods/steer-changes"), policy);
+        for _ in 0..30 {
+            describe_open(cx, window, &mut session);
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        let settled = process_calls(&calls);
+        for _ in 0..120 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            describe_open(cx, window, &mut session);
+        }
+        counts.push(process_calls(&calls) - settled);
+        close_session(cx, window, session);
+        assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    }
+    assert!(counts[0] >= 3, "shown: polled every 10 s or so, got {} processes in 2 minutes", counts[0]);
+    assert_eq!(counts[1], 0, "hidden: never polled");
 }

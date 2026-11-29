@@ -370,7 +370,7 @@ export async function headBranch(gitDir, cwd = null) {
 
 /** Whether a watch batch touched what a branch and its commits are made of (not the index). */
 export const touchesRefs = (paths, root) =>
-  paths.some((p) => p === root || /(^|\/)(HEAD|ORIG_HEAD|packed-refs|config)$/.test(p) || p.includes("/refs/") || p.includes("/logs/"));
+  paths.some((p) => p === root || /(^|\/)(HEAD|ORIG_HEAD|packed-refs|config)$/.test(p) || p.includes("/refs/") || p.includes("/reftable/") || p.includes("/logs/"));
 
 /**
  * Calls `onChange(paths)` for each batch of changes under `folder` until the
@@ -409,17 +409,37 @@ export async function repoRoot(cwd, on) {
   return root;
 }
 
-const ignoredCache = new Map(); // JSON [on, root] -> ignored folders, relative, with a trailing /
+// JSON [on, root] -> the promise of its ignored folders (relative, with a trailing /): one
+// ls-files per repo however many panels ask, until its ignore rules change.
+const ignoredCache = new Map();
 
 /** The repo's ignored folders (build output, node_modules), asked once per repo. */
-async function ignoredDirs(root, on) {
+export function ignoredDirs(root, on) {
   const key = JSON.stringify([on ?? null, root]);
-  if (ignoredCache.has(key)) return ignoredCache.get(key);
-  const r = await exec("git", ["--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: root, on }).catch(() => null);
-  const dirs = r?.code === 0 ? r.stdout.split("\0").filter((p) => p.endsWith("/")).slice(0, 500) : [];
-  ignoredCache.set(key, dirs);
-  return dirs;
+  if (!ignoredCache.has(key)) {
+    ignoredCache.set(key, exec("git", ["--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { cwd: root, on, timeout: 10000 })
+      .then((r) => (r.code === 0 ? r.stdout.split("\0").filter((p) => p.endsWith("/")).slice(0, 500) : []))
+      .catch(() => []));
+  }
+  return ignoredCache.get(key);
 }
+
+/** A batch that changed the ignore rules: the ignored folders are asked again. */
+function rulesChanged(paths, root, on) {
+  if (paths.some((p) => p.endsWith("/.gitignore") || p.endsWith("/.git/info/exclude"))) ignoredCache.delete(JSON.stringify([on ?? null, root]));
+}
+
+/** Git's own churn: its object store and lock files. */
+export const gitNoise = (p, root) => {
+  const rel = p.startsWith(`${root}/`) ? p.slice(root.length + 1) : null;
+  return rel !== null && (rel.startsWith(".git/objects/") || (rel.startsWith(".git/") && rel.endsWith(".lock")));
+};
+
+/** Whether a path is inside one of the repo's ignored folders. */
+export const inIgnored = (p, root, ignored) => {
+  const rel = p.startsWith(`${root}/`) ? p.slice(root.length + 1) : null;
+  return rel !== null && ignored.some((d) => rel.startsWith(d));
+};
 
 /**
  * Whether a watch batch is only noise for a repo's status: git's object
@@ -428,13 +448,7 @@ async function ignoredDirs(root, on) {
  * means "anything may have changed" and is never noise.
  */
 export function onlyNoise(paths, folder, root, ignored) {
-  return paths.every((p) => {
-    if (p === folder || p === root) return false;
-    const rel = p.startsWith(`${root}/`) ? p.slice(root.length + 1) : null;
-    if (rel === null) return false;
-    if (rel.startsWith(".git/objects/") || (rel.startsWith(".git/") && rel.endsWith(".lock"))) return true;
-    return ignored.some((d) => rel.startsWith(d));
-  });
+  return paths.every((p) => p !== folder && p !== root && (gitNoise(p, root) || inIgnored(p, root, ignored)));
 }
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
@@ -511,7 +525,9 @@ export function refreshIfDue(view, page, cx) {
 
 /**
  * Watches a panel's folder inside repo `repo`; a change marks the context
- * dirty for refreshIfDue. Batches that are only noise (onlyNoise) are dropped.
+ * dirty for refreshIfDue. By default batches that are only noise (onlyNoise)
+ * are dropped; a view with watchBatch(paths, repo, ignored, cx) decides
+ * itself and returns whether the whole panel should reload.
  */
 export function watchRepo(view, page, root, context, cx, repo = root) {
   if (context.on || context.watch?.root === root) return;
@@ -520,11 +536,16 @@ export function watchRepo(view, page, root, context, cx, repo = root) {
   context.watch = watch;
   cx.spawn(async cx => {
     try {
-      const ignored = await ignoredDirs(repo, null);
+      // The watch starts at once; the ignored folders apply as soon as git has listed them.
+      ignoredDirs(repo, null);
       while (view.context === context && context.watch === watch) {
         watch.pending = watchFolder(root);
         const paths = await watch.pending;
-        if (!paths.length || onlyNoise(paths, root, repo, ignored)) continue;
+        if (!paths.length) continue;
+        rulesChanged(paths, repo, null);
+        const ignored = await ignoredDirs(repo, null);
+        const reload = view.watchBatch ? view.watchBatch(paths, repo, ignored, cx) : !onlyNoise(paths, root, repo, ignored);
+        if (!reload) continue;
         if (context.watch === watch && view.current(context)) {
           context.dirtyAt = Date.now() + 1;
           view.dirty?.(paths);

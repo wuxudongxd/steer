@@ -2,7 +2,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
+import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, gitNoise, inIgnored, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
 
 const PAGE = "files";
 const CHEVRON = 12; // the folder chevron's box; a child row indents by it and the gap
@@ -65,6 +65,41 @@ export default class Files extends View {
 
   // The folder changed on disk: the file list for search is stale.
   dirty() { this.names = null; }
+
+  // A file browser shows ignored folders too (dist/, target/, an opened node_modules/x).
+  // Git's own churn is dropped. A change inside an ignored folder re-lists only the open
+  // folder it is in (no git: its status can't change), at most once a second; anything
+  // else reloads the panel. Returns whether to reload.
+  watchBatch(paths, repo, ignored, cx) {
+    const cwd = this.root;
+    let reload = false;
+    for (const p of paths) {
+      if (p === cwd || p === repo) { reload = true; continue; }
+      if (gitNoise(p, repo)) continue;
+      if (!inIgnored(p, repo, ignored)) { reload = true; continue; }
+      const rel = p.startsWith(`${cwd}/`) ? p.slice(cwd.length + 1) : null;
+      if (rel === null) continue;
+      const parent = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+      if (parent === "" || this.folders.has(parent)) (this.relist ??= new Set()).add(parent);
+    }
+    if (!reload && this.relist?.size && !this.relistTimer) {
+      const context = this.context;
+      this.relistTimer = cx.timer.after(1000, (cx) => {
+        this.relistTimer = null;
+        const folders = [...(this.relist ?? [])];
+        this.relist = null;
+        if (!this.current(context) || this.loading) return;
+        cx.spawn(async (cx) => {
+          for (const f of folders) {
+            if (!this.current(context)) return;
+            await this.loadFolder(f, context).catch(() => null);
+          }
+          cx.notify();
+        });
+      });
+    }
+    return reload;
+  }
 
   current(context) {
     return this.context === context && key() === context.key;

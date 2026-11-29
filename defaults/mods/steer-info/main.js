@@ -250,22 +250,38 @@ export default class Info extends View {
 
   // Whether the shown session's agent needs the rules sent, and whether this segment has them.
   asksRules(ctx, agent) { return ASK_RULES.has(agentOf(agent?.program ?? ctx.term?.program, agent?.app)?.key); }
-  rulesKey(ctx) { const segs = this.segs[ctx.address] ?? []; return `${ctx.address}@${segs[segs.length - 1]?.started ?? 0}`; }
+  // One send per agent run: its segment's start, or (no segment yet, an agent typed in by
+  // hand) the terminal's process.
+  rulesKey(ctx) {
+    const segs = this.segs[ctx.address] ?? [];
+    const started = segs[segs.length - 1]?.started;
+    return `${ctx.address}@${started ?? `pid${ctx.term?.pid ?? 0}`}`;
+  }
   rulesSent(ctx) { return Boolean((shared(RULES_SENT) ?? {})[this.rulesKey(ctx)]); }
 
   // `steer rules --send <t>` types the rules into the agent, so only while an agent runs there.
-  sendRules(cx) {
+  // `force`: the menu's 告知协作规则 sends again even when this run already has them.
+  sendRules(cx, { force = false } = {}) {
     const ctx = this.context();
     const agent = agents().find((a) => a.address === ctx.address) ?? null;
     if (!ctx.address || ctx.child || this.sendingRules || !this.asksRules(ctx, agent)) return;
     this.sendingRules = true; this.rulesNote = null;
-    const key = this.rulesKey(ctx), address = ctx.address;
+    const address = ctx.address;
     cx.spawn(async (cx) => {
       try {
+        // The segments may not be read yet (just shown, or a `steer do` while hidden): read
+        // them first, so the send is recorded under this run and not sent again.
+        await this.read("segs", ctx).catch(() => false);
+        const key = this.rulesKey(ctx);
+        if (!force && (shared(RULES_SENT) ?? {})[key]) return;
         const refused = await noAgentIn(address);
         if (refused) { this.rulesNote = { address, text: refused }; return; }
         const r = await exec(`${appHome()}/bin/steer`, ["rules", "--send", address], { timeout: 30000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
-        if (r.code !== 0) { this.rulesNote = { address, text: (r.stderr || r.stdout || "没有发出去").trim() }; return; }
+        if (r.code !== 0) {
+          const why = (r.stderr || r.stdout || "").trim().split("\n")[0];
+          this.rulesNote = { address, text: why ? `没能发送协作规则：${why}` : "没能发送协作规则" };
+          return;
+        }
         setShared(RULES_SENT, { ...(shared(RULES_SENT) ?? {}), [key]: Date.now() });
       } finally { this.sendingRules = false; cx.notify(); }
     });
@@ -451,7 +467,7 @@ export default class Info extends View {
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
       .children([
         ["delegate", "委派子任务…", () => openOverlay({ mod: "steer-delegate", kind: "dialog", width: 600, props: { terminal: ctx.address, cwd: ctx.cwd } })],
-        ...(this.asksRules(ctx, agent) ? [["send-rules", "告知协作规则", (_e, cx) => this.sendRules(cx)]] : []),
+        ...(this.asksRules(ctx, agent) ? [["send-rules", "告知协作规则", (_e, cx) => this.sendRules(cx, { force: true })]] : []),
         ["rules", "协作规则…", () => run("steer-sidebar.settings:collab")],
         ["resume", "复制恢复命令", (_e, cx) => cx.spawn(async () => { await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", `hc attach ${tid(ctx.address)}`]).catch(() => null); })],
         ["finder", "在 Finder 中显示", (_e, cx) => cx.spawn(async () => { if (ctx.cwd) await exec("open", [ctx.cwd]).catch(() => null); })],
