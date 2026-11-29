@@ -1821,7 +1821,10 @@ mod tests {
         let args = |to: &str| vec!["t1".to_owned(), to.to_owned()];
         assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &args("gemini; rm -rf ~")), 2);
         // Antigravity only through PinGate's script, missing in this home.
-        assert_eq!(handoff_in(&ctx(&app, &app, &core, true, Value::Null), &args("agy")), 1);
+        let mut cx = ctx(&app, &app, &core, true, Value::Null);
+        let home = app.clone();
+        cx.installed = Box::new(move |a: &str| installed(&Value::Null, &home, a));
+        assert_eq!(handoff_in(&cx, &args("agy")), 1);
         assert!(core.calls.borrow().is_empty(), "nothing quit, nothing written");
         assert!(!dir_of(&app, "t1").exists());
         let _ = std::fs::remove_dir_all(&app);
