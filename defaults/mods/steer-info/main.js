@@ -15,9 +15,9 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc, run, theme, appHome, readTextFile, openOverlay, checking, nextCommand } from "herdr";
+import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc, run, appHome, readTextFile, openOverlay, checking, nextCommand } from "herdr";
 import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
-  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn } from "./kit.js";
+  gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn, steerTheme } from "./kit.js";
 
 const PARTS = ["status", "segs", "git", "rules"];
 // Sessions told the collaboration rules on demand: terminal@segment start -> when.
@@ -374,7 +374,7 @@ export default class Info extends View {
   closeMenu(cx) { if (this.menu) { this.menu = false; this.menuClosedAt = Date.now(); cx.notify(); } }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const ctx = this.context();
     // Another session shown: follow it and read it now, not at some later tick.
     const key = `${ctx.address}|${ctx.cwd}`;

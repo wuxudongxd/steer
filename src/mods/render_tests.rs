@@ -2063,7 +2063,12 @@ fn steer_mods_start_no_process_while_nothing_changes(cx: &mut TestAppContext) {
         values.insert("layout".into(), drawer_layout(page));
         let herdr = module(values, calls.clone());
         let (window, mut session) = load_session(cx, staged.0.join(entry), Policy::new().with_host_module(herdr).unwrap());
-        describe_open(cx, window, &mut session);
+        // Let the first look finish (a git scan waits 25 ms for a batch's other listener).
+        for _ in 0..30 {
+            describe_open(cx, window, &mut session);
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
         describe_open(cx, window, &mut session);
         let settled = process_calls(&calls);
         for _ in 0..600 {
@@ -2089,6 +2094,7 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
     // The mod's clock is GPUI's, so the debounce follows advance_clock.
     std::fs::write(&entry, format!("import {{ now }} from 'test-clock'; Date.now = now;\n{source}")).unwrap();
     let run = |cx: &mut TestAppContext, batch: Option<Vec<&'static str>>| {
+        let (send, receive) = async_channel::unbounded::<Value>();
         let calls = Rc::new(RefCell::new(Calls::default()));
         calls.borrow_mut().fake = Some(fake(|name, first, args, _| match name {
             "exec" if first == "git" && args == &json!(["rev-parse", "--show-toplevel"]) => ran(0, "/fixture/project\n"),
@@ -2100,13 +2106,13 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
         }));
         let mut values = fixture(true, props(), updates("current", "current"));
         values.insert("layout".into(), drawer_layout("changes"));
-        let delivered = Rc::new(Cell::new(false));
+        // The watch reports what the test sends, once the first look has settled.
         let herdr = module(values, calls.clone()).cancellable_async_function("watchFolder", HostValue::Array(vec![]), move |_| {
-            let paths = if delivered.get() { None } else { delivered.set(true); batch.clone() };
+            let receive = receive.clone();
             Ok(async move {
-                match paths {
-                    Some(p) => Ok(to_host(&json!(p))),
-                    None => std::future::pending().await,
+                match receive.recv().await {
+                    Ok(paths) => Ok(to_host(&paths)),
+                    Err(_) => std::future::pending().await,
                 }
             })
         });
@@ -2117,13 +2123,20 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
         });
         let policy = Policy::new().with_host_module(herdr).unwrap().with_host_module(clock).unwrap();
         let (window, mut session) = load_session(cx, staged.0.join("mods/steer-changes"), policy);
-        describe_open(cx, window, &mut session);
-        for _ in 0..10 {
-            cx.executor().advance_clock(Duration::from_millis(500));
-            cx.run_until_parked();
-        }
-        describe_open(cx, window, &mut session);
-        let n = process_calls(&calls);
+        let settle = |cx: &mut TestAppContext, session: &mut DescriptionSession| {
+            for _ in 0..30 {
+                describe_open(cx, window, session);
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+            }
+            describe_open(cx, window, session);
+        };
+        settle(cx, &mut session);
+        let before = process_calls(&calls);
+        if let Some(paths) = &batch { send.try_send(json!(paths)).unwrap(); }
+        cx.run_until_parked();
+        settle(cx, &mut session);
+        let n = process_calls(&calls) - before;
         close_session(cx, window, session);
         assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
         n
@@ -2136,8 +2149,9 @@ fn steer_changes_ignores_build_and_git_object_noise(cx: &mut TestAppContext) {
         "/fixture/project/.git/index.lock",
     ]));
     let real = run(cx, Some(vec!["/fixture/project/src/main.rs"]));
-    assert_eq!(noise, quiet, "noise must start no git");
-    assert!(real > quiet, "a real change reloads: {real} vs {quiet}");
+    assert_eq!(quiet, 0);
+    assert_eq!(noise, 0, "noise must start no git");
+    assert!(real > 0, "a real change reloads");
 }
 
 #[gpui::test]

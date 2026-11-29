@@ -1,8 +1,8 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, theme, settings, window } from "herdr";
-import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
+import { spaces, panes, focused, exec, readTextFile, settings, window } from "herdr";
+import { S, R as RAD, Z, T, icon, button, mono, repoStatus, repoRoot, refreshIfDue, watchRepo, readSteerConfig, searchBox, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
 
 const PAGE = "files";
 const CHEVRON = 12; // the folder chevron's box; a child row indents by it and the gap
@@ -192,7 +192,7 @@ export default class Files extends View {
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "这个文件已不存在"; return; }
         if (text.includes("\0")) { this.fileError = "二进制文件，无法预览"; return; }
-        const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
+        const t = steerTheme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
@@ -261,7 +261,7 @@ export default class Files extends View {
     const shown = windowActive() && panelShown(PAGE);
     if (key() !== this.context?.key) { if (shown || !this.context) this.refresh(cx); }
     else this.refreshIfDue(cx);
-    const t = theme();
+    const t = steerTheme();
     const font = this.code ? settings() : null;
     if (!this.searchInput) return div();
     const results = this.query && this.results ? this.results.map((r, i) => h_flex().id(`hit-${i}`).flex_none().min_h(Z.control).px(S.sm).gap(S.sm).items_center().rounded(RAD.md)

@@ -5,8 +5,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, knownAgents, pickFolder, exec, run, theme, props, closeOverlay, appHome, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson } from "./kit.js";
+import { spaces, panes, knownAgents, pickFolder, exec, run, props, closeOverlay, appHome, checking, nextCommand } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const base = (p) => p.replace(/\/+$/, "").split("/").pop();
 const two = (n) => String(n).padStart(2, "0");
@@ -97,7 +97,7 @@ export default class Launch extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
     // No background of its own: the dialog frame paints `popover` with its rounded corners.
     return v_flex().w_full()

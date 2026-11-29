@@ -4,8 +4,8 @@
 
 import { View } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { layout, run, theme } from "herdr";
-import { S, iconButton, findNode } from "./kit.js";
+import { layout, run } from "herdr";
+import { S, iconButton, findNode, steerTheme } from "./kit.js";
 
 const PANELS = [
   { id: "changes", icon: "git-compare-arrows" },
@@ -20,7 +20,7 @@ export function openPanel(id) {
 
 export default class Rail extends View {
   render() {
-    const t = theme();
+    const t = steerTheme();
     const root = layout();
     const open = findNode(root, "panel")?.hidden === false;
     const shown = findNode(root, "panel-body")?.active;

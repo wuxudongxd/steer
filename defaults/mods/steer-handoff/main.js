@@ -4,8 +4,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, panes, shared, exec, theme, props, closeOverlay, appHome, knownAgents, notify, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, agentChip, checkMark, installedIn, tid, mono, agentOf, agentByKey, readJson, readSteerConfig, brokenHint, steerJson } from "./kit.js";
+import { agents, panes, shared, exec, props, closeOverlay, appHome, knownAgents, notify, checking, nextCommand } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, agentChip, checkMark, installedIn, tid, mono, agentOf, agentByKey, readJson, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const fmtK = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : String(n));
 
@@ -90,7 +90,7 @@ export default class Handoff extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const fromA = agentByKey(this.from);
     const toA = agentByKey(this.to);
     const log = (shared("steer.log") ?? {})[this.terminal] ?? [];

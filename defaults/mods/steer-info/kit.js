@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, Scrollbar } from "gpui-base";
-import { settings, readTextFile, exec, hc, home, appHome, window, layout, watchFolder } from "herdr";
+import { settings, readTextFile, exec, hc, home, appHome, window, layout, watchFolder, theme } from "herdr";
 import { tokens } from "./tokens.js";
 
 export const S = tokens.spacing;
@@ -15,6 +15,27 @@ export const T = tokens.type;
 /** A drawer footer's height: a button with 10 px above and below (artboard steer-workbench-ia .d-foot).
  *  DESIGN.md has no token for it, so it is made of the button and spacing tokens. */
 export const FOOTER = Z.button + 2 * (S.sm + S.xxs);
+/**
+ * The theme's colors, with Steer's own (link, diff, search hit, badge) filled
+ * in from the terminal palette when the chosen theme is not one of Steer's.
+ */
+export function steerTheme() {
+  const t = theme();
+  const tint = (c, a) => (typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c) ? `${c}${a}` : c);
+  return {
+    ...t,
+    link: t.link ?? t.accent ?? t.foreground,
+    destructive: t.destructive ?? t.ansi1 ?? t.foreground,
+    diff_add: t.diff_add ?? t.ansi2 ?? t.foreground,
+    diff_del: t.diff_del ?? t.ansi1 ?? t.foreground,
+    diff_add_bg: t.diff_add_bg ?? tint(t.ansi2, "1a") ?? t.hover,
+    diff_del_bg: t.diff_del_bg ?? tint(t.ansi1, "1a") ?? t.hover,
+    search_hit: t.search_hit ?? t.selected,
+    badge_bg: t.badge_bg ?? t.accent,
+    badge_fg: t.badge_fg ?? t.accent_foreground,
+  };
+}
+
 /** The monospace face: the person's terminal font (font_family takes one name). */
 export const mono = () => settings().font_family ?? "Menlo";
 

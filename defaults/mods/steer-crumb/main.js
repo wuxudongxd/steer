@@ -8,8 +8,8 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, panes, terminals, spaces, agents, run, theme } from "herdr";
-import { S, R, T, Z, icon, mono, tid, tidChip, agentOf, gitDirs, headBranch, watchLoop } from "./kit.js";
+import { focused, panes, terminals, spaces, agents, run } from "herdr";
+import { S, R, T, Z, icon, mono, tid, tidChip, agentOf, gitDirs, headBranch, watchLoop, steerTheme } from "./kit.js";
 
 export default class Crumb extends View {
   init(_props, cx) {
@@ -49,7 +49,7 @@ export default class Crumb extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const f = focused();
     const pane = panes().find((p) => p.pane === f?.pane);
     const tab = spaces().flatMap((s) => s.tabs).find((c) => c.id === f?.tab);

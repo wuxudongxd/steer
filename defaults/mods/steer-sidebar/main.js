@@ -9,8 +9,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, panes, terminals, focused, exec, run, theme, shared, setShared, openOverlay, setBadge, checking, props, nextCommand, appHome } from "herdr";
-import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox } from "./kit.js";
+import { spaces, agents, panes, terminals, focused, exec, run, shared, setShared, openOverlay, setBadge, checking, props, nextCommand, appHome } from "herdr";
+import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox, steerTheme } from "./kit.js";
 
 const WEEK = 7 * 86400000;
 // Settings fill the whole window (size "fill"); a host without "fill" ignores it and uses width / height.
@@ -305,7 +305,7 @@ export default class Sidebar extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     if (this.top) {
       return h_flex().size_full().pr(S.sm).items_center()
         .child(div().flex_1())

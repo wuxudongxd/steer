@@ -7,8 +7,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { theme, props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand, setShared } from "herdr";
-import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV } from "./kit.js";
+import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand, setShared } from "herdr";
+import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, agentByKey, searchBox, tilde, CONFIG_REV, steerTheme } from "./kit.js";
 
 const PAGES = [
   { id: "general", name: "通用", icon: "settings", sub: "外观与提示音" },
@@ -390,7 +390,7 @@ export default class Settings extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const q = this.query.toLowerCase();
     let title, sub, groups;
     if (q) {

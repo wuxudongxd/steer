@@ -7,8 +7,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { hc, exec, theme, props, closeOverlay, appHome, home, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
-import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson } from "./kit.js";
+import { hc, exec, props, closeOverlay, appHome, home, readTextFile, knownAgents, terminals, checking, nextCommand } from "herdr";
+import { S, R, Z, T, AGENTS, icon, button, chip, agentChip, checkbox, installedIn, tid, mono, tilde, excludeWorktrees, readSteerConfig, brokenHint, steerJson, steerTheme } from "./kit.js";
 
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
 // A role template is a Markdown file; its body (front matter dropped) leads the task.
@@ -137,7 +137,7 @@ export default class Delegate extends View {
   }
 
   render(cx) {
-    const t = theme();
+    const t = steerTheme();
     const label = (s) => div().text_size(T.sm.size).text_color(t.muted).mb(S.xs + S.xxs).child(s);
     const row = (children) => h_flex().gap(S.xs + S.xxs).flex_wrap().children(children);
     const pick = (id, on, text, onClick, extra = {}) => chip(t, id, on, [div().child(text)], { onClick: (e, cx) => { onClick(e, cx); cx.notify(); }, ...extra });

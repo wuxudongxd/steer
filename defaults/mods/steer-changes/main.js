@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, terminals, exec, readTextFile, theme, settings } from "herdr";
-import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, repoRoot, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER } from "./kit.js";
+import { spaces, panes, focused, terminals, exec, readTextFile, settings } from "herdr";
+import { S, R as RAD, Z, T, icon, button, tid, mono, ago, repoStatus, repoRoot, refreshIfDue, watchRepo, sendToAgent, scrollY, panelShown, windowActive, FOOTER, steerTheme } from "./kit.js";
 
 const PAGE = "changes";
 
@@ -313,7 +313,7 @@ export default class Changes extends View {
     const shown = windowActive() && panelShown(PAGE);
     if (key() !== this.context?.key) { if (shown || !this.context) { this.refresh(cx); this.log = null; } }
     else this.refreshIfDue(cx);
-    const t = theme(), size = Math.min(settings().font_size ?? 13, 12.5);
+    const t = steerTheme(), size = Math.min(settings().font_size ?? 13, 12.5);
     const tab = this.tab ?? "uncommitted";
     // The log belongs to the scope shown: switching scope loads that one's.
     if (this.root !== this.logRoot) { this.logRoot = this.root; this.log = null; this.branchHere = null; this.loadBranch(cx); }
