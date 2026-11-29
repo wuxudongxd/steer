@@ -8214,9 +8214,14 @@ export default class Fill extends View {
         let (image, scale, mut grid) = shot(&mut cx);
         cx.update_window(window.into(), |view, _, cx| {
             let view = view.downcast::<super::AppWindow>().unwrap();
-            for (slot, copy) in &view.read(cx).copies {
+            let this = view.read(cx);
+            for (slot, copy) in &this.copies {
                 grid.push_str(&format!("\n{slot}: {} {:?}", copy.root.is_some(), copy.error));
             }
+            for n in this.chrome.walk() {
+                grid.push_str(&format!("\nnode {} {:?} bg {:?} at {:?}", n.id, n.content().map(|c| format!("{c:?}")), n.background.as_ref().map(|b| format!("{b:?}")), this.bounds.borrow().get(&n.id)));
+            }
+            grid.push_str(&format!("\noverlays {:?} core error {:?} layout {}", this.overlays.iter().map(|o| o.slot.clone()).collect::<Vec<_>>(), crate::update::core().error, this.layout_name));
         }).unwrap();
         let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
         assert!(green(at(60., 60.)), "the node fills the card: {:?}\n{}", at(60., 60.), grid);
