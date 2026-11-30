@@ -5283,7 +5283,7 @@ impl AppWindow {
                     let raise = o.id.clone();
                     let title = self.window_drag(div().absolute().top_0().left_0().right_0().h(settings::z(FILL_TITLE_BAR)), cx)
                         .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| this.drag_window(ev, window)));
-                    windows.push(div().absolute().inset_0().bg(c("canvas")).occlude().flex()
+                    windows.push(div().absolute().inset_0().when(!self.blur_applied, |d| d.bg(c("canvas"))).occlude().flex()
                         .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.raise_window(&raise, cx)))
                         .child(body).child(title).into_any_element())
                 }
@@ -6194,8 +6194,11 @@ impl Render for AppWindow {
             || window.is_window_hovered();
         let focused = self.focused_path(window, cx);
         let mut rendered_dividers = HashSet::new();
-        let tree = self.render_node(&self.chrome, &focused, None, Corners::default(), &mut rendered_dividers, cx);
-        let tree = self.window_frame(tree, window, cx);
+        let has_fill = self.overlays.iter().any(|o| o.kind == OverlayKind::Window && o.fill);
+        let tree = (!has_fill).then(|| {
+            let t = self.render_node(&self.chrome, &focused, None, Corners::default(), &mut rendered_dividers, cx);
+            self.window_frame(t, window, cx)
+        });
         let overlays = self.render_overlays(window.viewport_size(), &mut rendered_dividers, cx);
         // GPUI drops a removed handle without sending its hover-leave callback.
         self.divider_hover.retain(|key| rendered_dividers.contains(key));
@@ -6209,7 +6212,7 @@ impl Render for AppWindow {
             .key_context(key_context("Herdr", "layout", &self.layout_name))
             .size_full()
             .relative()
-            .bg(c("background"))
+            .when(!self.blur_applied, |d| d.bg(c("background")))
             .text_color(c("foreground"))
             .font_family(settings::get().ui_font_family.clone())
             .on_action(cx.listener(|this, a: &ShellAction, w, cx| {
@@ -6278,7 +6281,7 @@ impl Render for AppWindow {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.finish_divider_drag(window, cx);
             }))
-            .child(tree)
+            .children(tree)
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
