@@ -64,7 +64,18 @@ pub fn app_dir() -> PathBuf {
     env("STEER_HOME").or_else(|| env("HERDR_APP_HOME")).unwrap_or_else(|| env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("steer"))
 }
 
+/// Optional dev defaults folder (`$STEER_DEV_DIR`, e.g. `.../steer/defaults`).
+/// When set, Steer loads `mods/`, `layouts/`, and `themes/` directly from this
+/// source tree without overwriting or moving edits to `-edited`, enabling
+/// instant local UI iteration without rebuilding the binary.
+pub fn dev_dir() -> Option<PathBuf> {
+    std::env::var_os("STEER_DEV_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 pub fn mods_dir() -> PathBuf {
+    if let Some(d) = dev_dir().map(|d| d.join("mods")).filter(|d| d.is_dir()) {
+        return d;
+    }
     app_dir().join("mods")
 }
 
@@ -88,6 +99,9 @@ pub fn write_workspace() -> std::io::Result<()> {
         let file = frame_dir().join(path);
         std::fs::create_dir_all(file.parent().unwrap())?;
         std::fs::write(&file, bytes)?;
+    }
+    if dev_dir().is_some() {
+        return Ok(());
     }
     sync_defaults(&mods_dir(), &dir.join("installed.json"), DEFAULT_MODS)
 }

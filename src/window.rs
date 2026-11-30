@@ -181,15 +181,22 @@ fn key_context(name: &'static str, key: &'static str, value: &str) -> KeyContext
     context
 }
 
+fn layouts_dir() -> PathBuf {
+    if let Some(d) = mods::dev_dir().map(|d| d.join("layouts")).filter(|d| d.is_dir()) {
+        return d;
+    }
+    file("layouts")
+}
+
 fn layout_path(name: &str) -> PathBuf {
-    file(&format!("layouts/{name}.json"))
+    layouts_dir().join(format!("{name}.json"))
 }
 
 /// Layout names on disk, in order: main first, then the rest alphabetically.
 /// A layout whose mods are gone (Zen after the update) isn't offered;
 /// `layout.switch {name}` still reaches it.
 pub(crate) fn layout_names() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(file("layouts"))
+    let mut names: Vec<String> = std::fs::read_dir(layouts_dir())
         .into_iter()
         .flatten()
         .flatten()
@@ -255,6 +262,9 @@ fn missing_mods(name: &str) -> Vec<String> {
 }
 
 fn install_layouts() {
+    if mods::dev_dir().is_some() {
+        return;
+    }
     if let Err(e) = mods::sync_layouts(&mods::app_dir(), LAYOUTS) {
         tracing::warn!("cannot install layouts: {e}");
     }

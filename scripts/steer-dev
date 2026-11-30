@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Launch Steer against this repo's live defaults/ (mods, layouts, themes) with
+# zero Rust rebuilds and zero GitHub CI waiting.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+APP="${STEER_APP:-/Applications/Steer.app}"
+DEV_HOME="${STEER_HOME:-/var/tmp/steer-dev-live}"
+SESSION="${HC_SESSION:-steer-dev}"
+
+mkdir -p "$DEV_HOME"
+echo "Launching $APP with STEER_DEV_DIR=$REPO/defaults (STEER_HOME=$DEV_HOME, HC_SESSION=$SESSION)"
+open -g -n "$APP" \
+  --env "STEER_DEV_DIR=$REPO/defaults" \
+  --env "STEER_HOME=$DEV_HOME" \
+  --env "HC_SESSION=$SESSION" \
+  --env "PATH=$PATH"

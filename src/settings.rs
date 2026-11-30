@@ -117,6 +117,9 @@ struct ThemeFile {
 }
 
 fn theme_path(name: &str) -> std::path::PathBuf {
+    if let Some(d) = crate::mods::dev_dir().map(|d| d.join("themes")).filter(|d| d.is_dir()) {
+        return d.join(format!("{name}.json"));
+    }
     crate::mods::app_dir().join("themes").join(format!("{name}.json"))
 }
 
@@ -166,6 +169,9 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
 ];
 
 pub fn install_themes() {
+    if crate::mods::dev_dir().is_some() {
+        return;
+    }
     let _ = std::fs::create_dir_all(crate::mods::app_dir().join("themes"));
     for (name, text) in THEMES {
         install_theme(&theme_path(name), name, text);
