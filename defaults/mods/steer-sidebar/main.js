@@ -9,7 +9,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, panes, terminals, terminalRows, focused, exec, run, shared, setShared, openOverlay, setBadge, checking, props, nextCommand } from "herdr";
+import { spaces, agents, panes, terminals, terminalRows, focused, hc, exec, run, shared, setShared, openOverlay, setBadge, updates, checking, props, nextCommand } from "herdr";
 import { S, R, Z, T, icon, iconButton, button, tag, statusMark, WORD, ago, tid, mono, agentOf, highlight, searchBox, steerTheme } from "./kit.js";
 
 const WEEK = 7 * 86400000;
@@ -186,9 +186,13 @@ export default class Sidebar extends View {
   row(t, id, row, depth, onClick, { inbox = false } = {}) {
     const hint = inbox && row.status === "blocked" ? this.blockedHint(row.address) : null;
     const canClose = row.selected || (depth > 0 && row.status === "done");
-    const closeAct = depth > 0
-      ? () => row.address && run("terminal.kill", { terminal: row.address })
-      : () => row.tab?.id && run("tab.close", { tab: row.tab.id });
+    const closeAct = (cx) => {
+      if (depth === 0 && row.tab?.id) {
+        run("tab.close", { id: row.tab.id });
+      } else if (row.address) {
+        cx.spawn(async () => { await hc(["kill", row.address]).catch(() => null); });
+      }
+    };
     const main = h_flex().w_full().gap(S.sm).items_center()
       .when(depth > 0, (el) => el.child(div().flex_none().w(1).h(Z.row).bg(t.border).ml(-(S.sm + S.xxs)).mr(1)))
       .child(statusMark(t, row.status ?? "idle"))
@@ -198,7 +202,7 @@ export default class Sidebar extends View {
       .when(canClose, (el) => el.child(div().id(`close-${id}`).flex_none().w(18).h(18).rounded(R.sm).flex().items_center().justify_center()
         .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(depth > 0 ? "关闭子会话" : "关闭会话")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); closeAct(); })
+        .on_click((_e, cx) => { cx.stop_propagation(); closeAct(cx); })
         .child(icon("x", 11, t.dim))));
     if (!hint) {
       return h_flex().id(id).h(Z.row).pl(S.sm + depth * S.lg).pr(S.sm).rounded(R.md).items_center()
@@ -230,11 +234,7 @@ export default class Sidebar extends View {
         .child(div().truncate().child(g.name))
         .when(Boolean(g.machine), (el) => el.child(icon("server", 12, t.dim)).child(div().child(g.machine)))
         .child(div().flex_1())
-        .child(div().font_family(mono()).child(String(rows.length)))
-        .when(Boolean(g.folder && !g.machine), (el) => el.child(div().id(`new-group-${gi}`).flex_none().w(20).h(20).rounded(R.sm)
-          .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`在 ${g.name} 新建会话`)
-          .on_click(() => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520, props: { folder: g.folder } }))
-          .child(icon("plus", 12, t.dim)))));
+        .child(div().font_family(mono()).child(String(rows.length))));
       for (const r of rows) {
         out.push(this.row(t, `row-${r.tab.id}`, r, 0, () => this.open(r)));
         childRows(r.children, 1, `row-${r.tab.id}`);
@@ -347,6 +347,7 @@ export default class Sidebar extends View {
     const searching = Boolean(this.query);
     const list = searching || this.view() === "workspace" ? this.tree(t, groups) : this.inbox(t, groups);
 
+    const readyVer = !checking() ? updates?.()?.app?.ready : null;
     return v_flex().size_full()
       .child(searchBox(t, "search", this.search, this.searchFocused).mx(S.sm).mb(S.sm))
       .child(searching
@@ -358,7 +359,13 @@ export default class Sidebar extends View {
           .child(searching ? "没有匹配的会话" : this.view() === "inbox" ? "收件箱是空的" : "还没有会话")
           .when(!searching && this.view() !== "inbox", (el) => el.child(button(t, "empty-new", "新建会话", { iconName: "plus",
             onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520 }) })))]))
-      .child(h_flex().h(Z.header).px(S.sm).items_center()
-        .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay(SETTINGS("general")) })));
+      .child(h_flex().h(Z.header).px(S.sm).gap(S.sm).items_center()
+        .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay(SETTINGS("general")) }))
+        .when(Boolean(readyVer), (el) => el.child(h_flex().id("sidebar-update").h(Z.button - S.xs).px(S.sm).gap(S.xs).rounded(R.md).items_center()
+          .bg(t.selected).border_1().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
+          .text_size(T.xs.size).text_color(t.foreground).tooltip(`点击重启并更新到 v${readyVer}`)
+          .on_click(() => run("app.restart"))
+          .child(div().w(6).h(6).rounded(R.full).bg(t.done))
+          .child(`更新 v${readyVer}`))));
   }
 }

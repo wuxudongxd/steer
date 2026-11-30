@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version="${STEER_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 
 triple=${1:-}
 if [[ -n $triple ]]; then
@@ -54,9 +54,10 @@ for notice in LICENSE THIRD-PARTY-NOTICES; do
   [[ -s $notice ]] || { echo "package: $notice is missing or empty" >&2; exit 1; }
 done
 # Only release builds update themselves (src/update.rs).
-# Steer: no HERDR_APP_RELEASE. That flag turns on Herdr's own app updates,
-# telemetry and feedback endpoints, which must never reach a Steer build.
-cargo build --release --locked -p herdr-app -p steer-status ${triple:+--target "$triple"}
+# Steer: NEVER set HERDR_APP_RELEASE (Herdr's telemetry, feedback and R2
+# endpoints stay disabled at compile time). Instead set STEER_APP_RELEASE=1 so
+# Steer's packaged app checks Steer's own GitHub Releases (`latest.json`).
+STEER_APP_RELEASE=1 STEER_VERSION="$version" cargo build --release --locked -p herdr-app -p steer-status ${triple:+--target "$triple"}
 
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)

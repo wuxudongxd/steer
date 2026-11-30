@@ -165,7 +165,7 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        Some("-V" | "--version" | "version") => return println!("steer {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version" | "version") => return println!("steer {}", update::app_version()),
         Some(other) => {
             eprint!("steer: unknown argument {other:?}\n\n{HELP}");
             std::process::exit(2);

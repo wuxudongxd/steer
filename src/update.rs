@@ -69,12 +69,31 @@ fn target() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
+/// Steer's own release manifest (static GitHub Releases asset; zero API rate limit).
+const STEER_MANIFEST_URL: &str = "https://github.com/wuxudongxd/steer/releases/latest/download/latest.json";
+
+/// The running app's version (`STEER_VERSION` set by release builds, else `CARGO_PKG_VERSION`).
+pub const fn app_version() -> &'static str {
+    match option_env!("STEER_VERSION") {
+        Some(v) => v,
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn steer_release() -> bool {
+    option_env!("STEER_APP_RELEASE").is_some()
+}
+
 fn releases() -> String {
     std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
 }
 
 /// The version downloaded and waiting for a restart.
 static READY: Mutex<Option<String>> = Mutex::new(None);
+/// Last error from an app update check/download (cleared on next success).
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// True when the user explicitly clicked "Check now" (runs even if `updates.auto` is false).
+static MANUAL_CHECK: AtomicBool = AtomicBool::new(false);
 
 pub fn ready() -> Option<String> {
     READY.lock().unwrap().clone()
@@ -120,7 +139,7 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
 }
 
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    root().filter(|_| steer_release() || option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
 }
 
 /// A release build checks the core; a source build only when pointed at a test release server.
@@ -128,10 +147,20 @@ fn checks_core() -> bool {
     option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
 }
 
+/// Whether background automatic update checks are enabled (`steer.json` `updates.auto`, default true).
+fn auto_enabled() -> bool {
+    crate::steer::config().pointer("/updates/auto").and_then(serde_json::Value::as_bool) != Some(false)
+}
+
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
     serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
+        "app": {
+            "version": app_version(),
+            "ready": ready(),
+            "updates": checks_app().is_some(),
+            "error": LAST_ERROR.lock().unwrap().clone(),
+        },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
         "checked": *CHECKED.lock().unwrap(),
@@ -141,6 +170,7 @@ pub fn status() -> serde_json::Value {
 }
 
 pub fn check_now() {
+    MANUAL_CHECK.store(true, Ordering::Relaxed);
     if RUNNING.load(Ordering::Relaxed) {
         CHECKING.store(true, Ordering::Relaxed);
     }
@@ -163,22 +193,29 @@ pub fn start() {
         return;
     }
     RUNNING.store(true, Ordering::Relaxed);
-    CHECKING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
         sleep(Duration::from_secs(10));
         loop {
+            let manual = MANUAL_CHECK.swap(false, Ordering::Relaxed);
+            if !manual && !auto_enabled() {
+                CHECKING.store(false, Ordering::Relaxed);
+                sleep(EVERY);
+                continue;
+            }
             CHECKING.store(true, Ordering::Relaxed);
             let mut wait = EVERY;
             let mut succeeded = true;
             if let Some(root) = &app {
                 match check(root) {
                     Ok(found) => {
+                        *LAST_ERROR.lock().unwrap() = None;
                         if found.is_some() {
                             *READY.lock().unwrap() = found;
                         }
                     }
                     Err(e) => {
                         tracing::warn!("update check: {e}");
+                        *LAST_ERROR.lock().unwrap() = Some(e);
                         crate::telemetry::count("app_update_failed");
                         wait = RETRY;
                         succeeded = false;
@@ -267,15 +304,21 @@ fn check(root: &Path) -> Result<Option<String>, String> {
 }
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
-    let path = "app/latest.json";
-    let text = curl_text(&format!("{releases}/{path}"))?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
-    if !newer(version, env!("CARGO_PKG_VERSION")) {
+    let use_steer_github = steer_release() && std::env::var_os("HERDR_RELEASES_URL").is_none();
+    let manifest_url = if use_steer_github {
+        STEER_MANIFEST_URL.to_owned()
+    } else {
+        format!("{releases}/app/latest.json")
+    };
+    let text = curl_text(&manifest_url)?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("latest.json: {e}"))?;
+    let version = manifest["version"].as_str().ok_or("latest.json: no version")?;
+    if !newer(version, app_version()) {
         return Ok(None);
     }
     // Notes are optional: a missing feed must never hold up the update.
-    if !crate::update_notes::has(version)
+    if !use_steer_github
+        && !crate::update_notes::has(version)
         && let Ok(text) = curl_text(&format!("{releases}/app/{version}/changelog.md"))
     {
         crate::update_notes::cache(&text);
@@ -328,10 +371,11 @@ fn prepare_macos_bundle(app: &Path, signature: &std::process::Output) -> Result<
     if release_signature(signature.status.success(), &String::from_utf8_lossy(&signature.stderr))? {
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app))?;
     } else {
-        // Only known dev builds may change the plist and lose their signature.
+        // Only known dev/ad-hoc builds may change the plist and re-sign ad hoc.
         let home = std::env::var("HOME").unwrap_or_default();
         let path = format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
         let plist = app.join("Contents/Info.plist");
+        let _ = Command::new("/usr/libexec/PlistBuddy").arg("-c").arg("Delete :LSEnvironment:PATH").arg(&plist).output();
         run(Command::new("/usr/libexec/PlistBuddy").arg("-c").arg(format!("Add :LSEnvironment:PATH string {path}")).arg(&plist))?;
         run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(app))?;
     }
@@ -383,20 +427,22 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 
 fn exe_in(app: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        app.join("Contents/MacOS/Herdr")
+        let steer = app.join("Contents/MacOS/Steer");
+        if steer.is_file() { steer } else { app.join("Contents/MacOS/Herdr") }
     } else {
         app.join(format!("herdr-app{}", std::env::consts::EXE_SUFFIX))
     }
 }
 
-/// What `herdr-app --version` says in this folder or bundle (`0.2.0`).
+/// What `steer --version` / `herdr-app --version` says in this folder or bundle (`0.2.0`).
 fn version_of(app: &Path) -> Option<String> {
     let out = crate::spawn::command(exe_in(app)).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         return None;
     }
-    text.trim().strip_prefix("herdr-app ").map(str::to_owned)
+    let trimmed = text.trim();
+    trimmed.strip_prefix("steer ").or_else(|| trimmed.strip_prefix("herdr-app ")).map(str::to_owned)
 }
 
 /// `a` is a later version than `b` (semver; `0.2.0-rc.1` comes before `0.2.0`).
@@ -464,14 +510,14 @@ pub fn apply_on_startup() -> bool {
         // SAFETY: startup runs before any app threads. Do not leak the guard
         // into the core's environment and every terminal it later starts.
         unsafe { std::env::remove_var("HERDR_APP_UPDATE_EXPECTED") };
-        if expected != env!("CARGO_PKG_VERSION") {
-            tracing::warn!("update: relaunched as {}, expected {expected}; not retrying", env!("CARGO_PKG_VERSION"));
+        if expected != app_version() {
+            tracing::warn!("update: relaunched as {}, expected {expected}; not retrying", app_version());
         }
         return false;
     }
     let Some(root) = checks_app() else { return false };
     let staged = staged_version(&root);
-    let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
+    let Some(version) = startup_target(app_version(), staged.as_deref(), expected.as_deref()) else { return false };
     if swap(&root).is_err() {
         return false;
     }
@@ -485,7 +531,7 @@ pub fn apply_on_startup() -> bool {
 pub fn apply() -> std::io::Result<bool> {
     let Some(root) = root() else { return Ok(false) };
     let staged = staged_version(&root);
-    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, env!("CARGO_PKG_VERSION"))) {
+    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, app_version())) {
         return Ok(false);
     }
     swap(&root).map(|()| true)
@@ -547,7 +593,11 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     let Some(root) = root() else { return false };
     // LaunchServices need not preserve the startup guard or an isolated home.
     let open = if cfg!(target_os = "macos") {
-        if expected.is_some() { "exec \"$1/Contents/MacOS/Herdr\"" } else { "open \"$1\"" }
+        if expected.is_some() {
+            "if [ -x \"$1/Contents/MacOS/Steer\" ]; then exec \"$1/Contents/MacOS/Steer\"; else exec \"$1/Contents/MacOS/Herdr\"; fi"
+        } else {
+            "open \"$1\""
+        }
     } else {
         "exec \"$1/herdr-app\""
     };
@@ -590,6 +640,12 @@ fn marker() -> PathBuf {
 /// path. A core a package manager owns is left alone.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
     if std::fs::remove_file(marker()).is_err() {
+        return;
+    }
+    if let Some(root) = root() {
+        let _ = std::fs::remove_dir_all(beside(&root, ".old"));
+    }
+    if steer_release() && !checks_core() {
         return;
     }
     std::thread::spawn(move || {

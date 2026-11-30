@@ -484,6 +484,14 @@ fn split_args(s: &str) -> Result<Vec<String>, String> {
     shlex::split(s).ok_or_else(|| format!("unbalanced quotes in {s:?}"))
 }
 
+/// Whether an env var is a Claude Code nested-session marker that should be
+/// stripped when launching a fresh Steer session (must NOT strip 3P provider
+/// or tuning vars like `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+/// `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, etc.).
+fn is_nested_claude_env(k: &str) -> bool {
+    matches!(k, "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SSE_PORT" | "CLAUDE_CODE_SESSION_ID")
+}
+
 /// Runs `steer run ...`: replaces this process with the agent.
 pub fn run(args: &[String]) -> i32 {
     let Some(agent_arg) = args.first() else {
@@ -574,10 +582,11 @@ pub fn run(args: &[String]) -> i32 {
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }
-    // A session Steer starts is its own: nothing from the shell that started Steer.
+    // Strip only Claude Code's nested-session markers from the parent shell,
+    // preserving 3P / Bedrock / Vertex / custom CLAUDE_CODE_* configuration vars.
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy();
-        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") {
+        if is_nested_claude_env(&k) {
             cmd.env_remove(k.as_ref());
         }
     }
@@ -1018,6 +1027,25 @@ mod tests {
         let ok = launch_in("agy", None, false, &[], &opt_in, &home, None, None, &at).unwrap();
         assert!(has(&ok.args, ["--agent", "reviewer"]));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_nested_env_strip_preserves_3p_vars() {
+        for strip in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID"] {
+            assert!(is_nested_claude_env(strip), "should strip {strip}");
+        }
+        for keep in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CLAUDE_CODE_AUTO_MODE_SERVER",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+        ] {
+            assert!(!is_nested_claude_env(keep), "must preserve 3P var {keep}");
+        }
     }
 
     #[test]

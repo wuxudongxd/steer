@@ -7,7 +7,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, knownAgents, spaces, panes, settings, checking, nextCommand, setShared } from "herdr";
+import { props, closeOverlay, appHome, home, readTextFile, writeTextFile, exec, run, knownAgents, spaces, panes, settings, updates, checking, nextCommand, setShared } from "herdr";
 import { S, R, Z, T, AGENTS as KNOWN, icon, button, mono, letterTile, agentChip, searchBox, tilde, CONFIG_REV, watchLoop, steerTheme } from "./kit.js";
 
 const PAGES = [
@@ -139,6 +139,8 @@ export default class Settings extends View {
     if (!changed) return false;
     this.error = brokenMsg;
     for (const a of AGENTS) {
+      const p = this.inputs[`path.${a.key}`];
+      if (p) p.set_value(String(get(this.files.steer.obj, `agents.${a.key}.path`) ?? ""));
       const m = this.inputs[`model.${a.key}`];
       if (m) m.set_value(String(get(this.files.steer.obj, `agents.${a.key}.model`) ?? ""));
       const ar = this.inputs[`args.${a.key}`];
@@ -172,6 +174,7 @@ export default class Settings extends View {
 
   makeInputs() {
     for (const a of AGENTS) {
+      if (!a.pin_gate_required) this.inputs[`path.${a.key}`] = this.field("steer", `agents.${a.key}.path`, "留空从 PATH 查找");
       this.inputs[`model.${a.key}`] = this.field("steer", `agents.${a.key}.model`, "CLI 自己的默认");
       this.inputs[`args.${a.key}`] = this.field("steer", `agents.${a.key}.args`, "例如 --yolo");
     }
@@ -321,6 +324,28 @@ export default class Settings extends View {
             ? this.seg(t, "editor", this.editors.map((e) => [e, e.replace("Visual Studio Code", "VS Code")]), st.projects?.editor ?? (this.editors.includes("Visual Studio Code") ? "Visual Studio Code" : this.editors[0]), ch("steer", "projects.editor"))
             : this.value(t, "没有找到编辑器") },
         ] },
+        (() => {
+          const u = updates?.() ?? {};
+          const ver = u.app?.version ? `v${u.app.version}` : (this.version || "—");
+          const ready = u.app?.ready;
+          const desc = ready
+            ? `新版本 v${ready} 已下载就绪，重启即可生效`
+            : u.checking
+              ? "正在检查 GitHub Releases 更新…"
+              : u.app?.error
+                ? `检查失败：${u.app.error}`
+                : u.checked
+                  ? "已是最新版本"
+                  : u.app?.updates
+                    ? "从 GitHub Releases 自动检查并校验 sha256"
+                    : "本地源码构建，未启用自动更新";
+          return { title: "版本与更新", rows: [
+            { title: `Steer ${ver}`, desc, control: ready
+              ? button(t, "restart-update", `重启并更新到 v${ready}`, { primary: true, onClick: () => run("app.restart") })
+              : button(t, "check-update", u.checking ? "正在检查…" : "检查更新", { disabled: Boolean(u.checking) || !u.app?.updates, onClick: (_e, cx) => { run("app.check_updates"); cx.notify(); } }) },
+            { title: "自动检查并下载更新", desc: "启动后与每小时静默检查新版本，不打断运行中的终端", control: this.toggle(t, "auto-update", st.updates?.auto !== false, (v, cx) => this.change("steer", "updates.auto", v ? null : false, cx)) },
+          ] };
+        })(),
       ];
     }
     if (page === "agent") {
@@ -337,7 +362,9 @@ export default class Settings extends View {
             control: f?.installed ? div().flex_none().text_size(T.sm.size).text_color(t.muted).child(x.line) : div() };
         }) },
         { title: a.name, head: this.seg(t, "which", AGENTS.map((x) => [x.key, x.name]), a.key, (v, cx) => { this.agentKey = v; cx.notify(); }), rows: [
-          ...(a.pin_gate_required ? [{ title: "启动路径", desc: "固定走 PinGate 脚本（127.0.0.1:17899），系统直连 agy 不可选", control: this.value(t, "~/.local/bin/agy") }] : []),
+          a.pin_gate_required
+            ? { title: "启动路径", desc: "固定走 PinGate 脚本（127.0.0.1:17899），系统直连 agy 不可选", control: this.value(t, "~/.local/bin/agy") }
+            : { title: "启动路径", desc: "留空从 PATH 查找；多版本或 3P 包装脚本可填绝对路径", control: this.input(t, `path.${a.key}`) },
           { title: "默认模型", desc: "留空用 CLI 自己的默认", control: this.input(t, `model.${a.key}`) },
           ...(a.supports_effort ? [{ title: "默认努力程度", control: this.seg(t, `effort-${a.key}`, [["", "默认"], ["low", "low"], ["medium", "medium"], ["high", "high"]], cfg.effort ?? "", (v, cx) => this.change("steer", `agents.${a.key}.effort`, v, cx)) }] : []),
           { title: "额外启动参数", desc: "每次启动都附加", control: this.input(t, `args.${a.key}`) },

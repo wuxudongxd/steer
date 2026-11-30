@@ -116,7 +116,11 @@ jobs:
         run: scripts/ci-sources restore
       # One release build serves both: the package, then checking the mods with it.
       - name: Package Steer.app
-        run: scripts/package
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/steer-v* ]]; then
+            export STEER_VERSION="${GITHUB_REF_NAME#steer-v}"
+          fi
+          scripts/package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: steer-macos-aarch64
@@ -167,6 +171,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/steer-macos-aarch64.tar.gz \
-            --repo "$GITHUB_REPOSITORY" --title "Steer ${TAG#steer-v}" \
+          VERSION="${TAG#steer-v}"
+          SHA256=$(sha256sum dist/steer-macos-aarch64.tar.gz | cut -d' ' -f1)
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/steer-macos-aarch64.tar.gz"
+          printf '{"version":"%s","targets":{"macos-aarch64":{"url":"%s","sha256":"%s"}}}\n' "$VERSION" "$URL" "$SHA256" > dist/latest.json
+          gh release create "$TAG" dist/steer-macos-aarch64.tar.gz dist/latest.json \
+            --repo "$GITHUB_REPOSITORY" --title "Steer ${VERSION}" \
             --notes "Steer.app for Apple Silicon (ad hoc signed: right-click → Open the first time)."
