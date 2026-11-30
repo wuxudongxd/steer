@@ -398,10 +398,12 @@ export default class Info extends View {
   sharedContext(t, ctx) {
     if (!ctx.cwd) return null;
     const entries = this.ctxBoard[ctx.cwd] ?? [];
+    const pill = (text) => div().flex_none().px(S.xs + S.xxs).h(16).rounded(R.sm).bg(t.hover).border_1().border_color(t.border)
+      .flex().items_center().font_family(mono()).text_size(T.xs.size).text_color(t.muted).child(text);
     const header = h_flex().h(Z.row - S.xxs).items_center().justify_between().gap(S.sm)
       .child(h_flex().items_center().gap(S.xs)
         .child(div().text_size(T.md.size).font_medium().text_color(t.foreground).child("共享上下文"))
-        .when(entries.length > 0, (el) => el.child(tag(t, String(entries.length)))))
+        .when(entries.length > 0, (el) => el.child(pill(String(entries.length)))))
       .when(entries.length > 0, (el) => el.child(
         div().id("ctx-clear").text_size(T.sm.size).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => cx.spawn(async (cx) => {
@@ -422,7 +424,7 @@ export default class Info extends View {
         .child(h_flex().items_center().justify_between().gap(S.xs)
           .child(h_flex().min_w(0).items_center().gap(S.xs)
             .child(div().min_w(0).truncate().font_family(mono()).text_size(T.sm.size).font_medium().text_color(t.foreground).child(e.key))
-            .child(tag(t, e.author || "user")))
+            .child(pill(e.author || "user")))
           .child(div().id(`ctx-rm-${idx}`).flex_none().w(18).h(18).rounded(R.sm).flex().items_center().justify_center()
             .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("删除条目")
             .on_click((_ev, cx) => cx.spawn(async (cx) => {
