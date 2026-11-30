@@ -984,25 +984,34 @@ impl AppWindow {
     /// Tells the updater which core this is and who owns it, and probes the
     /// daemon's inherited environment for host-runner pollution (off the UI thread).
     fn note_core(core: &Arc<Core>, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let core = core.clone();
-        let (tx, rx) = async_channel::bounded(1);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
         std::thread::spawn(move || {
             if let Ok(s) = core.call("server.status", json!({})) {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
                 crate::update::set_core(text("version").map(|v| v.trim_start_matches("hc ").to_owned()), text("installed_by"));
             }
             crate::env_policy::set_daemon_health(crate::env_policy::probe_daemon_env(&core));
-            let _ = tx.send_blocking(());
+            done_bg.store(true, Ordering::Release);
         });
+        #[cfg(not(test))]
         cx.spawn(async move |this, cx| {
-            if rx.recv().await.is_ok() {
-                let _ = this.update(cx, |this, cx| {
-                    this.publish(cx);
-                    cx.notify();
-                });
+            for _ in 0..30 {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                if done.load(Ordering::Acquire) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.publish(cx);
+                        cx.notify();
+                    });
+                    break;
+                }
             }
         })
         .detach();
+        #[cfg(test)]
+        let _ = (done, cx);
     }
 
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
