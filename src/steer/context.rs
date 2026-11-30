@@ -73,6 +73,9 @@ pub fn load(app_dir: &Path, cwd: &Path) -> ContextBoard {
 
 pub fn save(app_dir: &Path, cwd: &Path, board: &ContextBoard) -> std::io::Result<PathBuf> {
     let (_, path) = board_path(app_dir, cwd);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let text = serde_json::to_string_pretty(board).unwrap_or_else(|_| "{}".into()) + "\n";
     crate::persist::write_atomic(&path, text.as_bytes())?;
     Ok(path)

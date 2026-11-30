@@ -247,6 +247,10 @@ pub fn review_cli_in(app_dir: &Path, args: &[String]) -> i32 {
     let pack = collect_context_pack(app_dir, &cwd, base.as_deref());
     let brief_md = format_review_brief(&pack, parent.as_deref(), base.as_deref(), focus.as_deref());
     let briefs_dir = app_dir.join("briefs");
+    if let Err(e) = std::fs::create_dir_all(&briefs_dir) {
+        eprintln!("steer review: cannot create briefs dir: {e}");
+        return 1;
+    }
     let brief_path = briefs_dir.join(format!("review-{}.md", now_secs()));
     if let Err(e) = crate::persist::write_atomic(&brief_path, brief_md.as_bytes()) {
         eprintln!("steer review: cannot write brief: {e}");
