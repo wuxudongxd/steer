@@ -6,6 +6,7 @@ mod bench;
 mod commands;
 mod control;
 mod core_bin;
+mod env_policy;
 mod files;
 mod hc;
 mod keys;

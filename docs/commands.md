@@ -566,6 +566,12 @@ Update herdr-core to its latest release of this generation; terminals keep runni
 
 No arguments.
 
+## `app.restart_core_clean`
+
+Restart herdr-core with a clean environment; terminals keep running.
+
+No arguments.
+
 ## `app.reset`
 
 The escape hatch: set the shown layout and keys aside, back to the default screen.

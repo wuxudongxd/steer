@@ -251,8 +251,7 @@ pub fn rules_cli(args: &[String]) -> i32 {
             0
         }
         [flag, t] if flag == "--send" => {
-            let hc = crate::core_bin::path();
-            let mut get = std::process::Command::new(&hc);
+            let mut get = crate::env_policy::hc_command();
             get.args(["get", t, "--json"]);
             let Some(d) = output_within(get, std::time::Duration::from_secs(2)).and_then(|o| serde_json::from_slice::<Value>(&o).ok()) else {
                 eprintln!("steer rules: cannot read terminal {t}");
@@ -263,7 +262,7 @@ pub fn rules_cli(args: &[String]) -> i32 {
                 return 1;
             }
             let message = rules_message(&cfg, t);
-            match std::process::Command::new(&hc).args(["send", t.as_str(), message.as_str()]).output() {
+            match crate::env_policy::hc_command().args(["send", t.as_str(), message.as_str()]).output() {
                 Ok(o) if o.status.success() => 0,
                 Ok(o) => {
                     eprintln!("steer rules: hc send {t}: {}", String::from_utf8_lossy(&o.stderr).trim());
@@ -346,7 +345,7 @@ pub fn launch(agent: &str, task: Option<&str>, child: bool, extra: &[String], cf
 /// The terminal that started this one (`hc get <terminal> --json`'s `parent`),
 /// waiting on the core at most a second.
 fn parent_of(terminal: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new(crate::core_bin::path());
+    let mut cmd = crate::env_policy::hc_command();
     cmd.args(["get", terminal, "--json"]);
     let v: Value = serde_json::from_slice(&output_within(cmd, std::time::Duration::from_secs(1))?).ok()?;
     v.get("parent").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)
@@ -408,6 +407,7 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         Some(s) => split_args(s).map_err(|e| format!("agents.{agent}.args: {e}"))?,
         None => Vec::new(),
     };
+    let user_env = parse_agent_env(&agent_cfg, agent)?;
     let ctx = adapters::LaunchContext {
         task,
         extra,
@@ -421,9 +421,33 @@ fn launch_in(agent: &str, task: Option<&str>, child: bool, extra: &[String], cfg
         status_command: &status,
         user_args,
     };
-    let launch = adapter.build_launch(&ctx)?;
+    let mut launch = adapter.build_launch(&ctx)?;
+    // User-configured `agents.<name>.env` is appended after adapter env so
+    // explicit user overrides always have highest priority.
+    launch.env.extend(user_env);
     refuse_unpinned_agy(&launch.program, &pinned)?;
     Ok(launch)
+}
+
+/// Parses optional `agents.<name>.env` (`{ "KEY": "VALUE", ... }`).
+fn parse_agent_env(agent_cfg: &Value, agent: &str) -> Result<Vec<(String, std::ffi::OsString)>, String> {
+    let Some(raw) = agent_cfg.get("env").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = raw.as_object() else {
+        return Err(format!("agents.{agent}.env: expected a JSON object of string values"));
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        if k.trim().is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(format!("agents.{agent}.env: invalid variable name {k:?}"));
+        }
+        let Some(s) = v.as_str() else {
+            return Err(format!("agents.{agent}.env.{k}: expected a string value"));
+        };
+        out.push((k.clone(), std::ffi::OsString::from(s)));
+    }
+    Ok(out)
 }
 
 /// Antigravity only through PinGate's script: a program (an `agents.<x>.path`,
@@ -484,12 +508,9 @@ fn split_args(s: &str) -> Result<Vec<String>, String> {
     shlex::split(s).ok_or_else(|| format!("unbalanced quotes in {s:?}"))
 }
 
-/// Whether an env var is a Claude Code nested-session marker that should be
-/// stripped when launching a fresh Steer session (must NOT strip 3P provider
-/// or tuning vars like `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
-/// `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, etc.).
+#[cfg(test)]
 fn is_nested_claude_env(k: &str) -> bool {
-    matches!(k, "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SSE_PORT" | "CLAUDE_CODE_SESSION_ID")
+    crate::env_policy::is_nested_claude_env(k)
 }
 
 /// Runs `steer run ...`: replaces this process with the agent.
@@ -578,17 +599,13 @@ pub fn run(args: &[String]) -> i32 {
     });
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
-    // Only this agent's process (droid's PATH with its two scripts first).
+    // Defense 3: strip host-runner nesting markers and interactive color
+    // suppression FIRST, then apply adapter env and explicit `agents.<x>.env`
+    // so user overrides always win.
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout()) || terminal.is_some();
+    crate::env_policy::sanitize_for_agent(&mut cmd, interactive);
     for (k, v) in &launch.env {
         cmd.env(k, v);
-    }
-    // Strip only Claude Code's nested-session markers from the parent shell,
-    // preserving 3P / Bedrock / Vertex / custom CLAUDE_CODE_* configuration vars.
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
-        if is_nested_claude_env(&k) {
-            cmd.env_remove(k.as_ref());
-        }
     }
     // The agent replaces this process; a detached watcher ends its segment
     // when it exits with its shell still there (the person quit it).
@@ -1046,6 +1063,32 @@ mod tests {
         ] {
             assert!(!is_nested_claude_env(keep), "must preserve 3P var {keep}");
         }
+    }
+
+    #[test]
+    fn agent_env_config_applies_and_validates() {
+        let home = scratch("agent-env");
+        let cfg = json!({
+            "agents": {
+                "claude": {
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                        "NO_COLOR": "1"
+                    }
+                }
+            }
+        });
+        let l = launch("claude", None, false, &[], &cfg, &home, None, None).unwrap();
+        assert!(l.env.iter().any(|(k, v)| k == "ANTHROPIC_BASE_URL" && v == "http://127.0.0.1:3425"));
+        assert!(l.env.iter().any(|(k, v)| k == "NO_COLOR" && v == "1"));
+
+        let bad_type = json!({"agents": {"claude": {"env": ["NO_COLOR=1"]}}});
+        assert!(launch("claude", None, false, &[], &bad_type, &home, None, None).is_err());
+
+        let bad_val = json!({"agents": {"claude": {"env": {"NO_COLOR": 1}}}});
+        assert!(launch("claude", None, false, &[], &bad_val, &home, None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

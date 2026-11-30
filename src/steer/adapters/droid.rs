@@ -61,7 +61,8 @@ impl AgentAdapter for Adapter {
         // on unless false).
         if cfg!(unix) && ctx.agent_cfg.get("quiet_polls").and_then(Value::as_bool) != Some(false) {
             let dir = droid_bin(ctx.app_home)?;
-            env.push(("PATH".into(), path_with_first(&dir, std::env::var_os("PATH"))));
+            let clean_path = std::env::var_os("PATH").map(|p| crate::env_policy::filter_path(&p));
+            env.push(("PATH".into(), path_with_first(&dir, clean_path)));
         }
         args.extend(["--append-system-prompt".into(), ctx.rules.to_owned()]);
         match ctx.resume {

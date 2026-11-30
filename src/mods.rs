@@ -923,8 +923,15 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
 pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
     use std::io::Read;
     // The core may have no `hc` link beside it (a Windows zip has only herdr-core.exe).
-    let program = if command == "hc" { crate::core_bin::path() } else { PathBuf::from(command) };
-    let mut child = crate::spawn::detached_command(program)
+    // Route any `hc` invocation through the clean daemon env boundary so an
+    // auto-started core never inherits host-runner pollution.
+    let is_core = command == "hc" || std::path::Path::new(command) == crate::core_bin::path();
+    let mut cmd = if is_core {
+        crate::env_policy::hc_detached_command()
+    } else {
+        crate::spawn::detached_command(PathBuf::from(command))
+    };
+    let mut child = cmd
         .args(args)
         .current_dir(cwd.map(PathBuf::from).unwrap_or_else(home))
         .stdin(Stdio::null())

@@ -981,7 +981,8 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
-    /// Tells the updater which core this is and who owns it (off the UI thread).
+    /// Tells the updater which core this is and who owns it, and probes the
+    /// daemon's inherited environment for host-runner pollution (off the UI thread).
     fn note_core(core: &Arc<Core>) {
         let core = core.clone();
         std::thread::spawn(move || {
@@ -989,6 +990,7 @@ impl AppWindow {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
                 crate::update::set_core(text("version").map(|v| v.trim_start_matches("hc ").to_owned()), text("installed_by"));
             }
+            crate::env_policy::set_daemon_health(crate::env_policy::probe_daemon_env(&core));
         });
     }
 
@@ -3956,6 +3958,14 @@ impl AppWindow {
                 }
                 crate::update::update_core();
             }
+            "app.restart_core_clean" => {
+                let core = self.core.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::env_policy::restart_core_clean(&core) {
+                        tracing::warn!("app.restart_core_clean failed: {e:#}");
+                    }
+                });
+            }
             "app.help" => {
                 if self.overlays.iter().any(|o| o.id == "help") {
                     self.close_overlay("help", window, cx);
@@ -4462,6 +4472,7 @@ impl AppWindow {
                     Some(_) => Some("layout".to_owned()),
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
+                "core_env": crate::env_policy::daemon_health_json(),
                 "errors": errors,
             });
         }
