@@ -501,6 +501,9 @@ pub struct Person {
     /// A draggable scroll position thumb at a terminal pane's right edge.
     #[serde(skip_serializing_if = "is_true")]
     pub pane_scrollbars: bool,
+    /// Frosted-glass translucency on the outer frame and sidebar (main terminal stays opaque).
+    #[serde(skip_serializing_if = "is_true")]
+    pub sidebar_blur: bool,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
     /// Unset: Steer's `MINIMUM_CONTRAST`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,6 +575,7 @@ impl Default for Person {
             clipboard_write: true,
             copy_on_select: true,
             pane_scrollbars: true,
+            sidebar_blur: true,
             minimum_contrast: None,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
@@ -614,6 +618,8 @@ pub struct Settings {
     pub colors: BTreeMap<String, String>,
     /// A draggable scroll position thumb at a terminal pane's right edge.
     pub pane_scrollbars: bool,
+    /// Frosted-glass translucency on the outer frame and sidebar (main terminal stays opaque).
+    pub sidebar_blur: bool,
     /// Space between a terminal's edge and its text, in px: [x, y].
     pub terminal_padding: [f32; 2],
     /// 0..1: below 1, what's behind a terminal shows through.
@@ -670,6 +676,7 @@ impl Default for Settings {
             dark: true,
             colors: BTreeMap::new(),
             pane_scrollbars: true,
+            sidebar_blur: true,
             terminal_padding: [10.0, 6.0],
             terminal_opacity: 1.0,
             clipboard_write: true,
@@ -714,6 +721,7 @@ impl Settings {
             dark,
             colors,
             pane_scrollbars: person.pane_scrollbars,
+            sidebar_blur: person.sidebar_blur,
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
@@ -913,7 +921,10 @@ pub fn set(s: Settings) -> bool {
         // have new colors under the same name.
         let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| (GRAPHITE.clone(), BTreeMap::new()));
         colors.extend(s.colors.clone());
-        let theme = resolve(&p, &colors);
+        let mut theme = resolve(&p, &colors);
+        if s.sidebar_blur {
+            apply_sidebar_blur(&mut theme, s.dark);
+        }
         if *c.borrow().0 == s && *c.borrow().1 == theme {
             return false;
         }
@@ -921,6 +932,21 @@ pub fn set(s: Settings) -> bool {
         *c.borrow_mut() = (Rc::new(s), Rc::new(theme));
         true
     })
+}
+
+/// Applies balanced frosted-glass translucency (`0.68` light / `0.62` dark) to
+/// the outer `canvas` / `chrome` backdrop while keeping `surface` and
+/// `background` (the main terminal card) 100% opaque.
+fn apply_sidebar_blur(theme: &mut Theme, dark: bool) {
+    let alpha = if dark { "9e" } else { "ad" };
+    for key in ["canvas", "chrome"] {
+        if let Some(val) = theme.get_mut(key) {
+            let trimmed = val.trim();
+            if trimmed.starts_with('#') && trimmed.len() == 7 {
+                *val = format!("{trimmed}{alpha}");
+            }
+        }
+    }
 }
 
 /// The zoom a first start picks: the system's text size (GNOME's large text,
@@ -1288,6 +1314,23 @@ mod tests {
         let clicks = crate::layout_sync::State { theme: Some(ThemeChoice::One("ink".into())), ..Default::default() };
         clicks.apply(&mut win98);
         assert_eq!(Settings::compose(&person, &win98.look, true).theme, "ink");
+    }
+
+    #[test]
+    fn sidebar_blur_keeps_terminal_surface_opaque() {
+        let mut light = resolve(&PAPER, &BTreeMap::new());
+        let orig_surface = light["surface"].clone();
+        let orig_bg = light["background"].clone();
+        apply_sidebar_blur(&mut light, false);
+        assert!(light["canvas"].ends_with("ad") && light["canvas"].len() == 9);
+        assert_eq!(light["surface"], orig_surface);
+        assert_eq!(light["background"], orig_bg);
+
+        let mut dark = resolve(&GRAPHITE, &BTreeMap::new());
+        apply_sidebar_blur(&mut dark, true);
+        assert!(dark["canvas"].ends_with("9e") && dark["canvas"].len() == 9);
+        assert_eq!(dark["surface"].len(), 7);
+        assert_eq!(dark["background"].len(), 7);
     }
 
     /// The guide agents read (written to the home folder) explains every

@@ -2,6 +2,7 @@
   "id": "root",
   "type": "row",
   "titlebar": "none",
+  "window_blur": true,
   "traffic_lights": [20, 22],
   "background": "canvas",
   "padding": 8,

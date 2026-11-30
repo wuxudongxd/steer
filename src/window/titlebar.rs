@@ -64,7 +64,7 @@ impl AppWindow {
 
     /// The root's `window_blur`: frosted glass behind the window, else opaque.
     pub(super) fn apply_blur(&mut self, window: &mut Window) {
-        let want = self.chrome.window_blur;
+        let want = self.chrome.window_blur && crate::settings::get().sidebar_blur;
         if self.blur_applied == want {
             return;
         }

@@ -15,6 +15,8 @@
 //! metadata live behind [`adapters::AgentAdapter`] in `src/steer/adapters/`.
 
 pub mod adapters;
+pub mod context;
+pub mod prompts;
 
 use serde_json::Value;
 use std::io::Read;
@@ -264,6 +266,7 @@ pub fn rules(cfg: &Value, me: Option<&str>) -> String {
         });
     }
     out.push("用户也可能在 Steer 里直接给你派子 Agent，它们同样会用 hc send 向你汇报；照常接收，汇总进你的工作。".to_owned());
+    out.push(format!("协作原语：用 `{shim} context ls` / `{shim} context set <k> <v>` 读写当前工作区共享上下文板；用 `{shim} review [--to <agent>]` 发起跨模型只读审查；用 `{shim} handoff --to <agent> [--note \"...\"]` 将当前会话交接给另一模型。"));
     out.join("\n")
 }
 
@@ -335,6 +338,8 @@ pub fn child_rules(cfg: &Value, parent: Option<&str>) -> String {
     if let Some(p) = parent.filter(|p| !p.is_empty()) {
         out.push(format!("完成或受阻时用 hc send {p} 向主 Agent 汇报（直接写 {p}，不用再查）。"));
     }
+    let shim = shim();
+    out.push(format!("可用 `{shim} context ls` 读取工作区共享契约，关键结论用 `{shim} context set <k> <v>` 写回。"));
     out.join("\n")
 }
 
@@ -628,10 +633,11 @@ pub fn run(args: &[String]) -> i32 {
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args);
     // Defense 3: strip host-runner nesting markers and interactive color
-    // suppression FIRST, then apply adapter env and explicit `agents.<x>.env`
-    // so user overrides always win.
+    // suppression FIRST, then apply Steer session identity, adapter env and
+    // explicit `agents.<x>.env` so user overrides always win.
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout()) || terminal.is_some();
     crate::env_policy::sanitize_for_agent(&mut cmd, interactive);
+    cmd.env("STEER_AGENT", agent);
     for (k, v) in &launch.env {
         cmd.env(k, v);
     }

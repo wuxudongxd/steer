@@ -762,6 +762,9 @@ What's about the user, never a look:
 
 - `zoom` scales the whole app: terminals, mods, the layout's px sizes
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
+- `sidebar_blur`: frosted-glass translucency on the outer frame and sidebar
+  when the layout enables `window_blur` (default `true`; main terminal stays
+  opaque). Set `false` for a solid sidebar.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
   it, Steer plays a sound. Only an agent that needs them (待确认) also

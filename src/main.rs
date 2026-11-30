@@ -63,7 +63,9 @@ Usage:
   steer run <agent> [--task TEXT]  start claude, codex, agy, droid or devin as a Steer session
   steer rules [--send <terminal>]  the collaboration rules a main session starts with; --send types them to that agent
   steer history <terminal>         the whole conversation of a session, as Markdown
-  steer handoff <terminal> <agent> same session, the next agent: it reads all of it first
+  steer handoff <terminal> <agent> same session, the next agent: it reads all of it first (or `--to <agent>` inside a terminal)
+  steer review [--to <agent>]      launch a read-only cross-model review child with a ContextPack brief
+  steer context <ls|get|set|rm>    read/write the workspace shared context board
   steer resume [--auto]            agents lost with their shell (reboot, core crash) start again on their own conversation
   steer --skill                    Agent Skill: driving the window, and where hc fits
   steer --version                  the version
@@ -154,6 +156,12 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("handoff") {
         std::process::exit(archive::handoff(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("review") {
+        std::process::exit(steer::prompts::review_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("context") {
+        std::process::exit(steer::context::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("rules") {
         std::process::exit(steer::rules_cli(&args[2..]));

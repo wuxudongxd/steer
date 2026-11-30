@@ -309,6 +309,7 @@ export default class Settings extends View {
       return [
         { title: "外观与提示", rows: [
           { title: "主题", desc: "跟随系统时随 macOS 的浅色 / 深色自动切换", control: this.seg(t, "appearance", [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]], pr.appearance ?? "system", (v, cx) => this.change("prefs", "appearance", v === "system" ? null : v, cx)) },
+          { title: "侧栏毛玻璃", desc: "仅左侧栏与外框启用半透明毛玻璃，主体终端保持实色不透明", control: this.toggle(t, "sidebar-blur", pr.sidebar_blur !== false, (v, cx) => this.change("prefs", "sidebar_blur", v ? null : false, cx)) },
           { title: "提示音", desc: "Agent 待确认、或在你没看着时完成，播放提示音", control: this.toggle(t, "sounds", pr.sounds?.enabled !== false, (v, cx) => this.change("prefs", "sounds.enabled", v, cx)) },
         ] },
         { title: "终端", rows: [

@@ -19,7 +19,7 @@ import { focused, panes, agents, terminals, spaces, shared, setShared, exec, hc,
 import { S, R, Z, T, icon, button, iconButton, tag, statusMark, WORD, tid, mono, agentOf, agentByKey, readJson, steerJson, CONFIG_REV,
   gitDirs, headBranch, touchesRefs, watchLoop, windowActive, panelShown, scrollY, tilde, FOOTER, noAgentIn, isSteerWorktree, cleanupWorktree, steerTheme } from "./kit.js";
 
-const PARTS = ["status", "segs", "git", "rules"];
+const PARTS = ["status", "segs", "git", "rules", "context"];
 // Sessions told the collaboration rules on demand: terminal@segment start -> when.
 const RULES_SENT = "steer.rules.sent";
 // These agents start without Steer's rules (no flag to add them for one session): send them on demand.
@@ -54,6 +54,7 @@ export default class Info extends View {
     this.bases = new Map(); // cwd \0 branch -> base | null
     this.rules = null; this.rulesText = undefined; this.rulesBroken = false;
     this.segs = {};   // terminal -> its agent segments (sessions/<t>/segments.json)
+    this.ctxBoard = {}; // cwd -> ContextEntry[]
     this.menu = false; this.menuClosedAt = 0;
     this.confirmKill = null;
     this.key = null; this.rev = undefined;
@@ -123,6 +124,16 @@ export default class Info extends View {
       if (same(g, this.git[ctx.cwd])) return false;
       this.git[ctx.cwd] = g; return true;
     }
+    if (part === "context") {
+      if (!ctx.cwd) return false;
+      const r = await exec("steer", ["context", "ls", "--json", "--cwd", ctx.cwd]).catch(() => null);
+      let entries = [];
+      if (r?.code === 0 && r.stdout) {
+        try { entries = JSON.parse(r.stdout)?.entries ?? []; } catch { entries = []; }
+      }
+      if (same(entries, this.ctxBoard[ctx.cwd])) return false;
+      this.ctxBoard[ctx.cwd] = entries; return true;
+    }
     // rules: steer.json, re-read when it may have changed (compare the text).
     const { value: cfg, broken, text } = await readJson(steerJson(), {});
     if (text === this.rulesText && this.rules !== null) return false;
@@ -153,10 +164,10 @@ export default class Info extends View {
     if (checking() || (this.fileWatches && !this.fileWatches.some((w) => w.failed))) return;
     for (const w of this.fileWatches ?? []) w.stop();
     this.fileWatches = [];
-    const status = `${appHome()}/run/status`, sessions = `${appHome()}/sessions`;
+    const status = `${appHome()}/run/status`, sessions = `${appHome()}/sessions`, ctxDir = `${appHome()}/context`;
     const watches = this.fileWatches;
     cx.spawn(async (cx) => {
-      await exec("mkdir", ["-p", status, sessions]).catch(() => null);
+      await exec("mkdir", ["-p", status, sessions, ctxDir]).catch(() => null);
       if (this.fileWatches !== watches) return;
       watches.push(watchLoop(cx, status, (paths, cx) => {
         const a = this.context().address;
@@ -165,6 +176,9 @@ export default class Info extends View {
       watches.push(watchLoop(cx, sessions, (paths, cx) => {
         const a = this.context().address;
         if (a && paths.some((p) => p === sessions || p.endsWith("/sessions") || p.endsWith(`/${fileOf(a)}/segments.json`))) this.refresh(cx, ["segs"]);
+      }));
+      watches.push(watchLoop(cx, ctxDir, (_paths, cx) => {
+        this.refresh(cx, ["context"]);
       }));
     });
   }
@@ -381,6 +395,44 @@ export default class Info extends View {
     ]);
   }
 
+  sharedContext(t, ctx) {
+    if (!ctx.cwd) return null;
+    const entries = this.ctxBoard[ctx.cwd] ?? [];
+    const header = h_flex().h(Z.row - S.xxs).items_center().justify_between().gap(S.sm)
+      .child(h_flex().items_center().gap(S.xs)
+        .child(div().text_size(T.md.size).font_medium().text_color(t.foreground).child("共享上下文"))
+        .when(entries.length > 0, (el) => el.child(tag(t, String(entries.length)))))
+      .when(entries.length > 0, (el) => el.child(
+        div().id("ctx-clear").text_size(T.sm.size).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => cx.spawn(async (cx) => {
+            await exec("steer", ["context", "clear", "--cwd", ctx.cwd]).catch(() => null);
+            this.refresh(cx, ["context"]);
+          })).child("清空")
+      ));
+    if (!entries.length) {
+      return this.card(t, [
+        header,
+        div().pb(S.xs).text_size(T.sm.size).text_color(t.dim).child("暂无条目 · Agent 可用 steer context set <k> <v> 记录契约"),
+      ]);
+    }
+    return this.card(t, [
+      header,
+      ...entries.map((e, idx) => v_flex().py(S.xs + S.xxs).gap(S.xxs)
+        .when(idx < entries.length - 1, (el) => el.border_b_1().border_color(t.border))
+        .child(h_flex().items_center().justify_between().gap(S.xs)
+          .child(h_flex().min_w(0).items_center().gap(S.xs)
+            .child(div().min_w(0).truncate().font_family(mono()).text_size(T.sm.size).font_medium().text_color(t.foreground).child(e.key))
+            .child(tag(t, e.author || "user")))
+          .child(div().id(`ctx-rm-${idx}`).flex_none().w(18).h(18).rounded(R.sm).flex().items_center().justify_center()
+            .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("删除条目")
+            .on_click((_ev, cx) => cx.spawn(async (cx) => {
+              await exec("steer", ["context", "rm", e.key, "--cwd", ctx.cwd]).catch(() => null);
+              this.refresh(cx, ["context"]);
+            })).child(icon("x", 11, t.dim))))
+        .child(div().text_size(T.sm.size).text_color(t.muted).child(e.value))),
+    ]);
+  }
+
   branch(t, ctx) {
     const g = this.git[ctx.cwd] ?? {};
     const space = spaces().find((s) => s.tabs.some((c) => c.id === ctx.pane?.tab));
@@ -438,8 +490,9 @@ export default class Info extends View {
           this.kv(t, "汇报方式", `hc send ${tid(parent)}`, { mono: true, last: true }),
         ]),
         this.basic(t, ctx, agent),
+        this.sharedContext(t, ctx),
         this.branch(t, ctx),
-      ];
+      ].filter(Boolean);
       const arming = this.confirmKill === ctx.address;
       foot = this.footer(t, [
         div().flex_1(),
@@ -459,7 +512,7 @@ export default class Info extends View {
       ]);
     } else {
       const kids = terminals().filter((x) => x.parent === ctx.address).map((x) => ({ ...x, status: x.status === "unknown" ? null : x.status }));
-      body = [this.basic(t, ctx, agent), this.summary(t, ctx.address, kids, ctx, agent), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
+      body = [this.basic(t, ctx, agent), this.summary(t, ctx.address, kids, ctx, agent), this.sharedContext(t, ctx), this.log(t, ctx.address), this.history(t, ctx.address), this.branch(t, ctx)].filter(Boolean);
       foot = this.footer(t, [
         iconButton(t, "more", "ellipsis", { size: Z.button, active: this.menu, tooltip: "更多", onClick: (_e, cx) => {
           // The press that closed the menu (outside it) is not a press to reopen it.

@@ -1361,38 +1361,67 @@ pub fn handoff_prompt(terminal: &str, from: &str, path: &Path, turns: usize, tok
     let h = cfg.get("handoff").cloned().unwrap_or(Value::Null);
     let recent = h.get("overflow").and_then(Value::as_str) == Some("recent");
     let restate = h.get("restate").and_then(Value::as_bool).unwrap_or(true);
-    let read = if recent {
+    let read_rule = if recent {
         "文件很长时可以只读最近的部分，但开头的目标和用户的纠正要找到并读完。"
     } else {
         "从头读到尾，不要只看开头或摘要；文件很长就分段读并记笔记，直到读完。"
     };
-    let mut p = format!(
-        "你接手终端 {terminal} 的工作，之前由 {from} 进行。\n\
-         先完整阅读 {path}（共 {turns} 轮对话，约 {tokens} token）。{read}\n\
-         再看当前改动（git status、git diff）和这个会话的子 Agent（hc ls 中父会话是 {terminal} 的终端）。",
-        path = path.display()
-    );
-    p.push('\n');
-    p.push_str(if restate {
+    let restate_rule = if restate {
         "读完后用你自己的话复述：1. 目标；2. 已经定下的决定；3. 用户提过的纠正和约束；4. 已完成的部分；5. 未完成的事项。\n复述后停下，等用户确认理解无误再继续工作。"
     } else {
         "读完后直接继续未完成的事项；遇到不确定的地方先问用户。"
-    });
-    if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
-        p.push_str(&format!("\n\n用户的补充说明：{}", n.trim()));
-    }
-    p
+    };
+    let note_block = match note.filter(|n| !n.trim().is_empty()) {
+        Some(n) => format!("\n\n用户的补充说明：{}", n.trim()),
+        None => String::new(),
+    };
+    let app_dir = crate::mods::app_dir();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let context_block = match crate::steer::context::render_markdown(&app_dir, &cwd) {
+        Some(md) => format!("\n\n当前工作区共享上下文板（`steer context ls`）：\n{md}"),
+        None => String::new(),
+    };
+    let tpl = crate::steer::prompts::load_template(&app_dir, "handoff", crate::steer::prompts::DEFAULT_HANDOFF_TEMPLATE);
+    crate::steer::prompts::render_template(
+        &tpl,
+        &[
+            ("terminal", terminal),
+            ("from", from),
+            ("history_path", &path.display().to_string()),
+            ("turns", &turns.to_string()),
+            ("tokens", &tokens.to_string()),
+            ("read_rule", read_rule),
+            ("restate_rule", restate_rule),
+            ("context_block", &context_block),
+            ("note_block", &note_block),
+        ],
+    )
 }
 
-/// `steer handoff <terminal> <agent> [--note TEXT]`: same session, the next agent.
+/// `steer handoff <terminal> <agent> [--note TEXT]` or `steer handoff --to <agent> [--note TEXT]`.
 pub fn handoff(args: &[String]) -> i32 {
     with_real_ctx(|cx| handoff_in(cx, args))
 }
 
 fn handoff_in(cx: &Ctx, args: &[String]) -> i32 {
-    let (Some(terminal), Some(to)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: steer handoff <terminal> <claude|codex|agy|droid|devin> [--note TEXT]");
-        return 2;
+    let owned_terminal: String;
+    let (terminal, to): (&str, &str) = if args.first().map(String::as_str) == Some("--to") {
+        let Some(agent) = args.get(1) else {
+            eprintln!("usage: steer handoff --to <claude|codex|agy|droid|devin> [--note TEXT]");
+            return 2;
+        };
+        let Some(me) = crate::steer::me() else {
+            eprintln!("steer handoff: --to requires running inside a Steer terminal ($HC_TERMINAL_ID), or pass <terminal> <agent>");
+            return 2;
+        };
+        owned_terminal = me;
+        (&owned_terminal, agent.as_str())
+    } else {
+        let (Some(t), Some(a)) = (args.first(), args.get(1)) else {
+            eprintln!("usage: steer handoff <terminal> <claude|codex|agy|droid|devin> [--note TEXT]");
+            return 2;
+        };
+        (t.as_str(), a.as_str())
     };
     // The next agent must be able to start before the current one is ended.
     let Some(adapter) = crate::steer::adapters::find(to) else {
