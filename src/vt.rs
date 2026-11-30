@@ -565,6 +565,9 @@ pub struct Vt {
     /// The last contrast correction: (fg, bg) → drawn fg. Neighbouring cells
     /// share colors, so this spares the luminance math on most of a row.
     readable_memo: Option<(Rgb, Rgb, Rgb)>,
+    /// Short anti-flicker hold after an isolated full-screen clear (`ESC[2J`
+    /// without DEC 2026), released as soon as redraw bytes arrive or it expires.
+    clear_hold_until: Option<Instant>,
 }
 
 /// What of the cursor a frame shows: (on screen, x, y, visible, style).
@@ -709,6 +712,9 @@ const SYNC_OUTPUT: GhosttyMode = 2026;
 const GRAPHEME_CLUSTER: GhosttyMode = 2027;
 const BRACKETED_PASTE: GhosttyMode = 2004;
 const MAX_HOLD: Duration = Duration::from_millis(1000);
+/// Brief coalesce window when a TUI emits an isolated `ESC[2J` clear without
+/// DEC 2026 synchronized output (e.g. Antigravity CLI inline resize redraw).
+const CLEAR_HOLD: Duration = Duration::from_millis(40);
 const SCROLLBACK_MAX_LINES: usize = 10_000;
 // Bound memory per terminal; wide or heavily styled rows may hit this first.
 const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
@@ -804,6 +810,7 @@ impl Vt {
                 placements_cache: RefCell::new(None),
                 win32: Default::default(),
                 readable_memo: None,
+                clear_hold_until: None,
             };
             vt.apply_theme();
             vt
@@ -1463,10 +1470,25 @@ impl Vt {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if is_isolated_screen_clear(bytes) {
+            if self.shared.held_since.is_none() && !self.clear_held() {
+                unsafe { ghostty_render_state_update(self.shared.state, self.term) };
+            }
+            self.clear_hold_until = Some(Instant::now() + CLEAR_HOLD);
+        } else {
+            self.clear_hold_until = None;
+        }
         self.placements_cache.get_mut().take();
         self.win32.watch(bytes);
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
         self.feed_search();
+    }
+
+    fn clear_held(&self) -> bool {
+        self.clear_hold_until.is_some_and(|until| Instant::now() < until)
     }
 
     pub fn allow_clipboard_write(&mut self, allow: bool) {
@@ -1481,6 +1503,7 @@ impl Vt {
         if cols == 0 || rows == 0 {
             return;
         }
+        self.clear_hold_until = None;
         self.placements_cache.get_mut().take();
         self.cols = cols;
         self.rows = rows;
@@ -1743,6 +1766,9 @@ impl Vt {
         if self.shared.held_since.is_some() {
             return true;
         }
+        if self.clear_held() {
+            return false;
+        }
         unsafe {
             let state = self.shared.state;
             ghostty_render_state_update(state, self.term);
@@ -1777,7 +1803,12 @@ impl Vt {
     }
 
     pub fn render_hold_deadline(&self) -> Option<Instant> {
-        self.shared.held_since.map(|since| since + MAX_HOLD)
+        let sync = self.shared.held_since.map(|since| since + MAX_HOLD);
+        let clear = self.clear_hold_until.filter(|until| Instant::now() < *until);
+        match (sync, clear) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Updates the render state (respecting synchronized output) and reads one frame.
@@ -1790,8 +1821,13 @@ impl Vt {
                 ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &cfg as *const _ as *const c_void);
                 self.shared.held_since = None;
             }
+            if let Some(until) = self.clear_hold_until
+                && Instant::now() >= until
+            {
+                self.clear_hold_until = None;
+            }
             let state = self.shared.state;
-            if self.shared.held_since.is_none() {
+            if self.shared.held_since.is_none() && self.clear_hold_until.is_none() {
                 ghostty_render_state_update(state, self.term);
             }
 
@@ -3222,4 +3258,57 @@ mod tests {
         let bottom = visible(&mut vt);
         assert!(bottom.iter().any(|row| row.starts_with("0050")), "{bottom:?}");
     }
+
+    #[test]
+    fn isolated_screen_clear_holds_previous_frame_until_redraw_or_deadline() {
+        assert!(is_isolated_screen_clear(b"\x1b[2J\x1b[H"));
+        assert!(is_isolated_screen_clear(b"\x1b[3J\x1b[2J\x1b[1;1H"));
+        assert!(!is_isolated_screen_clear(b"\x1b[2J\x1b[Hhello"));
+        assert!(!is_isolated_screen_clear(b"\x1b[H"));
+
+        let mut vt = Vt::new(20, 4);
+        vt.write(b"before");
+        let row0 = |vt: &mut Vt| vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(row0(&mut vt).starts_with("before"));
+
+        // An isolated ESC[2J ESC[H holds the previous frame briefly (no white flash).
+        vt.write(b"\x1b[2J\x1b[H");
+        assert!(vt.render_hold_deadline().is_some());
+        assert!(!vt.shows_change());
+        assert!(row0(&mut vt).starts_with("before"));
+
+        // As soon as redraw bytes arrive, the hold releases immediately.
+        vt.write(b"after");
+        assert!(vt.render_hold_deadline().is_none());
+        assert!(row0(&mut vt).starts_with("after"));
+
+        // If nothing follows (e.g. user ran `clear`), the hold expires cleanly.
+        vt.write(b"\x1b[2J\x1b[H");
+        assert!(row0(&mut vt).starts_with("after"));
+        std::thread::sleep(CLEAR_HOLD + Duration::from_millis(15));
+        assert!(row0(&mut vt).trim().is_empty());
+    }
+}
+
+/// True when `bytes` is a pure full-screen clear chunk (contains `ESC[2J` plus
+/// optional `ESC[3J` / cursor home / cursor hide, and zero redraw content).
+fn is_isolated_screen_clear(mut bytes: &[u8]) -> bool {
+    let mut saw_clear = false;
+    while !bytes.is_empty() {
+        if let Some(rest) = bytes.strip_prefix(b"\x1b[2J") {
+            saw_clear = true;
+            bytes = rest;
+        } else if let Some(rest) = bytes
+            .strip_prefix(b"\x1b[3J")
+            .or_else(|| bytes.strip_prefix(b"\x1b[H"))
+            .or_else(|| bytes.strip_prefix(b"\x1b[1;1H"))
+            .or_else(|| bytes.strip_prefix(b"\x1b[?25l"))
+            .or_else(|| bytes.strip_prefix(b"\r"))
+        {
+            bytes = rest;
+        } else {
+            return false;
+        }
+    }
+    saw_clear
 }

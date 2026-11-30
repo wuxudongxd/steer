@@ -111,6 +111,11 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("statusline") {
         return println!("{}", steer::statusline(args.get(2).map(String::as_str).unwrap_or("")));
     }
+    // Steer: `steer hook <agent>` (e.g. Antigravity SessionStart hook for injecting
+    // collaboration rules into blank sessions without sending a user turn).
+    if args.get(1).map(String::as_str) == Some("hook") {
+        std::process::exit(steer::hook(args.get(2).map(String::as_str).unwrap_or("")));
+    }
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
     #[cfg(windows)]

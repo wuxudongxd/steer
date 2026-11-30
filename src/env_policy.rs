@@ -74,6 +74,7 @@ pub(crate) fn is_host_runner_var(k: &str) -> bool {
             | "CODEX_VERSION"
             | "BROWSER_USE_ACCESS_PIPE_PATH"
             | "ANTIGRAVITY_SOURCE_METADATA"
+            | "STEER_AGY_RULES"
     ) {
         return true;
     }
@@ -369,7 +370,6 @@ pub(crate) fn diagnose_daemon_probe(stdout: &str) -> DaemonEnvHealth {
             "CODEX_CI" | "CODEX_SHELL" | "CLAUDECODE" if !v.is_empty() => {
                 issues.push(format!("{k}={v}"));
             }
-            "TERM" if v.eq_ignore_ascii_case("dumb") => issues.push(format!("TERM={v}")),
             "PATH" => {
                 let dirty_count = std::env::split_paths(OsStr::new(v))
                     .filter(|p| is_dirty_path_entry(p))
@@ -386,6 +386,8 @@ pub(crate) fn diagnose_daemon_probe(stdout: &str) -> DaemonEnvHealth {
 
 /// Runs a lightweight read-only `machine.exec` probe against the connected
 /// `herdr-core` daemon to detect inherited environment pollution.
+/// Note: `machine.exec` has no PTY and `herdr-core` sets `TERM=dumb` itself,
+/// so `TERM` is intentionally not probed here.
 pub(crate) fn probe_daemon_env(core: &crate::hc::Core) -> Option<DaemonEnvHealth> {
     let argv: Vec<&str> = if cfg!(windows) {
         vec![
@@ -393,13 +395,13 @@ pub(crate) fn probe_daemon_env(core: &crate::hc::Core) -> Option<DaemonEnvHealth
             "/d",
             "/s",
             "/c",
-            "echo NO_COLOR=%NO_COLOR%&echo CODEX_CI=%CODEX_CI%&echo CODEX_SHELL=%CODEX_SHELL%&echo CLAUDECODE=%CLAUDECODE%&echo TERM=%TERM%&echo PATH=%PATH%",
+            "echo NO_COLOR=%NO_COLOR%&echo CODEX_CI=%CODEX_CI%&echo CODEX_SHELL=%CODEX_SHELL%&echo CLAUDECODE=%CLAUDECODE%&echo PATH=%PATH%",
         ]
     } else {
         vec![
             "/bin/sh",
             "-c",
-            "printf 'NO_COLOR=%s\\nCODEX_CI=%s\\nCODEX_SHELL=%s\\nCLAUDECODE=%s\\nTERM=%s\\nPATH=%s\\n' \"${NO_COLOR-<unset>}\" \"${CODEX_CI-<unset>}\" \"${CODEX_SHELL-<unset>}\" \"${CLAUDECODE-<unset>}\" \"${TERM-<unset>}\" \"${PATH-<unset>}\"",
+            "printf 'NO_COLOR=%s\\nCODEX_CI=%s\\nCODEX_SHELL=%s\\nCLAUDECODE=%s\\nPATH=%s\\n' \"${NO_COLOR-<unset>}\" \"${CODEX_CI-<unset>}\" \"${CODEX_SHELL-<unset>}\" \"${CLAUDECODE-<unset>}\" \"${PATH-<unset>}\"",
         ]
     };
     let reply = core
@@ -617,19 +619,19 @@ mod tests {
 
     #[test]
     fn diagnose_probe_detects_dirty_and_clean_daemons() {
+        // Non-PTY machine.exec always sets TERM=dumb; must not false-positive.
         let clean = diagnose_daemon_probe(
-            "NO_COLOR=<unset>\nCODEX_CI=<unset>\nCODEX_SHELL=<unset>\nCLAUDECODE=<unset>\nTERM=<unset>\nPATH=/opt/homebrew/bin:/usr/bin\n",
+            "NO_COLOR=<unset>\nCODEX_CI=<unset>\nCODEX_SHELL=<unset>\nCLAUDECODE=<unset>\nTERM=dumb\nPATH=/opt/homebrew/bin:/usr/bin\n",
         );
         assert!(!clean.dirty);
         assert!(clean.issues.is_empty());
 
         let dirty = diagnose_daemon_probe(
-            "NO_COLOR=1\nCODEX_CI=1\nCODEX_SHELL=1\nCLAUDECODE=<unset>\nTERM=dumb\nPATH=/Users/a/.codex/tmp/arg0/bin:/usr/bin\n",
+            "NO_COLOR=1\nCODEX_CI=1\nCODEX_SHELL=1\nCLAUDECODE=<unset>\nPATH=/Users/a/.codex/tmp/arg0/bin:/usr/bin\n",
         );
         assert!(dirty.dirty);
         assert!(dirty.issues.iter().any(|i| i == "NO_COLOR=1"));
         assert!(dirty.issues.iter().any(|i| i == "CODEX_CI=1"));
-        assert!(dirty.issues.iter().any(|i| i == "TERM=dumb"));
         assert!(dirty.issues.iter().any(|i| i.contains("host-runner shim")));
     }
 }

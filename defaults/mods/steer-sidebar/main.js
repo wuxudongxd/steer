@@ -347,7 +347,11 @@ export default class Sidebar extends View {
     const searching = Boolean(this.query);
     const list = searching || this.view() === "workspace" ? this.tree(t, groups) : this.inbox(t, groups);
 
-    const readyVer = !checking() ? updates?.()?.app?.ready : null;
+    const updateInfo = !checking() ? updates?.() : null;
+    const readyVer = updateInfo?.app?.ready ?? null;
+    const coreEnv = updateInfo?.core_env;
+    const dirtyCore = coreEnv?.dirty === true;
+    const dirtyIssues = Array.isArray(coreEnv?.issues) ? coreEnv.issues.join("、") : "";
     return v_flex().size_full()
       .child(searchBox(t, "search", this.search, this.searchFocused).mx(S.sm).mb(S.sm))
       .child(searching
@@ -361,6 +365,13 @@ export default class Sidebar extends View {
             onClick: () => openOverlay({ mod: "steer-launch", kind: "dialog", key: "steer-launch", width: 520 }) })))]))
       .child(h_flex().h(Z.header).px(S.sm).gap(S.sm).items_center()
         .child(iconButton(t, "settings", "settings", { size: Z.button, tooltip: "设置", onClick: () => openOverlay(SETTINGS("general")) }))
+        .when(dirtyCore, (el) => el.child(h_flex().id("sidebar-clean-core").h(Z.button - S.xs).px(S.sm).gap(S.xs).rounded(R.md).items_center()
+          .bg(t.selected).border_1().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
+          .text_size(T.xs.size).text_color(t.foreground)
+          .tooltip(`herdr-core 继承了宿主污染（${dirtyIssues}），点击无感重启以清理环境（终端保活）`)
+          .on_click(() => run("app.restart_core_clean"))
+          .child(div().w(6).h(6).rounded(R.full).bg(t.blocked))
+          .child("清理环境")))
         .when(Boolean(readyVer), (el) => el.child(h_flex().id("sidebar-update").h(Z.button - S.xs).px(S.sm).gap(S.xs).rounded(R.md).items_center()
           .bg(t.selected).border_1().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
           .text_size(T.xs.size).text_color(t.foreground).tooltip(`点击重启并更新到 v${readyVer}`)
