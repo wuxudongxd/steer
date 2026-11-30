@@ -163,6 +163,7 @@ pub fn status() -> serde_json::Value {
         },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
+        "core_env": crate::env_policy::daemon_health_json(),
         "checked": *CHECKED.lock().unwrap(),
         "checks": RUNNING.load(Ordering::Relaxed),
         "checking": CHECKING.load(Ordering::Relaxed),

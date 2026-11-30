@@ -29,6 +29,34 @@ pub fn statusline(agent: &str) -> String {
     steer_status::run_statusline(&crate::mods::app_dir(), agent)
 }
 
+/// `steer hook <agent>`: SessionStart hook for CLIs (like Antigravity) that
+/// have no `--append-system-prompt` flag, injecting `STEER_AGY_RULES` as a
+/// systemMessage on blank sessions while staying a no-op outside Steer.
+pub fn hook(agent: &str) -> i32 {
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    println!("{}", hook_output(agent, std::env::var("STEER_AGY_RULES").ok().as_deref()));
+    0
+}
+
+pub(crate) fn hook_output(agent: &str, rules: Option<&str>) -> String {
+    if agent == "agy"
+        && let Some(r) = rules.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return serde_json::json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": r
+                    }
+                }
+            ]
+        })
+        .to_string();
+    }
+    "{}".to_owned()
+}
+
 /// The herdr terminal this runs in, if any.
 pub fn me() -> Option<String> {
     steer_status::me()
@@ -180,7 +208,7 @@ pub fn shim() -> String {
     crate::mods::app_dir().join("bin/steer").to_string_lossy().into_owned()
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -1087,6 +1115,43 @@ mod tests {
 
         let bad_val = json!({"agents": {"claude": {"env": {"NO_COLOR": 1}}}});
         assert!(launch("claude", None, false, &[], &bad_val, &home, None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn agy_blank_session_injects_rules_via_session_start_hook() {
+        let home = scratch("agy-hook");
+        let user = home.join("user");
+        std::fs::create_dir_all(user.join(".local/bin")).unwrap();
+        std::fs::write(user.join(".local/bin/agy"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(user.join(".gemini/config")).unwrap();
+        let hooks_path = user.join(".gemini/config/hooks.json");
+        std::fs::write(&hooks_path, r#"{"lcu":{"SessionStart":[{"type":"command","command":"lcu --hook"}]}}"#).unwrap();
+
+        let place = Place { me: Some("t9"), parent: None, user_home: &user };
+        let blank = launch_in("agy", None, false, &[], &Value::Null, &home, None, None, &place).unwrap();
+        assert!(!blank.args.iter().any(|x| x == "--prompt-interactive"));
+        let rules_val = blank.env.iter().find(|(k, _)| k == "STEER_AGY_RULES").map(|(_, v)| v.to_string_lossy().into_owned()).expect("blank agy gets STEER_AGY_RULES");
+        assert!(rules_val.contains("hc send t9"), "{rules_val}");
+
+        let hooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(hooks.get("lcu").is_some(), "must preserve existing hooks: {hooks}");
+        let cmd = hooks.pointer("/steer/SessionStart/0/command").and_then(Value::as_str).unwrap();
+        assert!(cmd.ends_with(" hook agy"), "{cmd}");
+
+        // Hook output contract: injectSteps when set, {} when unset or blank.
+        let out: Value = serde_json::from_str(&hook_output("agy", Some(&rules_val))).unwrap();
+        assert_eq!(out.pointer("/injectSteps/0/systemMessage/systemMessage").and_then(Value::as_str), Some(rules_val.as_str()));
+        assert_eq!(hook_output("agy", None), "{}");
+        assert_eq!(hook_output("agy", Some("   ")), "{}");
+        assert_eq!(hook_output("claude", Some("x")), "{}");
+
+        // Resumed or tasked sessions don't duplicate via STEER_AGY_RULES.
+        let tasked = launch_in("agy", Some("任务"), false, &[], &Value::Null, &home, None, None, &place).unwrap();
+        assert!(!tasked.env.iter().any(|(k, _)| k == "STEER_AGY_RULES"));
+        let resumed = launch_in("agy", None, false, &[], &Value::Null, &home, None, Some(Some("c1")), &place).unwrap();
+        assert!(!resumed.env.iter().any(|(k, _)| k == "STEER_AGY_RULES"));
 
         let _ = std::fs::remove_dir_all(&home);
     }

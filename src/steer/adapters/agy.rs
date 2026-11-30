@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use steer_status::write_atomic;
 
 use super::{AgentAdapter, AgentSpec, LaunchContext, Turn, clip, earliest_born, files_under, sqlite, stem, unhex};
 use crate::steer::Launch;
@@ -62,6 +63,7 @@ impl AgentAdapter for Adapter {
         }
         args.extend(ctx.user_args.iter().cloned());
         args.extend(ctx.extra.iter().cloned());
+        let mut env = Vec::new();
         match ctx.resume {
             Some(Some(id)) => args.extend(["--conversation".into(), id.into()]),
             Some(None) => args.push("--continue".into()),
@@ -69,10 +71,16 @@ impl AgentAdapter for Adapter {
             None => {
                 if let Some(m) = ctx.first_message {
                     args.extend(["--prompt-interactive".into(), m.to_owned()]);
+                } else {
+                    // Blank session: agy lacks --append-system-prompt, so pass
+                    // Steer's collaboration rules via the SessionStart hook
+                    // (which is a no-op whenever STEER_AGY_RULES is unset).
+                    ensure_agy_hook(ctx.user_home, ctx.app_home);
+                    env.push(("STEER_AGY_RULES".into(), ctx.rules.into()));
                 }
             }
         }
-        Ok(Launch { program: pinned.to_string_lossy().into_owned(), args, env: Vec::new() })
+        Ok(Launch { program: pinned.to_string_lossy().into_owned(), args, env })
     }
 
     fn find_native(&self, home: &Path, seg: &Value, win: (u64, u64), claimed: &[String]) -> Option<(String, PathBuf)> {
@@ -107,6 +115,47 @@ impl AgentAdapter for Adapter {
 
     fn missing_reason(&self) -> &'static str {
         ": Antigravity only runs through PinGate's script, ~/.local/bin/agy"
+    }
+}
+
+/// Ensures `<user_home>/.gemini/config/hooks.json` contains Steer's idempotent
+/// `SessionStart` hook entry (`"steer"`), preserving every other hook entry.
+/// Best-effort: never fails launch if the file is unreadable or invalid JSON.
+pub(crate) fn ensure_agy_hook(user_home: &Path, app_home: &Path) {
+    if user_home.as_os_str().is_empty() {
+        return;
+    }
+    let config_dir = user_home.join(".gemini/config");
+    let path = config_dir.join("hooks.json");
+    let shim = app_home.join("bin/steer");
+    let cmd = format!("{} hook agy", crate::steer::shell_quote(&shim.to_string_lossy()));
+    let desired = json!({
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": cmd,
+                "timeout": 5
+            }
+        ]
+    });
+    let mut root = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            _ => return,
+        },
+        Ok(_) => serde_json::Map::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(_) => return,
+    };
+    if root.get("steer") == Some(&desired) {
+        return;
+    }
+    root.insert("steer".into(), desired);
+    if std::fs::create_dir_all(&config_dir).is_err() {
+        return;
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(root)) {
+        let _ = write_atomic(&path, format!("{pretty}\n").as_bytes());
     }
 }
 

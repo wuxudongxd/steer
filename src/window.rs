@@ -916,7 +916,7 @@ impl AppWindow {
                 }
             }
         }));
-        Self::note_core(&w.core);
+        Self::note_core(&w.core, cx);
         w.sync(window, cx);
         w.restore_focus(window, cx);
         // The first time the app opens: the frame's welcome (it sets
@@ -983,15 +983,26 @@ impl AppWindow {
 
     /// Tells the updater which core this is and who owns it, and probes the
     /// daemon's inherited environment for host-runner pollution (off the UI thread).
-    fn note_core(core: &Arc<Core>) {
+    fn note_core(core: &Arc<Core>, cx: &mut Context<Self>) {
         let core = core.clone();
+        let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             if let Ok(s) = core.call("server.status", json!({})) {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
                 crate::update::set_core(text("version").map(|v| v.trim_start_matches("hc ").to_owned()), text("installed_by"));
             }
             crate::env_policy::set_daemon_health(crate::env_policy::probe_daemon_env(&core));
+            let _ = tx.send_blocking(());
         });
+        cx.spawn(async move |this, cx| {
+            if rx.recv().await.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    this.publish(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
@@ -1005,7 +1016,7 @@ impl AppWindow {
             slot.pending = None;
             slot.blocked = false;
         }
-        Self::note_core(&core);
+        Self::note_core(&core, cx);
         self.core = core.clone();
         self.publish(cx);
         for t in self.terms.values() {
