@@ -504,7 +504,8 @@ export default class Info extends View {
             cx.timer.after(3000, (cx) => { if (this.confirmKill === address) { this.confirmKill = null; cx.notify(); } });
           } else {
             this.confirmKill = null;
-            run("terminal.kill", { terminal: ctx.address });
+            const addr = ctx.address;
+            cx.spawn(async () => { await hc(["kill", addr]).catch(() => null); });
           }
           cx.notify();
         } }),

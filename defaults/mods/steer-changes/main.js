@@ -352,8 +352,8 @@ export default class Changes extends View {
             .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0()))
           .child(h_flex().h(Z.header - S.xs).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
             .when(this.backTarget === f.path, (el) => el
-              .child(h_flex().id("back-note").flex_1().h(Z.button).px(S.sm).rounded(RAD.md).bg(t.hover).items_center().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .child(Input.new(this.backInput).flex_1().h_full().text_size(T.sm.size).text_color(t.foreground)))
+              .child(h_flex().id("back-note").flex_1().min_w(0).h(Z.button).px(S.sm).rounded(RAD.md).bg(t.hover).items_center().cursor_text().on_mouse_down("left", (_e, cx) => { this.backInput.focus(); cx.stop_propagation(); })
+                .child(Input.new(this.backInput).flex_1().min_w(0).h_full().text_size(T.sm.size).text_color(t.foreground)))
               .child(button(t, "back-send", this.sending ? "正在发送…" : "发送", { primary: true, disabled: this.sending, onClick: (_e, cx) => this.sendBack(cx) })))
             .when(this.backTarget !== f.path, (el) => el.child(div().flex_1())
               .child(button(t, `back-${f.path}`, "退回修改", { iconName: "undo-2", onClick: (_e, cx) => { this.backTarget = f.path; this.backInput.focus(); cx.notify(); } })))));
@@ -400,8 +400,8 @@ export default class Changes extends View {
       .when(this.limited, el => el.child(div().px(S.md).py(S.xs).text_size(T.sm.size).text_color(t.dim).child("只显示前 1,000 个改动的文件")))
       .when(Boolean(this.note), (e) => e.child(div().px(S.md).pb(S.sm).text_size(T.sm.size).text_color(t.muted).child(this.note)))
       .when(tab === "uncommitted" && this.files.length > 0, (el) => el.child(h_flex().flex_none().px(S.md).py(S.sm).gap(S.sm)
-        .child(div().id("commit-message").flex_1().min_w(0).h(Z.control).px(S.sm + S.xxs).flex().items_center().rounded(RAD.md).bg(t.hover).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(Input.new(this.input).h_full().text_size(T.sm.size).text_color(t.foreground)))))
+        .child(div().id("commit-message").flex_1().min_w(0).h(Z.control).px(S.sm + S.xxs).flex().items_center().rounded(RAD.md).bg(t.hover).cursor_text().on_mouse_down("left", (_e, cx) => { this.input.focus(); cx.stop_propagation(); })
+          .child(Input.new(this.input).flex_1().min_w(0).h_full().text_size(T.sm.size).text_color(t.foreground)))))
       .child(h_flex().flex_none().h(FOOTER).px(S.md).gap(S.sm).items_center().border_t_1().border_color(t.border)
         .child(h_flex().flex_1().min_w(0).gap(S.xs).text_size(T.sm.size).text_color(t.muted)
           .when(Boolean(this.root), (el) => el

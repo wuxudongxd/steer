@@ -289,8 +289,10 @@ export default class Settings extends View {
   }
 
   input(t, key, width = 220) {
+    const state = this.inputs[key];
     return h_flex().flex_none().w(width).h(Z.control).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).border_1().border_color(t.border).items_center()
-      .child(Input.new(this.inputs[key]).flex_1().h_full().text_size(T.sm.size).text_color(t.foreground));
+      .cursor_text().on_mouse_down("left", (_e, cx) => { state?.focus(); cx.stop_propagation(); })
+      .child(Input.new(state).flex_1().min_w(0).h_full().text_size(T.sm.size).text_color(t.foreground));
   }
 
   letter(t, l, tone = null) { return letterTile(t, l, tone); }
