@@ -67,7 +67,7 @@ impl HcCore {
 
 impl Core for HcCore {
     fn run(&self, args: &[&str], timeout_ms: u64) -> Option<(bool, Vec<u8>)> {
-        run_with_timeout(Command::new(&self.0).args(args), timeout_ms)
+        run_with_timeout(crate::env_policy::hc_command_for(&self.0).args(args), timeout_ms)
     }
 }
 

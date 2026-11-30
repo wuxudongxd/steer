@@ -50,7 +50,7 @@ pub fn use_core(bin: PathBuf) {
 /// PATH where `hc` finds `bin`, or None if it already does. The folder goes
 /// just before the first entry that may hold another `hc`, so NixOS keeps
 /// /run/wrappers/bin ahead of it.
-fn path_for_core(path: &std::ffi::OsStr, bin: &Path, hc_names: &[String]) -> Option<std::ffi::OsString> {
+pub(crate) fn path_for_core(path: &std::ffi::OsStr, bin: &Path, hc_names: &[String]) -> Option<std::ffi::OsString> {
     let dir = bin.parent()?;
     let dirs: Vec<PathBuf> = if path.is_empty() { Vec::new() } else { std::env::split_paths(path).collect() };
     // Relative entries (``, `.`) are another folder in each pane: assume an `hc` there.
@@ -70,7 +70,7 @@ fn path_for_core(path: &std::ffi::OsStr, bin: &Path, hc_names: &[String]) -> Opt
 }
 
 /// The file names a shell runs for `hc`.
-fn hc_names() -> Vec<String> {
+pub(crate) fn hc_names() -> Vec<String> {
     if cfg!(windows) { pathext_names(&std::env::var("PATHEXT").unwrap_or_default()) } else { vec!["hc".into()] }
 }
 
@@ -148,7 +148,7 @@ fn dirs_on(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
 
 /// Where herdr-core gets installed: its own installer and Herdr 1.x's
 /// (~/.local/bin), Homebrew, mise, Nix, cargo.
-fn usual_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Local"));
         return vec![local.join("Programs/herdr-core"), home.join(".cargo/bin")];
@@ -172,11 +172,31 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
 
 /// The PATH the person's login shell sets up, or None if it doesn't answer quickly.
 fn login_shell_path() -> Option<std::ffi::OsString> {
+    login_shell_path_with(false)
+}
+
+/// Like [`login_shell_path`], but runs the login shell from a minimal clean
+/// environment so dirty host-runner `PATH` entries are not re-inherited.
+pub(crate) fn login_shell_path_clean() -> Option<std::ffi::OsString> {
+    login_shell_path_with(true)
+}
+
+fn login_shell_path_with(clean_env: bool) -> Option<std::ffi::OsString> {
     if cfg!(windows) {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = crate::spawn::detached_command(shell)
+    let mut cmd = crate::spawn::detached_command(&shell);
+    if clean_env {
+        cmd.env_clear();
+        for key in ["HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "__CF_USER_TEXT_ENCODING"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+    let mut child = cmd
         .args(["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -247,7 +267,7 @@ pub fn update() -> Result<String, String> {
 
 /// `hc update --version X`: at least X (a newer core stays). Cores before 0.1.5 lack it.
 pub fn update_to(at_least: Option<&str>) -> Result<String, String> {
-    let mut cmd = crate::spawn::command(path());
+    let mut cmd = crate::env_policy::hc_command();
     cmd.args(["update", "--json"]);
     if let Some(v) = at_least {
         cmd.args(["--version", v]);

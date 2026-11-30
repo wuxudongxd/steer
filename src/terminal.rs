@@ -789,7 +789,7 @@ impl TerminalView {
                             refused.push((name(), why.to_owned()));
                             continue;
                         }
-                        let out = crate::spawn::command(crate::core_bin::path()).args(["put", "--json", &addr]).arg(p).output();
+                        let out = crate::env_policy::hc_command().args(["put", "--json", &addr]).arg(p).output();
                         if copies {
                             let _ = std::fs::remove_file(p);
                         }
