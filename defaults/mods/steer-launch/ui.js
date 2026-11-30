@@ -161,18 +161,19 @@ export function iconButton(t, id, name, { active = false, size = Z.rail_button, 
 export function searchBox(t, id, state, focused, { height = Z.control } = {}) {
   return h_flex().id(id).h(height).px(S.sm + S.xxs).gap(S.sm).rounded(R.md).bg(t.raised).items_center()
     .border_1().border_color(focused ? t.ring : t.border)
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .cursor_text()
+    .on_mouse_down("left", (_e, cx) => { state.focus(); cx.stop_propagation(); })
     .child(icon("search", 14, t.dim))
-    .child(Input.new(state).flex_1().h_full().text_size(T.md.size).text_color(t.foreground));
+    .child(Input.new(state).flex_1().min_w(0).h_full().text_size(T.md.size).text_color(t.foreground));
 }
 
 /** A standard text field with a visible `t.ring` keyboard focus border (DESIGN 2.1, 7.1). */
 export function inputBox(t, id, state, focused, { height = Z.control + S.xs + S.xxs, textSize = T.md.size } = {}) {
   return h_flex().id(id).h(height).px(S.sm + S.xxs).rounded(R.md).bg(t.hover).items_center()
     .border_1().border_color(focused ? t.ring : t.border)
-    .cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click(() => state.focus())
-    .child(Input.new(state).flex_1().h_full().text_size(textSize).text_color(t.foreground));
+    .cursor_text()
+    .on_mouse_down("left", (_e, cx) => { state.focus(); cx.stop_propagation(); })
+    .child(Input.new(state).flex_1().min_w(0).h_full().text_size(textSize).text_color(t.foreground));
 }
 
 /** Shared modal frame for Steer's dialogs (launch / handoff / delegate). */
