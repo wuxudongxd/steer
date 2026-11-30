@@ -934,17 +934,27 @@ pub fn set(s: Settings) -> bool {
     })
 }
 
-/// Applies balanced frosted-glass translucency (`0.68` light / `0.62` dark) to
-/// the outer `canvas` / `chrome` backdrop while keeping `surface` and
-/// `background` (the main terminal card) 100% opaque.
+/// Applies crisp macOS frosted-glass translucency to the outer `canvas` /
+/// `chrome` backdrop while keeping `surface` and `background` (the main
+/// terminal card) 100% opaque, and boosts border/secondary-text contrast so
+/// edges and labels stay sharp over translucent glass.
 fn apply_sidebar_blur(theme: &mut Theme, dark: bool) {
-    let alpha = if dark { "9e" } else { "ad" };
+    let (glass, border, input, muted, dim) = if dark {
+        ("#141519cc", "#ffffff1f", "#ffffff30", "#b4b4bc", "#93939d")
+    } else {
+        ("#f7f7f9d4", "#00000024", "#00000036", "#3f3f46", "#52525b")
+    };
     for key in ["canvas", "chrome"] {
         if let Some(val) = theme.get_mut(key) {
             let trimmed = val.trim();
             if trimmed.starts_with('#') && trimmed.len() == 7 {
-                *val = format!("{trimmed}{alpha}");
+                *val = glass.to_owned();
             }
+        }
+    }
+    for (key, value) in [("border", border), ("input", input), ("muted", muted), ("dim", dim)] {
+        if let Some(slot) = theme.get_mut(key) {
+            *slot = value.to_owned();
         }
     }
 }
@@ -1322,13 +1332,13 @@ mod tests {
         let orig_surface = light["surface"].clone();
         let orig_bg = light["background"].clone();
         apply_sidebar_blur(&mut light, false);
-        assert!(light["canvas"].ends_with("ad") && light["canvas"].len() == 9);
+        assert_eq!(light["canvas"], "#f7f7f9d4");
         assert_eq!(light["surface"], orig_surface);
         assert_eq!(light["background"], orig_bg);
 
         let mut dark = resolve(&GRAPHITE, &BTreeMap::new());
         apply_sidebar_blur(&mut dark, true);
-        assert!(dark["canvas"].ends_with("9e") && dark["canvas"].len() == 9);
+        assert_eq!(dark["canvas"], "#141519cc");
         assert_eq!(dark["surface"].len(), 7);
         assert_eq!(dark["background"].len(), 7);
     }

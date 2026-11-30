@@ -159,8 +159,8 @@ export function iconButton(t, id, name, { active = false, size = Z.rail_button, 
 
 /** A search field: icon and input on the muted fill, with a focus ring while it has the keyboard. */
 export function searchBox(t, id, state, focused, { height = Z.control } = {}) {
-  return h_flex().id(id).h(height).px(S.sm + S.xxs).gap(S.sm).rounded(R.md).bg(t.hover).items_center()
-    .border_1().border_color(focused ? t.ring : t.hover)
+  return h_flex().id(id).h(height).px(S.sm + S.xxs).gap(S.sm).rounded(R.md).bg(t.raised).items_center()
+    .border_1().border_color(focused ? t.ring : t.border)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(icon("search", 14, t.dim))
     .child(Input.new(state).flex_1().h_full().text_size(T.md.size).text_color(t.foreground));
